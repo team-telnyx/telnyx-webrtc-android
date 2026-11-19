@@ -41,6 +41,8 @@ class CallNotificationService @RequiresApi(Build.VERSION_CODES.O) constructor(
         const val CHANNEL_ONGOING_ID = "telnyx_call_ongoing_channel"
         const val NOTIFICATION_ID = 1234
         const val NOTIFICATION_ACTION = "NOTIFICATION_ACTION"
+        const val NOTIFICATION_PUSH_ID = "NOTIFICATION_PUSH_ID"
+        const val NOTIFICATION_SURFACE = "NOTIFICATION_SURFACE"
 
         enum class NotificationState(val value: Int) {
             ANSWER(0),
@@ -149,7 +151,7 @@ class CallNotificationService @RequiresApi(Build.VERSION_CODES.O) constructor(
         occurredAtEpochMs: Long? = null) {
         Timber.d("Showing incoming call notification: ${txPushMetaData.toJson()}")
         val presentation = try {
-            createIncomingCallNotification(txPushMetaData)
+            createIncomingCallNotification(txPushMetaData, pushId)
         } catch (failure: Exception) {
             // A broken activity class or missing metadata must never crash the FCM
             // callback; fall back to a plain notification so the push still surfaces.
@@ -219,7 +221,7 @@ class CallNotificationService @RequiresApi(Build.VERSION_CODES.O) constructor(
         notificationManager.cancel(NOTIFICATION_ID)
     }
 
-    private fun createIncomingCallNotification(txPushMetaData: PushMetaData): IncomingPresentation {
+    private fun createIncomingCallNotification(txPushMetaData: PushMetaData, pushId: String?): IncomingPresentation {
         val targetActivityClass = Class.forName(getActivityClassName())
 
         // Intent for full screen activity
@@ -233,11 +235,23 @@ class CallNotificationService @RequiresApi(Build.VERSION_CODES.O) constructor(
             PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        // Answer call intent
+        // The surface is decided here so the action taps can report what was actually used.
+        val keyguardManager = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+        val keyguardLocked = keyguardManager.isKeyguardLocked
+        val surface = if (keyguardLocked) {
+            CallReportV2NativePushObservation.SURFACE_ANDROID_NOTIFICATION
+        } else {
+            CallReportV2NativePushObservation.SURFACE_ANDROID_CALLSTYLE
+        }
+
+        // Answer call intent - the tap is observed by the host activity, which records it
+        // through TelnyxCommon.recordNotificationAnswerTap with its real occurrence time.
         val answerResultIntent = Intent(context, targetActivityClass).apply {
             action = Intent.ACTION_VIEW
             putExtra(MyFirebaseMessagingService.EXT_KEY_DO_ACTION, MyFirebaseMessagingService.ACT_ANSWER_CALL)
             putExtra(MyFirebaseMessagingService.TX_PUSH_METADATA, txPushMetaData.toJson())
+            putExtra(NOTIFICATION_PUSH_ID, pushId)
+            putExtra(NOTIFICATION_SURFACE, surface)
         }
         val answerPendingIntent = PendingIntent.getActivity(
             context, MyFirebaseMessagingService.ANSWER_REQUEST_CODE, answerResultIntent,
@@ -248,6 +262,8 @@ class CallNotificationService @RequiresApi(Build.VERSION_CODES.O) constructor(
         val rejectResultIntent = Intent(context, notificationReceiverClass).apply {
             putExtra(NOTIFICATION_ACTION, NotificationState.REJECT.ordinal)
             putExtra(MyFirebaseMessagingService.TX_PUSH_METADATA, txPushMetaData.toJson())
+            putExtra(NOTIFICATION_PUSH_ID, pushId)
+            putExtra(NOTIFICATION_SURFACE, surface)
         }
         val rejectPendingIntent = PendingIntent.getBroadcast(
             context, MyFirebaseMessagingService.REJECT_REQUEST_CODE, rejectResultIntent,
@@ -260,8 +276,7 @@ class CallNotificationService @RequiresApi(Build.VERSION_CODES.O) constructor(
             .setImportant(true)
             .build()
 
-        val keyguardManager = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
-        if (keyguardManager.isKeyguardLocked) {
+        if (keyguardLocked) {
             // The screen is locked—build a notification without a full-screen intent.
             return IncomingPresentation(NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_stat_contact_phone)
@@ -344,6 +359,8 @@ class CallNotificationService @RequiresApi(Build.VERSION_CODES.O) constructor(
         // End call intent
         val endCallIntent = Intent(context, notificationReceiverClass)
         endCallIntent.putExtra(NOTIFICATION_ACTION, NotificationState.CANCEL.ordinal)
+        endCallIntent.putExtra(NOTIFICATION_SURFACE,
+            CallReportV2NativePushObservation.SURFACE_ANDROID_CALLSTYLE)
         endCallIntent.putExtra(
             MyFirebaseMessagingService.TX_PUSH_METADATA,
             txPushMetaData.toJson()

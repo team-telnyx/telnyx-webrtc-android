@@ -573,6 +573,21 @@ class TelnyxClient private constructor(
     }
 
     /**
+     * A real push credential was handed to this client at login. The token value is
+     * never recorded; only the observed availability is, exactly as it arrived. This
+     * is the SDK boundary of the token hand-off, so the event is attributable to the
+     * client instance that logs in. On the published 0.2.3 runtime the capture reports
+     * typed unavailability instead of inventing an event.
+     */
+    private fun reportPushRegistrationToken(fcmToken: String?) {
+        if (fcmToken.isNullOrBlank()) return
+        recordV2PushObservation(CallReportV2NativePushObservation.PushRegistration(
+            state = CallReportV2NativePushObservation.REGISTRATION_TOKEN_AVAILABLE,
+            source = CallReportV2NativePushObservation.SOURCE_SDK_ENTRY,
+            provider = "fcm"))
+    }
+
+    /**
      * Waits at most 1500ms for already-observed V2 events to leave the local pending queue.
      * Best effort only: true is NOT a server acknowledgement or proof of persistence.
      * Intended for background cleanup after the call action has completed, not its critical path.
@@ -1894,6 +1909,7 @@ class TelnyxClient private constructor(
     ) {
         clearTransientDeclinePushMode()
         applyCallReportV2Environment(providedServerConfig)
+        reportPushRegistrationToken(credentialConfig.fcmToken)
         isSocketDebug = credentialConfig.debug
         enableCallQualityReports = credentialConfig.enableCallQualityReports
         callQualityReportInterval = credentialConfig.callQualityReportInterval
@@ -2007,6 +2023,7 @@ class TelnyxClient private constructor(
     ) {
         clearTransientDeclinePushMode()
         applyCallReportV2Environment(providedServerConfig)
+        reportPushRegistrationToken(tokenConfig.fcmToken)
         isSocketDebug = tokenConfig.debug
         enableCallQualityReports = tokenConfig.enableCallQualityReports
         callQualityReportInterval = tokenConfig.callQualityReportInterval
@@ -2205,6 +2222,10 @@ class TelnyxClient private constructor(
             is CredentialConfig -> config.copy(autoReconnect = false)
             is TokenConfig -> config.copy(autoReconnect = false)
         }
+        reportPushRegistrationToken(when (config) {
+            is CredentialConfig -> config.fcmToken
+            is TokenConfig -> config.fcmToken
+        })
         if (NATIVE_V2_TYPED_PUSH_SUPPORTED) {
             recordV2PushObservation(CallReportV2NativePushObservation.CallAction(
                 action = CallReportV2NativePushObservation.CALL_ACTION_DECLINE,

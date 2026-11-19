@@ -23,6 +23,7 @@ import com.telnyx.webrtc.sdk.model.TelnyxErrorCode
 import com.telnyx.webrtc.sdk.peer.Peer
 import com.telnyx.webrtc.sdk.socket.TxSocket
 import com.telnyx.webrtc.sdk.telnyx_rtc.BuildConfig
+import com.telnyx.webrtc.sdk.model.TxServerConfiguration
 import com.telnyx.webrtc.sdk.testhelpers.*
 import com.telnyx.webrtc.sdk.testhelpers.extensions.CoroutinesTestExtension
 import com.telnyx.webrtc.sdk.testhelpers.extensions.InstantExecutorExtension
@@ -191,6 +192,41 @@ class TelnyxClientTest : BaseTest() {
             client.socketResponseLiveData.getOrAwaitValue(),
             SocketResponse.error("Device is offline", TelnyxErrorCode.NETWORK_OFFLINE.code)
         )
+    }
+
+    @Test
+    fun `token handed at login records push_registration token_available on the connecting client`() {
+        val sink = mockk<com.telnyx.webrtc.sdk.observability.CallReportV2Ingress>(relaxed = true)
+        val typed = mutableListOf<com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation>()
+        every { sink.pushObservation(capture(typed), any(), any()) } just Runs
+        client.callReportV2 = sink
+        client.connect(
+            TxServerConfiguration(),
+            TokenConfig("synthetic-token", null, null, "synthetic-fcm-token", null, null),
+            null,
+            true,
+        )
+        val registration = typed.filterIsInstance<com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.PushRegistration>().single()
+        assertEquals(com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.REGISTRATION_TOKEN_AVAILABLE, registration.state)
+        assertEquals(com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.SOURCE_SDK_ENTRY, registration.source)
+        assertEquals("fcm", registration.provider)
+        client.callReportV2 = null
+    }
+
+    @Test
+    fun `connect without a push token records no push_registration`() {
+        val sink = mockk<com.telnyx.webrtc.sdk.observability.CallReportV2Ingress>(relaxed = true)
+        val typed = mutableListOf<com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation>()
+        every { sink.pushObservation(capture(typed), any(), any()) } just Runs
+        client.callReportV2 = sink
+        client.connect(
+            TxServerConfiguration(),
+            CredentialConfig("synthetic-user", "synthetic-password", null, null, null, null, null),
+            null,
+            true,
+        )
+        assertTrue(typed.filterIsInstance<com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.PushRegistration>().isEmpty())
+        client.callReportV2 = null
     }
 
     @Test

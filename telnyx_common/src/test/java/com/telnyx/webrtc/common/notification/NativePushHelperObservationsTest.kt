@@ -114,17 +114,22 @@ class NativePushHelperObservationsTest {
     @Test fun `receiver actions map to real callbacks with stable action ids`() {
         val answer = NativePushHelperObservations.action(
             CallReportV2NativePushObservation.CALL_ACTION_ANSWER,
-            CallNotificationReceiver.ACTION_ID_ANSWER_INCOMING)
+            CallNotificationReceiver.ACTION_ID_ANSWER_INCOMING,
+            "push-6", CallReportV2NativePushObservation.SURFACE_ANDROID_CALLSTYLE)
         assertEquals(CallReportV2NativePushObservation.STAGE_ACTION, answer.stage)
-        assertEquals(CallReportV2NativePushObservation.SOURCE_OS_CALLBACK, answer.source)
+        assertEquals(CallReportV2NativePushObservation.SOURCE_NOTIFICATION_API, answer.source)
         assertEquals("answer", answer.action)
         assertEquals("answer_incoming", answer.actionId)
         assertEquals("telnyx_common", answer.uiOwner)
-        assertNull(answer.push)
-        val reject = NativePushHelperObservations.action(
+        assertEquals(CallReportV2NativePushObservation.SURFACE_ANDROID_CALLSTYLE, answer.surface)
+        assertEquals("push-6", requireNotNull(answer.push).pushId)
+        assertNull(answer.outcome)
+        // Surface and correlation stay absent when the notification did not carry them.
+        val legacySurface = NativePushHelperObservations.action(
             CallReportV2NativePushObservation.CALL_ACTION_DECLINE,
             CallNotificationReceiver.ACTION_ID_REJECT_INCOMING)
-        assertEquals("decline", reject.action)
+        assertNull(legacySurface.surface)
+        assertNull(legacySurface.push)
         val end = NativePushHelperObservations.action(
             CallReportV2NativePushObservation.CALL_ACTION_END,
             CallNotificationReceiver.ACTION_ID_END_ONGOING)

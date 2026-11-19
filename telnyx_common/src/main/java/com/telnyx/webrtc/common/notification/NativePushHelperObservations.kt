@@ -108,12 +108,23 @@ internal object NativePushHelperObservations {
             source = CallReportV2NativePushObservation.SOURCE_NOTIFICATION_API,
             reason = reason)
 
-    /** A real notification action callback; a SDK action is never claimed here. */
-    fun action(action: String, actionId: String): CallReportV2NativePushObservation.CallNotification =
+    /**
+     * A real notification action callback on a helper-owned surface. The action is what
+     * the receiver actually observed; it is never promoted to a click or to a call_action.
+     * Surface and push correlation travel only when the notification carried them.
+     */
+    fun action(action: String, actionId: String, pushId: String? = null,
+        surface: String? = null): CallReportV2NativePushObservation.CallNotification =
         CallReportV2NativePushObservation.CallNotification(
             stage = CallReportV2NativePushObservation.STAGE_ACTION,
-            source = CallReportV2NativePushObservation.SOURCE_OS_CALLBACK,
+            source = CallReportV2NativePushObservation.SOURCE_NOTIFICATION_API,
+            surface = surface,
             uiOwner = CallReportV2NativePushObservation.UI_OWNER_TELNYX_COMMON,
             action = action,
-            actionId = actionId)
+            actionId = actionId,
+            push = pushId?.let { id ->
+                CallReportV2NativePushObservation.Push(
+                    pushId = id,
+                    provider = "fcm")
+            })
 }

@@ -35,10 +35,12 @@ class TelnyxCommonTest {
         context = mockk(relaxed = true)
         every { context.applicationContext } returns context
         telnyxCommon.resetTelnyxClient()
+        telnyxCommon.clearPendingNativePushObservationsForTest()
     }
 
     @After
     fun tearDown() {
+        telnyxCommon.clearPendingNativePushObservationsForTest()
         telnyxCommon.resetTelnyxClient()
         Dispatchers.resetMain()
     }
@@ -83,6 +85,59 @@ class TelnyxCommonTest {
         events.forEach { telnyxCommon.drainPushTelemetry(it.callId, owner) }
         events.take(3).forEach { event -> io.mockk.verify(exactly = 0) { owner.recordCallReportV2PushEvent(event) } }
         events.drop(3).forEach { event -> io.mockk.verify(exactly = 1) { owner.recordCallReportV2PushEvent(event) } }
+    }
+
+    @Test
+    fun preSessionNativePushObservationIsBufferedAndDeliveredWithOriginalOccurrenceTimeOnAttach() {
+        val observation = com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.PushNotification(
+            com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.STAGE_RECEIVED,
+            com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.SOURCE_FCM_CALLBACK,
+            push = com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.Push(pushId = "push-buffered"))
+        val occurredAtEpochMs = 1_700_000_000_123L
+        // No owner attached (app backgrounded): the observation is kept, not dropped.
+        telnyxCommon.recordV2NativePushObservation(observation, occurrenceEpochMs = occurredAtEpochMs)
+        assertNull(telnyxCommon.telnyxClient)
+        assertEquals(1, telnyxCommon.pendingNativePushObservationCount())
+
+        // The push-triggered owner attaches and receives the buffered observation with
+        // the original occurrence time, so it lands where it happened, not when flushed.
+        val owner = mockk<com.telnyx.webrtc.sdk.TelnyxClient>(relaxed = true)
+        every { owner.isCallReportV2NativePushTypedSupported() } returns true
+        telnyxCommon.drainPendingNativePushObservations(owner)
+        io.mockk.verify(exactly = 1) {
+            owner.recordCallReportV2NativePushObservation(observation, occurredAtEpochMs, null)
+        }
+        assertEquals(0, telnyxCommon.pendingNativePushObservationCount())
+    }
+
+    @Test
+    fun preSessionNativePushBufferIsBoundedAndDropsOldestWithACounter() {
+        val observations = (0 until 66).map {
+            com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.PushNotification(
+                com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.STAGE_RECEIVED,
+                com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.SOURCE_FCM_CALLBACK,
+                push = com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.Push(
+                    pushId = "push-$it"))
+        }
+        observations.forEachIndexed { index, observation ->
+            telnyxCommon.recordV2NativePushObservation(observation, occurrenceEpochMs = index.toLong())
+        }
+        assertEquals(64, telnyxCommon.pendingNativePushObservationCount())
+        assertEquals(2, telnyxCommon.droppedNativePushObservationCounter())
+
+        val owner = mockk<com.telnyx.webrtc.sdk.TelnyxClient>(relaxed = true)
+        every { owner.isCallReportV2NativePushTypedSupported() } returns true
+        telnyxCommon.drainPendingNativePushObservations(owner)
+        observations.take(2).forEach { oldest ->
+            io.mockk.verify(exactly = 0) {
+                owner.recordCallReportV2NativePushObservation(oldest, any(), any())
+            }
+        }
+        observations.drop(2).forEachIndexed { index, observation ->
+            io.mockk.verify(exactly = 1) {
+                owner.recordCallReportV2NativePushObservation(observation, (index + 2).toLong(), null)
+            }
+        }
     }
 
     @Test

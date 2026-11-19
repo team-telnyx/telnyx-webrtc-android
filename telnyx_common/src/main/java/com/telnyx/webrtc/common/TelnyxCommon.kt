@@ -42,6 +42,23 @@ class TelnyxCommon private constructor() {
     // Process-local only: no raw push payload and no client constructed solely for telemetry.
     private val pendingPushTelemetry = ArrayDeque<com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent>()
     private val observedPushOrigins = linkedSetOf<Pair<com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Fact, java.util.UUID>>()
+
+    /**
+     * Pre-session typed native-push observations, kept with the wall-clock time they
+     * actually occurred so a later attach reports them where and when they happened.
+     * Process-local only: no raw push payload is stored; correlation lives on the
+     * observation itself and delivery/replay stays owned by the KMP reporting layer.
+     * Call scoping is deliberately not carried: without an owner at occurrence time
+     * no call binding was ever observed, so the flush records SDK-wide under the
+     * existing per-active-call fanout rule instead of guessing one.
+     */
+    internal class PendingNativePushObservation internal constructor(
+        val observation: com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation,
+        val occurrenceEpochMs: Long?,
+    )
+
+    private val pendingNativePushObservations = ArrayDeque<PendingNativePushObservation>()
+    private var droppedNativePushObservationCount = 0L
     @Synchronized
     fun recordPushTelemetry(event: com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent) {
         if (!observedPushOrigins.add(event.fact to event.originId)) return
@@ -57,6 +74,7 @@ class TelnyxCommon private constructor() {
     /** Transfers only this push call's pending observations to its dedicated decline owner. */
     @Synchronized
     internal fun drainPushTelemetry(callId: java.util.UUID, owner: TelnyxClient) {
+        drainPendingNativePushObservations(owner)
         val matching = pendingPushTelemetry.filter { it.callId == callId }
         pendingPushTelemetry.removeAll { it.callId == callId }
         matching.forEach(owner::recordCallReportV2PushEvent)
@@ -66,8 +84,12 @@ class TelnyxCommon private constructor() {
      * Routes one genuinely observed native-push fact to the attached reporting owner.
      * Typed observations are recorded only through the owner this process already has:
      * without an SDK owner nothing is invented, coverage is not faked, and no arbitrary
-     * client is selected. On the published 0.2.3 runtime (or before an owner exists) the
-     * optional legacy fact, when supplied, follows the existing preinit bridge unchanged.
+     * client is selected. When no owner exists yet (app backgrounded, pre-login push
+     * handling), the observation is buffered with its original occurrence time and
+     * handed to the reporting owner when the push-triggered client attaches, so it
+     * lands in the same report as the later events. On the published 0.2.3 runtime
+     * (or before an owner exists) the optional legacy fact, when supplied, follows
+     * the existing preinit bridge unchanged.
      */
     fun recordV2NativePushObservation(observation: com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation,
         occurrenceEpochMs: Long? = null, call: Call? = null,
@@ -79,7 +101,80 @@ class TelnyxCommon private constructor() {
             } catch (_: Exception) { /* Telemetry cannot fail helper flows. */ }
             return
         }
+        if (client == null) {
+            bufferPendingNativePushObservation(observation, occurrenceEpochMs)
+        }
         legacy?.let { recordPushTelemetry(it) }
+    }
+
+    @Synchronized
+    private fun bufferPendingNativePushObservation(
+        observation: com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation,
+        occurrenceEpochMs: Long?) {
+        if (pendingNativePushObservations.size >= PENDING_NATIVE_PUSH_BUFFER_LIMIT) {
+            pendingNativePushObservations.removeFirst()
+            droppedNativePushObservationCount++
+        }
+        pendingNativePushObservations.addLast(PendingNativePushObservation(observation, occurrenceEpochMs))
+    }
+
+    /**
+     * Records an incoming-call notification Answer tap observed by the host activity.
+     * The notification's Answer intent targets the host activity directly, so this is
+     * the boundary where the tap is actually observed: exactly one semantic observation
+     * per tap is produced (typed on supported owners, legacy otherwise), with its real
+     * occurrence time, buffered while no reporting owner is attached. A tap without a
+     * parsable call identity stays unrecorded rather than being attributed elsewhere.
+     *
+     * @param txPushMetadataJson the push metadata JSON carried by the notification intent.
+     * @param pushId the correlation id minted for the FCM delivery that presented the
+     * notification, when the helper carried it.
+     * @param surface the notification surface the tap was observed on
+     * (`android_callstyle` or `android_notification`), when known.
+     * @param occurredAtEpochMs the wall-clock time the tap was observed.
+     */
+    fun recordNotificationAnswerTap(txPushMetadataJson: String?, pushId: String?,
+        surface: String?, occurredAtEpochMs: Long) {
+        val txPushMetadata = txPushMetadataJson?.let { json ->
+            runCatching { com.google.gson.Gson().fromJson(json, PushMetaData::class.java) }.getOrNull()
+        }
+        com.telnyx.webrtc.common.notification.CallNotificationReceiver.recordActionObservation(
+            com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Action.ANSWER,
+            txPushMetadata, pushId, surface, occurredAtEpochMs)
+    }
+
+    /**
+     * Hands every pre-session observation to the reporting owner that just attached,
+     * in original occurrence order and with the original occurrence time. A client
+     * build that cannot record typed observations keeps its queue; nothing is invented.
+     */
+    @Synchronized
+    internal fun drainPendingNativePushObservations(owner: TelnyxClient) {
+        if (!owner.isCallReportV2NativePushTypedSupported()) return
+        while (pendingNativePushObservations.isNotEmpty()) {
+            val pending = pendingNativePushObservations.removeFirst()
+            try {
+                owner.recordCallReportV2NativePushObservation(
+                    pending.observation, pending.occurrenceEpochMs, null)
+            } catch (_: Exception) { /* Telemetry cannot fail attach flows. */ }
+        }
+    }
+
+    @Synchronized
+    internal fun pendingNativePushObservationCount(): Int = pendingNativePushObservations.size
+
+    @Synchronized
+    internal fun pendingNativePushObservationSnapshot(): List<PendingNativePushObservation> =
+        pendingNativePushObservations.toList()
+
+    @Synchronized
+    internal fun droppedNativePushObservationCounter(): Long = droppedNativePushObservationCount
+
+    /** Test isolation only: production never clears buffered observations on reset. */
+    @Synchronized
+    internal fun clearPendingNativePushObservationsForTest() {
+        pendingNativePushObservations.clear()
+        droppedNativePushObservationCount = 0
     }
 
     private var _telnyxClient: TelnyxClient? = null
@@ -116,6 +211,9 @@ class TelnyxCommon private constructor() {
         get() = _handlingPush
 
     companion object {
+        /** Upper bound for pre-session native-push observations; oldest is dropped first. */
+        private const val PENDING_NATIVE_PUSH_BUFFER_LIMIT = 64
+
         @Volatile
         private var instance: TelnyxCommon? = null
 
@@ -261,6 +359,7 @@ class TelnyxCommon private constructor() {
         return _telnyxClient ?: synchronized(this) {
             _telnyxClient ?: TelnyxClient(context.applicationContext, commonsSdkIdentity).also {
                 _telnyxClient = it
+                drainPendingNativePushObservations(it)
                 while (pendingPushTelemetry.isNotEmpty()) it.recordCallReportV2PushEvent(pendingPushTelemetry.removeFirst())
                 observeConnectionMetrics(it)
             }
