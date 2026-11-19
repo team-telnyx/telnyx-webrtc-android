@@ -38,6 +38,11 @@ class AndroidV2Capture(private val client: TelnyxClient,
         const val MAX_ACTIVE_CALLS = 128
         const val SAMPLE_INTERVAL_MS = 1000L
         const val MAX_SIGNALING_BYTES = 64 * 1024
+        // Bound for a single typed native-push payload; oversized observations are dropped,
+        // never truncated, and never block the reporting boundary.
+        const val APP_STATE_BACKGROUND = "background"
+        const val APP_STATE_FOREGROUND = "foreground"
+        const val MAX_PENDING_ATTACH_BEGINS = 16
         const val MAX_DEVICE_COUNT = 128
         const val MAX_GATEWAY_CHECKS = 16
         const val GATEWAY_CHECK_TIMEOUT_MS = 3000L
@@ -60,6 +65,11 @@ class AndroidV2Capture(private val client: TelnyxClient,
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val clock = clock
     @Volatile private var effectiveConfig: CallReportV2Config = config
+    private var typedNativePushUnavailableReported = false
+    // Occurrence-clock pairing for typed native-push stages: durations are measured on
+    // this capture's own clock, keyed by the push correlation and the attach attempt.
+    private var pushProcessingBeganAt: Pair<String?, Long>? = null
+    private val attachBeganAt = mutableMapOf<String, Long>()
     @Volatile private var anonymousUpload = false
     private val runtime = createNativeV2Runtime(scope, client, config, clock) {
         client.callReportV2DisabledByServer.set(true)
@@ -138,6 +148,44 @@ class AndroidV2Capture(private val client: TelnyxClient,
             }
         }
     }
+    private fun newObservationId(): String = java.util.UUID.randomUUID().toString()
+
+    /** Pairs one started stage with its own result from captured occurrence monotonic values. */
+    private fun measuredStageDuration(observation: CallReportV2NativePushObservation, occurredAtMs: Long): Double? =
+        when (observation) {
+            is CallReportV2NativePushObservation.PushNotification -> when (observation.stage) {
+                CallReportV2NativePushObservation.STAGE_PROCESSING_STARTED -> {
+                    val pushId = observation.push?.pushId
+                    pushProcessingBeganAt = if (pushId != null) Pair(pushId, occurredAtMs) else null
+                    null
+                }
+                CallReportV2NativePushObservation.STAGE_PROCESSING_RESULT -> {
+                    val pushId = observation.push?.pushId
+                    val began = pushProcessingBeganAt
+                        ?.takeIf { pushId != null && it.first == pushId }?.second
+                    pushProcessingBeganAt = null
+                    began?.let { (occurredAtMs - it).coerceAtLeast(0).toDouble() }
+                }
+                else -> null
+            }
+            is CallReportV2NativePushObservation.PushAttachment -> when (observation.stage) {
+                CallReportV2NativePushObservation.ATTACHMENT_STARTED -> observation.attemptId?.let { attemptId ->
+                    attachBeganAt[attemptId] = occurredAtMs
+                    if (attachBeganAt.size > MAX_PENDING_ATTACH_BEGINS) attachBeganAt.remove(attachBeganAt.keys.first())
+                    null
+                }
+                CallReportV2NativePushObservation.ATTACHMENT_RESULT ->
+                    observation.attemptId?.let { attemptId -> attachBeganAt.remove(attemptId) }
+                        ?.let { (occurredAtMs - it).coerceAtLeast(0).toDouble() }
+                else -> null
+            }
+            else -> null
+        }
+
+    /** Host-supplied genuine callback time, rendered with the canonical telemetry format. */
+    private fun formatOccurrence(epochMs: Long): String = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
+        timeZone = TimeZone.getTimeZone("UTC")
+    }.format(Date(epochMs))
     private fun submit(action: suspend () -> Unit) {
         if (client.callReportV2DisabledByServer.get()) return
 
@@ -237,22 +285,8 @@ class AndroidV2Capture(private val client: TelnyxClient,
         override suspend fun capturedFrames(): List<String> = this@AndroidV2Capture.capturedFrames()
 
         override fun retarget(requested: CallReportV2Config, guard: () -> Boolean, onApplied: () -> Unit, onRejected: (Throwable) -> Unit) {
-            val baseline = effectiveConfig
-            if (requested.enabled != baseline.enabled || requested.captureOnly != baseline.captureOnly ||
-                requested.mirrorConsole != baseline.mirrorConsole) {
-                onRejected(IllegalArgumentException(
-                    "Call Report V2 retargeting only supports environment or endpoint changes; " +
-                        "the requested configuration also changes reporting mode"))
-                return
-            }
-            if (!NATIVE_V2_RETARGET_SUPPORTED) {
-                onRejected(UnsupportedOperationException(
-                    "retargetBeforeFirstCredential is unavailable in the published observability runtime 0.2.3; " +
-                        "environment or endpoint changes require candidate runtime capability"))
-                return
-            }
-            if (client.callReportV2DisabledByServer.get()) {
-                onRejected(IllegalStateException("telemetry was disabled by the server; retarget refused"))
+            retargetRejection(requested)?.let {
+                onRejected(it)
                 return
             }
             val delivered = ingress.trySend {
@@ -269,21 +303,96 @@ class AndroidV2Capture(private val client: TelnyxClient,
             }
         }
 
+        private fun retargetRejection(requested: CallReportV2Config): Throwable? = when {
+            requested.enabled != effectiveConfig.enabled || requested.captureOnly != effectiveConfig.captureOnly ||
+                requested.mirrorConsole != effectiveConfig.mirrorConsole -> IllegalArgumentException(
+                "Call Report V2 retargeting only supports environment or endpoint changes; " +
+                    "the requested configuration also changes reporting mode")
+            !NATIVE_V2_RETARGET_SUPPORTED -> UnsupportedOperationException(
+                "retargetBeforeFirstCredential is unavailable in the published observability runtime 0.2.3; " +
+                    "environment or endpoint changes require candidate runtime capability")
+            client.callReportV2DisabledByServer.get() -> IllegalStateException(
+                "telemetry was disabled by the server; retarget refused")
+            else -> null
+        }
+
         private suspend fun runRetarget(requested: CallReportV2Config, onApplied: () -> Unit, onRejected: (Throwable) -> Unit) {
             val outcome = runCatching { retargetV2Runtime(runtime, requested) }
-            if (outcome.isSuccess) {
-                if (!stillCurrentOwner()) return
-                effectiveConfig = requested
-                onApplied()
+            when {
+                outcome.isSuccess -> if (stillCurrentOwner()) {
+                    effectiveConfig = requested
+                    onApplied()
+                }
+                outcome.exceptionOrNull() is CancellationException -> {
+                    coroutineContext.ensureActive()
+                    onRejected(outcome.exceptionOrNull() ?: return)
+                }
+                else -> {
+                    val failure = outcome.exceptionOrNull() ?: return
+                    onRejected(failure)
+                }
+            }
+        }
+        override fun pushObservation(observation: CallReportV2NativePushObservation, token: V2CaptureToken?, occurrenceEpochMs: Long?) {
+            if (!NATIVE_V2_TYPED_PUSH_SUPPORTED) {
+                // Occurrence of the capability note itself, before any async hop.
+                val unavailableAt = clock.wallTimestamp()
+                submit {
+                    if (typedNativePushUnavailableReported) return@submit
+                    typedNativePushUnavailableReported = true
+                    runtime.observe(EventPayload.Logs(LogEntry(LogEntryLevel.INFO, LogCategory.GENERAL,
+                        "native_push_typed_unavailable", buildJsonObject {
+                            put("source", "android_sdk")
+                            put("message", "typed native push telemetry is unavailable in the published observability runtime 0.2.3")
+                        })), unavailableAt, noActiveCall = true)
+                }
                 return
             }
-            val failure = outcome.exceptionOrNull() ?: return
-            if (failure is CancellationException) {
-                coroutineContext.ensureActive()
-                onRejected(failure)
+            // Occurrence identity is captured on the reporting boundary, before any async hop:
+            // the fact snapshot is immutable and staging state is owned by the serialized worker.
+            val occurredAtMs = clock.monotonicMs()
+            val occurredAt = occurrenceEpochMs?.let { formatOccurrence(it) } ?: clock.wallTimestamp()
+            val resolved = if (occurrenceEpochMs == null) observation.withFallbackAppState(when (appState) {
+                AppState.BACKGROUND -> APP_STATE_BACKGROUND
+                AppState.FOREGROUND -> APP_STATE_FOREGROUND
+                else -> null
+            }) else observation
+            val family = resolved.wireFamily()
+            val snapshot = try {
+                resolved.wirePayload { newObservationId() }
+            } catch (_: kotlinx.serialization.SerializationException) {
                 return
             }
-            onRejected(failure)
+            submit {
+                val call = token?.let { calls[it] }
+                // A stale owner or lease drops; it never falls back to another call.
+                if (token != null && call == null) return@submit
+                // Durations pair only SDK-captured boundaries (wall + monotonic taken together).
+                // A host-reported observation with a backdated genuine callback time has no known
+                // callback monotonic, so no duration is computed from report arrival; an explicit
+                // duration the host supplied is preserved as-is.
+                val measured = if (occurrenceEpochMs == null) measuredStageDuration(resolved, occurredAtMs) else null
+                val payloadJson = if (measured != null && !snapshot.containsKey("duration_ms")) {
+                    buildJsonObject {
+                        snapshot.forEach { (key, value) -> put(key, value) }
+                        put("duration_ms", measured)
+                    }.toString()
+                } else snapshot.toString()
+                // Decoded once; every per-call copy below reuses this exact payload and identity.
+                val decoded = decodeNativePushV2(family, payloadJson) ?: return@submit
+                if (call != null) {
+                    runtime.observe(decoded, occurredAt, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
+                    return@submit
+                }
+                val activeCalls = calls.values.toList()
+                if (activeCalls.isEmpty()) {
+                    runtime.observe(decoded, occurredAt, noActiveCall = true)
+                    return@submit
+                }
+                activeCalls.forEach { active ->
+                    runtime.observe(decoded, occurredAt, active.lease, telnyxLegId = active.legId, telnyxSessionId = active.providerSessionId)
+                }
+            }
         }
         override fun pushEvent(event: CallReportV2PushEvent) {
             val timestamp = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {

@@ -29,25 +29,8 @@ object AndroidV2Installer {
                 rebuild(client, current, config, constructing, revision)
                 return
             }
-            val envChanged = installed.config.development != config.development ||
-                installed.config.localEndpoint != config.localEndpoint
-            val mirrorChanged = installed.config.mirrorConsole != config.mirrorConsole
-            if (envChanged && mirrorChanged) {
-                throw UnsupportedOperationException(
-                    "Call Report V2 cannot combine environment/endpoint and mirroring changes on the live " +
-                        "reporting owner without destroying queued startup records; owner and records are preserved")
-            }
-            if (envChanged && !NATIVE_V2_RETARGET_SUPPORTED) {
-                throw UnsupportedOperationException(
-                    "Call Report V2 environment or endpoint changes require the candidate observability runtime " +
-                        "(retargetBeforeFirstCredential); the reporting owner and its records are preserved and the request was not applied")
-            }
-            if (mirrorChanged) {
-                throw UnsupportedOperationException(
-                    "Call Report V2 mirroring changes cannot replace the live reporting owner without destroying " +
-                        "queued startup records; the owner and its records are preserved and the request was not applied")
-            }
-            if (!envChanged && !installed.pendingRetarget) {
+            retargetThrow(installed, config)?.let { throw it }
+            if (!envOrMirrorChanged(installed, config) && !installed.pendingRetarget) {
                 synchronized(installations) { installations[client] = installed.copy(revision = revision) }
                 return
             }
@@ -56,7 +39,7 @@ object AndroidV2Installer {
             owner.retarget(config,
                 guard = { revisionIs(client, capturedRevision) },
                 onApplied = { appliedRetarget(client, config, capturedRevision) },
-                onRejected = { failedRetarget(client, capturedRevision, it, explicit) })
+                onRejected = { failedRetarget(client, it, explicit) })
         }
     }
 
@@ -75,6 +58,29 @@ object AndroidV2Installer {
     @JvmStatic internal fun installedConfigFor(client: TelnyxClient): CallReportV2Config? =
         synchronized(installations) { installations[client]?.config }
 
+    private fun envOrMirrorChanged(installed: Installation, config: CallReportV2Config): Boolean =
+        installed.config.development != config.development ||
+            installed.config.localEndpoint != config.localEndpoint ||
+            installed.config.mirrorConsole != config.mirrorConsole
+
+    private fun retargetThrow(installed: Installation, config: CallReportV2Config): Throwable? {
+        val envChanged = installed.config.development != config.development ||
+            installed.config.localEndpoint != config.localEndpoint
+        val mirrorChanged = installed.config.mirrorConsole != config.mirrorConsole
+        return when {
+            envChanged && mirrorChanged -> UnsupportedOperationException(
+                "Call Report V2 cannot combine environment/endpoint and mirroring changes on the live " +
+                    "reporting owner without destroying queued startup records; owner and records are preserved")
+            envChanged && !NATIVE_V2_RETARGET_SUPPORTED -> UnsupportedOperationException(
+                "Call Report V2 environment or endpoint changes require the candidate observability runtime " +
+                    "(retargetBeforeFirstCredential); the reporting owner and its records are preserved and the request was not applied")
+            mirrorChanged -> UnsupportedOperationException(
+                "Call Report V2 mirroring changes cannot replace the live reporting owner without destroying " +
+                    "queued startup records; the owner and records are preserved and the request was not applied")
+            else -> null
+        }
+    }
+
     private fun revisionIs(client: TelnyxClient, capturedRevision: Long): Boolean =
         synchronized(installations) { installations[client]?.revision } == capturedRevision
 
@@ -86,7 +92,7 @@ object AndroidV2Installer {
         }
     }
 
-    private fun failedRetarget(client: TelnyxClient, capturedRevision: Long, failure: Throwable, explicit: Boolean) {
+    private fun failedRetarget(client: TelnyxClient, failure: Throwable, explicit: Boolean) {
         synchronized(installations) {
             installations[client]?.let { installations[client] = it.copy(pendingRetarget = false) }
         }

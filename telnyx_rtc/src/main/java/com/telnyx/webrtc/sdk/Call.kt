@@ -83,6 +83,13 @@ data class Call(
     internal val v2CaptureToken = com.telnyx.webrtc.sdk.observability.V2CaptureToken()
 
     /**
+     * Telemetry-only push correlation for the push that produced this call, when the
+     * actual SDK signaling invite claimed pending push state. Optional and never
+     * invented: non-push calls and unclaimed invites stay unset.
+     */
+    internal var pushObservationCorrelation: com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.Push? = null
+
+    /**
      * Formats a codec preference the way the canonical report expects:
      * `audio/<name>/<clockRate>[/<channels>]` (e.g. audio/PCMU/8000).
      */

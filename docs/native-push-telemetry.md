@@ -1,0 +1,135 @@
+# Native push telemetry (Android SDK implementation)
+
+Status: **candidate source, parent qualification pending**. This is the Android
+side of the proposed native-push extension of contract 2.1 (six event families,
+`native_push.proto`, contract head `1e88869ac1a5a6555d8e1156d54b674b7b7b9ea3c2`
+pinned in `validation/native-push/inputs/`). The events exist only in the
+pinned proposal: they are not in the published 0.2.3 contract, not in any
+registry, and no transport carries them. The shared KMP source that defines
+`NativePushEvents.decode` is written but its compilation is a parent gate; the
+Android SDK consumes it only through the frozen interface.
+
+## Frozen interface
+
+`NativePushEvents.decode(name: String, json: String): EventPayload` is the only
+way SDK-owned observations reach the shared typed payloads. The Android SDK
+builds the payload JSON from SDK-owned facts, hands it to that decoder inside
+the candidate factory, and observes the decoded payload through the existing
+authenticated `runtime.observe`. Nothing else about queueing, history, replay,
+fanout, sequencing or authentication is duplicated: all of it stays in the
+shared runtime.
+
+## Capability split
+
+| Variant | Typed six-family support | Behavior |
+| --- | --- | --- |
+| `v2Candidate` | yes (`NATIVE_V2_TYPED_PUSH_SUPPORTED = true`) | Factory decodes through `NativePushEvents.decode`, then observes; legacy push milestones are replaced by typed observations at migrated boundaries. |
+| `v2Published` | no (`NATIVE_V2_TYPED_PUSH_SUPPORTED = false`) | Compiles against the unchanged public 0.2.3 dependency, keeps legacy `CallReportV2PushEvent` reporting, and every typed observation is explicitly reported once as a generic `native_push_typed_unavailable` log — never as a fake typed success and never as a six-family payload. |
+
+References to the new shared symbols exist only in `telnyx_rtc/src/v2Candidate/`.
+`main`, `v2Published`, and all public API compile unchanged against 0.2.3.
+
+## Source checklist: family → actual producer → owner
+
+| Family | Boundary | Owner class | Status |
+| --- | --- | --- | --- |
+| `push_notification` | `processCallFromPush` — SDK-forwarded push processing (`processing_started`, `processing_result` with `outcome: accepted`) | automatic SDK | implemented (candidate) |
+| `push_notification` | FCM service callback (`received`, `fcm_callback`) with the genuine callback time; incoming and cleanup pushes | optional helper (`telnyx_common`) | implemented (candidate); published 0.2.3 keeps the legacy receipt fact |
+| `call_notification` | helper surfaces: channels/coverage declaration (`configured`), presentation requested, API result, receiver actions, removal requests | optional helper (`telnyx_common`) | implemented (candidate) |
+| `call_notification` | custom UI stages (presentation, action, dismissal, capabilities) | explicit host hook | hook ready; missing host observations stay unknown |
+| `push_attachment` | attach start (`login attach_call=true`, `attach_call` RPC) and result: `succeeded` at the real signaling-invite claim, `failed` with `invite_timeout` / `server_error` | automatic SDK | implemented (candidate) |
+| `call_action` | `acceptCall` (answer), `endCall` (end), `connectWithDeclinePush` (decline) — SDK API requests, never notification UI gestures | automatic SDK | implemented (candidate) |
+| `push_registration` | FCM token states: `token_available` at onNewToken, `token_unavailable` when the integration observes no usable token | optional helper (`telnyx_common`) | implemented (candidate); token values never recorded |
+| `push_registration` | further integration states | explicit host hook | hook ready; no producer invented |
+| `push_diagnostic` | `fcm_messages_deleted` with no push context, no affected IDs, no counts | optional helper (`telnyx_common`) | implemented (candidate) |
+| `push_diagnostic` | PushKit/CallKit diagnostics (iOS only) | explicit host hook or iOS helper | not implemented on Android by design |
+
+Missing host observations are unknown, not failures. The helper routes typed facts
+only through the SDK owner this process already has: without an owner nothing is
+invented, coverage is not faked, and no arbitrary client is selected. No custom-notification
+configuration or delegate takeover was added that does not already exist. The
+public support query `TelnyxClient.isCallReportV2NativePushTypedSupported()`
+reports build capability honestly (published 0.2.3: false); a void or
+unavailable report states a capability gap and is never a delivery
+acknowledgement.
+
+Missing host observations are unknown, not failures. No custom-notification
+configuration or delegate takeover was added that does not already exist. The
+public support query `TelnyxClient.isCallReportV2NativePushTypedSupported()`
+reports build capability honestly (published 0.2.3: false); a void or
+unavailable report states a capability gap and is never a delivery
+acknowledgement.
+
+## Semantics implemented
+
+- **Occurrence timestamps.** Wall-clock and monotonic timestamps are captured in
+  the sink before async enqueue, so the envelope timestamp is the original
+  occurrence time of each observation, never the drain time. SDK entrypoints
+  capture the native wall and monotonic values together; a host that passes
+  `occurrenceEpochMs` supplies its genuine callback time instead, and because
+  that callback monotonic is unknown, no duration is computed from report
+  arrival — only an explicit host duration is recorded. Duration pairing for
+  SDK-captured stages happens on the serialized reporting owner from those
+  captured occurrence values; two observations with unknown push correlation
+  are never paired, and a measured zero is preserved as presence.
+- **Observation identity.** Every observation carries an `observation_id` — the
+  host's when supplied, otherwise a fresh SDK-generated UUID minted per sink
+  invocation. No identity is reused across different boundary observations; the
+  shared runtime preserves it across fanout copies and replay.
+- **Correlation only when known.** `processCallFromPush` mints one
+  integration-created `push_id` per forwarded processing and carries it through
+  the attach start/result of that same delivery. That SDK-generated `push_id`
+  correlates one locally-forwarded input: it links the observations the SDK
+  produced from the input it was handed, and is never a proof that a unique
+  provider delivery reached this process. `provider`, `channel`,
+  `provider_message_id` are set only when genuinely known (never synthesized
+  from call UUIDs); cleanup pushes reaching the SDK report `message_kind` when
+  known. The decline boundary reports `message_kind: incoming_call` only when
+  push metadata was actually provided.
+- **Owner/lease.** SDK-scoped observations (no call) fan out through the shared
+  runtime per active call; call-bound observations (`call_action`, the
+  signaling-invite attach result) carry the live call lease with leg/session
+  ids. A token whose call is gone (stale owner/lease) is rejected in the sink.
+- **No double emission.** Legacy `push_metadata_processed`,
+  `push_attach_started` and attach-outcome milestones are emitted only by the
+  published variant now; the candidate emits the typed equivalent instead, so a
+  single semantic observation never appears as both a generic fact and a typed
+  event. The legacy public `CallReportV2PushEvent` constructor, API and
+  PendingIntent dedup behavior are unchanged for hosts.
+- **Durations.** Processing and attachment durations are measured inside the
+  capture on its own clock, keyed by `push_id`/`attempt_id`; unmeasured stays
+  unset, never zero-guessed. Measured zero is preserved as presence.
+- **Telemetry isolation.** Every producer path is a narrow telemetry-only
+  branch; observations are dropped on size overflow (16 KiB payload cap) or
+  decode failure and never throw into business, UI, or FCM flows.
+
+## Helper (telnyx_common) boundaries
+
+- Receipt: `push_notification.received` from the real `onMessageReceived`, with the
+  FCM message id as `provider_message_id` when the platform exposed one, `fcm_data`
+  or `fcm_notification` as channel, and the classified `message_kind`. The helper
+  mints one correlation id per locally-forwarded FCM input for its own chain (receipt,
+  presentation, action, removal); it is not a provider delivery proof, and the SDK
+  mints its own correlation for the SDK-side processing chain.
+- Registration: `token_available` at `onNewToken` (state only, never the token value)
+  and `token_unavailable` when the decline flow observes no usable token.
+- Diagnostics: `fcm_messages_deleted` carries no push context, no affected IDs and no
+  counts; ordinary shared fanout context on the envelope is never attribution.
+- Presentation: `presentation_requested` at the real `notify()` boundary and
+  `presentation_result` when the API call returns or fails; a failed result is
+  recorded and the original error still propagates.
+- Actions: the receiver's real action callbacks map to `answer`/`decline`/`end` with
+  stable action ids; a SDK API request stays `call_action` and is never claimed as a
+  notification action. A cancel without a call identity stays unreported: it is not a
+  swipe dismissal.
+- Removal: `removal_requested` where the helper actually asks the platform to remove a
+  notification; the prompting cause is reported and outcomes are never inferred from
+  the removal.
+
+## Known gaps (follow-ups, not fake support)
+
+- Remote BYE before INVITE does not yet emit an attachment `cancelled` result;
+  the legacy flow reports nothing there either, and inventing an outcome now
+  would be unobserved data.
+- iOS-side helpers and `NativePushEvents` consumers in the Apple factory are
+  parent-owned; the Android factory mirrors the same frozen decode call.

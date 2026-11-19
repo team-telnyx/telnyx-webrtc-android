@@ -210,52 +210,151 @@ class TelnyxClientTest : BaseTest() {
 
     @Test
     fun `normal push logins report attach attempts only after final guard with matching outcome origins`() {
-        val sink = mockk<com.telnyx.webrtc.sdk.observability.CallReportV2Ingress>(relaxed = true)
-        val observed = mutableListOf<com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent>()
-        every { sink.pushEvent(capture(observed)) } just Runs
-        client.callReportV2 = sink
-        val target = mockk<TxSocket>(relaxed = true)
-        val sent = mutableListOf<Any?>()
-        every { target.send(any()) } answers { sent.add(firstArg()); Unit }
-        val credential = CredentialConfig("synthetic-user", "synthetic-password", null, null, null, null, null)
-        val token = TokenConfig("synthetic-token", null, null, null, null, null)
-        val pendingCallId = UUID.randomUUID()
-        val pending = TelnyxClient::class.java.getDeclaredField("isCallPendingFromPush").apply { isAccessible = true }
-        val pendingId = TelnyxClient::class.java.getDeclaredField("pendingPushAppCallId").apply { isAccessible = true }
-        val actualAttachRpc = TelnyxClient::class.java.getDeclaredField("attachCallId").apply { isAccessible = true }
-        actualAttachRpc.set(client, "independent-real-attach-rpc")
-        for ((methodName, config) in listOf("credentialLogin" to credential, "tokenLogin" to token)) {
-            val method = TelnyxClient::class.java.getDeclaredMethod(methodName, config.javaClass,
-                TxSocket::class.java, Function0::class.java).apply { isAccessible = true }
-            observed.clear(); sent.clear(); pending.set(client, false)
-            method.invoke(client, config, target, { true })
-            assertTrue(observed.isEmpty()) // attach_call=true without a push is not a push attach.
-            observed.clear(); sent.clear(); pending.set(client, true); pendingId.set(client, pendingCallId)
-            var guards = 0
-            method.invoke(client, config, target, { ++guards == 1 })
-            assertEquals(2, guards)
-            assertTrue(observed.isEmpty()); assertTrue(sent.isEmpty())
-            method.invoke(client, config, target, { true })
-            val request = sent.single() as SendingMessageBody
-            val started = observed.single()
-            assertEquals(com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Fact.PUSH_ATTACH_STARTED, started.fact)
-            assertEquals(pendingCallId, started.callId)
-            assertEquals(UUID.fromString(request.id), started.originId)
-            assertEquals("independent-real-attach-rpc", actualAttachRpc.get(client))
-            // Existing INVITE/timeout/error producers call the same outcome helper.
-            val outcome = TelnyxClient::class.java.getDeclaredMethod("reportPushMilestone",
-                com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Fact::class.java,
-                UUID::class.java, com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Reason::class.java).apply { isAccessible = true }
-            outcome.invoke(client, com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Fact.PUSH_ATTACH_SUCCEEDED, pendingCallId, null)
-            assertEquals(started.originId, observed.last().originId)
-            val before = observed.size
-            client.onErrorReceived(JsonObject().apply { addProperty("id", UUID.randomUUID().toString()) }, -32001)
-            assertEquals(before, observed.size) // Unrelated authentication errors cannot fail this push.
-            client.onErrorReceived(JsonObject().apply { addProperty("id", request.id) }, -32001)
-            assertEquals(com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Fact.PUSH_ATTACH_FAILED, observed.last().fact)
-            assertEquals(started.originId, observed.last().originId)
+        val harness = PushLoginHarness()
+        for ((methodName, config) in listOf("credentialLogin" to harness.credential, "tokenLogin" to harness.token)) {
+            harness.select(methodName, config)
+            harness.withoutPushReportsNothing()
+            harness.cancelledFinalGuardReportsNothing()
+            harness.finalGuardReportsStartedAttempt()
+            harness.successOutcomeMatchesStartedOrigin()
+            harness.unrelatedErrorReportsNothing()
+            harness.matchingErrorReportsFailedWithSameAttempt()
         }
         client.callReportV2 = null
+    }
+
+    @Suppress("LargeClass")
+    private inner class PushLoginHarness {
+        private val sink = mockk<com.telnyx.webrtc.sdk.observability.CallReportV2Ingress>(relaxed = true)
+        private val observed = mutableListOf<com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent>()
+        private val typedObserved = mutableListOf<com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation>()
+        private val typed = client.isCallReportV2NativePushTypedSupported()
+        private val target = mockk<TxSocket>(relaxed = true)
+        private val sent = mutableListOf<Any?>()
+        private val pending = TelnyxClient::class.java.getDeclaredField("isCallPendingFromPush").apply { isAccessible = true }
+        private val pendingId = TelnyxClient::class.java.getDeclaredField("pendingPushAppCallId").apply { isAccessible = true }
+        private val actualAttachRpc = TelnyxClient::class.java.getDeclaredField("attachCallId").apply { isAccessible = true }
+        private val claimClass = TelnyxClient::class.java.getDeclaredClasses()
+            .single { it.simpleName == "PendingPushClaim" }
+        private val outcomeMethod = TelnyxClient::class.java.getDeclaredMethod("reportPushAttachOutcome", claimClass,
+            Boolean::class.java, String::class.java, String::class.java,
+            com.telnyx.webrtc.sdk.observability.V2CaptureToken::class.java,
+            com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Reason::class.java).apply { isAccessible = true }
+        val credential = CredentialConfig("synthetic-user", "synthetic-password", null, null, null, null, null)
+        val token = TokenConfig("synthetic-token", null, null, null, null, null)
+        private val pendingCallId = UUID.randomUUID()
+        private lateinit var method: java.lang.reflect.Method
+        private lateinit var requestId: String
+        private var typedBeforeError = 0
+        private var legacyBeforeError = 0
+
+        init {
+            every { sink.pushEvent(capture(observed)) } just Runs
+            every { sink.pushObservation(capture(typedObserved), any(), any()) } just Runs
+            every { target.send(any()) } answers { sent.add(firstArg<Any?>()); Unit }
+            client.callReportV2 = sink
+            actualAttachRpc.set(client, "independent-real-attach-rpc")
+        }
+
+        fun select(methodName: String, config: Any) {
+            method = TelnyxClient::class.java.getDeclaredMethod(methodName, config.javaClass,
+                TxSocket::class.java, Function0::class.java).apply { isAccessible = true }
+        }
+
+        private fun clear() {
+            observed.clear(); typedObserved.clear(); sent.clear()
+        }
+
+        private fun invoke(guard: () -> Boolean) {
+            method.invoke(client, if (methodNameIsCredential()) credential else token, target, guard)
+        }
+
+        private fun methodNameIsCredential() = (method.parameterTypes.first() == CredentialConfig::class.java)
+
+        fun withoutPushReportsNothing() {
+            clear(); pending.set(client, false)
+            invoke({ true })
+            assertTrue(observed.isEmpty() && typedObserved.isEmpty()) // attach_call=true without a push is not a push attach.
+        }
+
+        fun cancelledFinalGuardReportsNothing() {
+            clear(); pending.set(client, true); pendingId.set(client, pendingCallId)
+            var guards = 0
+            invoke({ ++guards == 1 })
+            assertEquals(2, guards)
+            assertTrue(observed.isEmpty()); assertTrue(typedObserved.isEmpty()); assertTrue(sent.isEmpty())
+        }
+
+        fun finalGuardReportsStartedAttempt() {
+            clear(); pending.set(client, true); pendingId.set(client, pendingCallId)
+            invoke({ true })
+            val request = sent.single() as SendingMessageBody
+            requestId = request.id
+            if (typed) {
+                // Candidate: the SDK-owned typed PushAttachment family is the producer of record.
+                val started = typedObserved.single() as com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.PushAttachment
+                assertEquals(com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.ATTACHMENT_STARTED, started.stage)
+                assertEquals(requestId, started.attemptId)
+                assertTrue(observed.isEmpty())
+            } else {
+                // Published 0.2.3: legacy push events stay the producer of record.
+                val started = observed.single()
+                assertEquals(com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Fact.PUSH_ATTACH_STARTED, started.fact)
+                assertEquals(pendingCallId, started.callId)
+                assertEquals(UUID.fromString(requestId), started.originId)
+                assertTrue(typedObserved.isEmpty())
+            }
+            assertEquals("independent-real-attach-rpc", actualAttachRpc.get(client))
+        }
+
+        fun successOutcomeMatchesStartedOrigin() {
+            if (typed) {
+                val claim = claimClass.getDeclaredConstructor(UUID::class.java, String::class.java,
+                    String::class.java).apply { isAccessible = true }
+                    .newInstance(pendingCallId, "push-success-1", requestId)
+                outcomeMethod.invoke(client, claim, true,
+                    com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.OUTCOME_SUCCEEDED,
+                    null, null, null)
+                val result = typedObserved.last() as com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.PushAttachment
+                assertEquals(com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.ATTACHMENT_RESULT, result.stage)
+                assertEquals(requestId, result.attemptId)
+                assertEquals(com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.OUTCOME_SUCCEEDED, result.outcome)
+                assertEquals("push-success-1", result.push!!.pushId)
+            } else {
+                // Existing INVITE/timeout/error producers call the same legacy outcome helper.
+                val outcome = TelnyxClient::class.java.getDeclaredMethod("reportPushMilestone",
+                    com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Fact::class.java,
+                    UUID::class.java, com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Reason::class.java).apply { isAccessible = true }
+                outcome.invoke(client, com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Fact.PUSH_ATTACH_SUCCEEDED, pendingCallId, null)
+                assertEquals(UUID.fromString(requestId), observed.last().originId)
+            }
+        }
+
+        fun unrelatedErrorReportsNothing() {
+            typedBeforeError = typedObserved.size
+            legacyBeforeError = observed.size
+            client.onErrorReceived(JsonObject().apply { addProperty("id", UUID.randomUUID().toString()) }, -32001)
+            assertEquals(legacyBeforeError, observed.size) // Unrelated authentication errors cannot fail this push.
+            assertEquals(typedBeforeError, typedObserved.size)
+        }
+
+        fun matchingErrorReportsFailedWithSameAttempt() {
+            client.onErrorReceived(JsonObject().apply { addProperty("id", requestId) }, -32001)
+            if (typed) {
+                val failed = typedObserved.last() as com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.PushAttachment
+                assertEquals(com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.ATTACHMENT_RESULT, failed.stage)
+                assertEquals(com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.OUTCOME_FAILED, failed.outcome)
+                assertEquals("server_error", failed.reason)
+                assertEquals(requestId, failed.attemptId)
+                assertEquals(typedBeforeError + 1, typedObserved.size)
+                assertEquals(legacyBeforeError, observed.size)
+            } else {
+                assertEquals(com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Fact.PUSH_ATTACH_FAILED, observed.last().fact)
+                assertEquals(UUID.fromString(requestId), observed.last().originId)
+                assertEquals(legacyBeforeError + 1, observed.size)
+                assertEquals(typedBeforeError, typedObserved.size)
+            }
+        }
     }
 
     @Test

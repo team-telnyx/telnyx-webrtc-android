@@ -23,7 +23,9 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.Person
 import androidx.core.content.getSystemService
 import com.telnyx.webrtc.common.R
+import com.telnyx.webrtc.common.TelnyxCommon
 import com.telnyx.webrtc.sdk.model.PushMetaData
+import com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation
 import timber.log.Timber
 
 /**
@@ -47,10 +49,51 @@ class CallNotificationService @RequiresApi(Build.VERSION_CODES.O) constructor(
         }
 
         /**
-         * Cancel notification and dismiss from system UI
+         * Cancel notification and dismiss from system UI. Call sites that can report
+         * the removal themselves call this after recording; no removal is inferred here.
          */
         fun cancelNotification(context: Context) {
             context.getSystemService<NotificationManager>()?.cancel(NOTIFICATION_ID)
+        }
+    }
+
+    /**
+     * Declared coverage for the surfaces this helper owns. Issued once per process,
+     * only through an attached owner; without one nothing is declared. Dismissal is
+     * left unset because no dismissal callback is wired: an ordinary cancel is a
+     * removal request, never a user dismissal observation.
+     */
+    private val declaredSurfaces = mutableSetOf<String>()
+
+    /** Surface and the notification the platform will present. */
+    private data class IncomingPresentation(val notification: Notification, val surface: String)
+
+    private fun recordConfigured(surface: String) {
+        val shouldRecord = synchronized(declaredSurfaces) { declaredSurfaces.add(surface) }
+        if (!shouldRecord) return
+        runCatching {
+            TelnyxCommon.getInstance().recordV2NativePushObservation(
+                NativePushHelperObservations.coverage(surface))
+        }
+    }
+
+    private fun recordPresentation(stage: String, surface: String, outcome: String?, reason: String?,
+        durationMs: Double?, pushId: String?, messageKind: String?, occurredAtEpochMs: Long?) {
+        runCatching {
+            TelnyxCommon.getInstance().recordV2NativePushObservation(
+                if (stage == CallReportV2NativePushObservation.STAGE_PRESENTATION_REQUESTED) {
+                    NativePushHelperObservations.presentationRequested(surface, pushId, messageKind)
+                } else {
+                    NativePushHelperObservations.presentationResult(surface,
+                        outcome ?: return, reason, durationMs, pushId, messageKind)
+                })
+        }
+    }
+
+    private fun recordRemoval(reason: String?) {
+        runCatching {
+            TelnyxCommon.getInstance().recordV2NativePushObservation(
+                NativePushHelperObservations.removalRequested(reason))
         }
     }
 
@@ -59,6 +102,8 @@ class CallNotificationService @RequiresApi(Build.VERSION_CODES.O) constructor(
 
     init {
         createNotificationChannels()
+        recordConfigured(CallReportV2NativePushObservation.SURFACE_ANDROID_NOTIFICATION)
+        recordConfigured(CallReportV2NativePushObservation.SURFACE_ANDROID_CALLSTYLE)
     }
 
     @RequiresApi(Build.VERSION_CODES.O)
@@ -95,19 +140,51 @@ class CallNotificationService @RequiresApi(Build.VERSION_CODES.O) constructor(
     }
 
     /**
-     * Show incoming call notification
+     * Show incoming call notification. The request and its API result are observed at
+     * the real notify() boundary; a failed result is reported and the original error
+     * keeps propagating so telemetry never changes existing behavior.
      */
-    fun showIncomingCallNotification(txPushMetaData: PushMetaData) {
+    @JvmOverloads
+    fun showIncomingCallNotification(txPushMetaData: PushMetaData, pushId: String? = null,
+        occurredAtEpochMs: Long? = null) {
         Timber.d("Showing incoming call notification: ${txPushMetaData.toJson()}")
-        val notification = try {
+        val presentation = try {
             createIncomingCallNotification(txPushMetaData)
         } catch (failure: Exception) {
             // A broken activity class or missing metadata must never crash the FCM
             // callback; fall back to a plain notification so the push still surfaces.
             Timber.e(failure, "Falling back to basic incoming call notification")
-            basicIncomingCallNotification(txPushMetaData)
+            IncomingPresentation(basicIncomingCallNotification(txPushMetaData),
+                CallReportV2NativePushObservation.SURFACE_ANDROID_NOTIFICATION)
         }
-        notificationManager.notify(NOTIFICATION_ID, notification)
+        presentNotification(presentation.notification, presentation.surface, pushId,
+            CallReportV2NativePushObservation.MESSAGE_KIND_INCOMING_CALL, occurredAtEpochMs = null)
+    }
+
+    private fun presentNotification(notification: Notification, surface: String, pushId: String?,
+        messageKind: String?, occurredAtEpochMs: Long?) {
+        val beganAtMs = android.os.SystemClock.elapsedRealtime()
+        val requestedAtEpochMs = System.currentTimeMillis()
+        recordPresentation(
+            CallReportV2NativePushObservation.STAGE_PRESENTATION_REQUESTED, surface,
+            outcome = null, reason = null, durationMs = null,
+            pushId = pushId, messageKind = messageKind, occurredAtEpochMs = occurredAtEpochMs ?: requestedAtEpochMs)
+        try {
+            notificationManager.notify(NOTIFICATION_ID, notification)
+        } catch (failure: Exception) {
+            recordPresentation(
+                CallReportV2NativePushObservation.STAGE_PRESENTATION_RESULT, surface,
+                outcome = CallReportV2NativePushObservation.OUTCOME_FAILED,
+                reason = failure.javaClass.simpleName,
+                durationMs = (android.os.SystemClock.elapsedRealtime() - beganAtMs).coerceAtLeast(0).toDouble(),
+                pushId = pushId, messageKind = messageKind, occurredAtEpochMs = null)
+            throw failure
+        }
+        recordPresentation(
+            CallReportV2NativePushObservation.STAGE_PRESENTATION_RESULT, surface,
+            outcome = CallReportV2NativePushObservation.OUTCOME_SUCCEEDED, reason = null,
+            durationMs = (android.os.SystemClock.elapsedRealtime() - beganAtMs).coerceAtLeast(0).toDouble(),
+            pushId = pushId, messageKind = messageKind, occurredAtEpochMs = System.currentTimeMillis())
     }
 
     private fun basicIncomingCallNotification(txPushMetaData: PushMetaData): Notification =
@@ -123,21 +200,26 @@ class CallNotificationService @RequiresApi(Build.VERSION_CODES.O) constructor(
             .build()
 
     /**
-     * Show ongoing call notification
+     * Show ongoing call notification. Presentation request and API result are observed
+     * at the real notify() boundary; failures keep their original propagation.
      */
     fun showOngoingCallNotification(txPushMetaData: PushMetaData) {
         Timber.d("Showing ongoing call notification: ${txPushMetaData.toJson()}")
-        notificationManager.notify(NOTIFICATION_ID, createOngoingCallNotification(txPushMetaData))
+        presentNotification(createOngoingCallNotification(txPushMetaData),
+            CallReportV2NativePushObservation.SURFACE_ANDROID_CALLSTYLE,
+            pushId = null, messageKind = null, occurredAtEpochMs = null)
     }
 
     /**
-     * Cancel notification
+     * Cancel notification. The removal is the request only; no outcome or dismissal
+     * is inferred from it.
      */
     fun cancelNotification() {
+        recordRemoval(reason = null)
         notificationManager.cancel(NOTIFICATION_ID)
     }
 
-    private fun createIncomingCallNotification(txPushMetaData: PushMetaData): Notification {
+    private fun createIncomingCallNotification(txPushMetaData: PushMetaData): IncomingPresentation {
         val targetActivityClass = Class.forName(getActivityClassName())
 
         // Intent for full screen activity
@@ -181,7 +263,7 @@ class CallNotificationService @RequiresApi(Build.VERSION_CODES.O) constructor(
         val keyguardManager = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
         if (keyguardManager.isKeyguardLocked) {
             // The screen is locked—build a notification without a full-screen intent.
-            return NotificationCompat.Builder(context, CHANNEL_ID)
+            return IncomingPresentation(NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_stat_contact_phone)
                 .setContentTitle("Incoming Call : ${txPushMetaData.callerName}")
                 .setContentText("Incoming call from: ${txPushMetaData.callerNumber} ")
@@ -200,10 +282,11 @@ class CallNotificationService @RequiresApi(Build.VERSION_CODES.O) constructor(
                 .setAutoCancel(false)
                 .setCategory(NotificationCompat.CATEGORY_CALL)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-                .build()
+                .build(),
+                CallReportV2NativePushObservation.SURFACE_ANDROID_NOTIFICATION)
         } else {
             // The screen is unlocked. Build a call style notification with a full-screen intent.
-            return NotificationCompat.Builder(context, CHANNEL_ID)
+            return IncomingPresentation(NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_stat_contact_phone)
                 .setOngoing(true)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
@@ -216,7 +299,8 @@ class CallNotificationService @RequiresApi(Build.VERSION_CODES.O) constructor(
                     )
                 )
                 .setFullScreenIntent(fullScreenPendingIntent, true)
-                .build()
+                .build(),
+                CallReportV2NativePushObservation.SURFACE_ANDROID_CALLSTYLE)
         }
     }
 

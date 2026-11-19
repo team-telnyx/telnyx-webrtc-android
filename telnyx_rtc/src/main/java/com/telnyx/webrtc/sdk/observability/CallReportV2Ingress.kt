@@ -90,6 +90,13 @@ internal interface CallReportV2Ingress {
     fun signalingFrame(text: String, outbound: Boolean) {}
     fun ready() {}
     fun pushEvent(event: CallReportV2PushEvent) {}
+    /**
+     * SDK-owned typed native-push observation; the reporting factory owns family mapping.
+     * [occurrenceEpochMs] preserves a genuinely observed callback time (host hooks) across
+     * pre-initialization or queued reporting; absent, the boundary captures its own clock.
+     */
+    fun pushObservation(observation: CallReportV2NativePushObservation, token: V2CaptureToken? = null,
+        occurrenceEpochMs: Long? = null) {}
     suspend fun awaitDrain(timeoutMs: Long): Boolean = true
     /** Diagnostic access to locally captured frames; empty for mock sinks. */
     suspend fun capturedFrames(): List<String> = emptyList()

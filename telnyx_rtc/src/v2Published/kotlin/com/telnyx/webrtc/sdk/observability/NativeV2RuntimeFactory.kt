@@ -21,6 +21,16 @@ internal fun createNativeV2Runtime(scope: CoroutineScope, client: TelnyxClient,
 
 internal const val NATIVE_V2_SERVER_GATE_SUPPORTED = false
 
+/**
+ * The published observability contract 0.2.3 has no typed native-push symbols, so
+ * typed observations cannot be decoded here. Legacy push reporting stays in place
+ * and every typed observation is explicitly reported unavailable instead of being
+ * faked as typed success.
+ */
+internal const val NATIVE_V2_TYPED_PUSH_SUPPORTED = false
+
+internal fun decodeNativePushV2(name: String, json: String): EventPayload? = null
+
 internal const val NATIVE_V2_RETARGET_SUPPORTED = false
 
 internal suspend fun retargetV2Runtime(runtime: V2Runtime, config: CallReportV2Config) {

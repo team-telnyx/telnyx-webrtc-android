@@ -62,6 +62,26 @@ class TelnyxCommon private constructor() {
         matching.forEach(owner::recordCallReportV2PushEvent)
     }
 
+    /**
+     * Routes one genuinely observed native-push fact to the attached reporting owner.
+     * Typed observations are recorded only through the owner this process already has:
+     * without an SDK owner nothing is invented, coverage is not faked, and no arbitrary
+     * client is selected. On the published 0.2.3 runtime (or before an owner exists) the
+     * optional legacy fact, when supplied, follows the existing preinit bridge unchanged.
+     */
+    fun recordV2NativePushObservation(observation: com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation,
+        occurrenceEpochMs: Long? = null, call: Call? = null,
+        legacy: com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent? = null) {
+        val client = _telnyxClient
+        if (client != null && client.isCallReportV2NativePushTypedSupported()) {
+            try {
+                client.recordCallReportV2NativePushObservation(observation, occurrenceEpochMs, call)
+            } catch (_: Exception) { /* Telemetry cannot fail helper flows. */ }
+            return
+        }
+        legacy?.let { recordPushTelemetry(it) }
+    }
+
     private var _telnyxClient: TelnyxClient? = null
     val telnyxClient
         get() = _telnyxClient

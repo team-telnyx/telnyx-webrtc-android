@@ -41,10 +41,24 @@ class CallNotificationReceiver : BroadcastReceiver() {
 
             val observedCallId = txPushMetadata?.callId?.let { value -> runCatching { java.util.UUID.fromString(value) }.getOrNull() }
             val observedAction = actionFor(notificationStateValue, observedCallId)
-            if (observedAction != null && observedCallId != null) TelnyxCommon.getInstance().recordPushTelemetry(
-                com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent(
-                    com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Fact.NOTIFICATION_ACTION,
-                    observedCallId, action = observedAction))
+            val actionEpochMs = System.currentTimeMillis()
+            if (observedAction != null && observedCallId != null) {
+                // One semantic observation per variant: typed on supported owners, legacy
+                // otherwise. The action is what this receiver actually observed; it is
+                // never promoted to a click or to a call_action.
+                val callTarget = if (notificationStateValue ==
+                        CallNotificationService.Companion.NotificationState.CANCEL.ordinal) {
+                    TelnyxCommon.getInstance().currentCall
+                } else null
+                TelnyxCommon.getInstance().recordV2NativePushObservation(
+                    NativePushHelperObservations.action(actionName(observedAction),
+                        actionIdFor(notificationStateValue)),
+                    occurrenceEpochMs = actionEpochMs,
+                    call = callTarget,
+                    legacy = com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent(
+                        com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Fact.NOTIFICATION_ACTION,
+                        observedCallId, action = observedAction))
+            }
 
             when (notificationStateValue) {
                 CallNotificationService.Companion.NotificationState.ANSWER.ordinal -> {
@@ -61,9 +75,31 @@ class CallNotificationReceiver : BroadcastReceiver() {
                 }
             }
 
-            // Cancel the notification
+            // The removal follows the observed action; it is the request only, and no
+            // outcome is inferred from it. A bare cancel without a call identity stays
+            // unreported rather than being called a user dismissal.
+            if (observedAction != null) {
+                com.telnyx.webrtc.common.TelnyxCommon.getInstance().recordV2NativePushObservation(
+                    NativePushHelperObservations.removalRequested(actionName(observedAction)),
+                    occurrenceEpochMs = System.currentTimeMillis())
+            }
             CallNotificationService.cancelNotification(context)
         }
+    }
+
+    private fun actionName(action: com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Action): String = when (action) {
+        com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Action.ANSWER ->
+            com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.CALL_ACTION_ANSWER
+        com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Action.REJECT ->
+            com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.CALL_ACTION_DECLINE
+        com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Action.END ->
+            com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.CALL_ACTION_END
+    }
+
+    private fun actionIdFor(notificationStateValue: Int): String = when (notificationStateValue) {
+        CallNotificationService.Companion.NotificationState.ANSWER.ordinal -> ACTION_ID_ANSWER_INCOMING
+        CallNotificationService.Companion.NotificationState.REJECT.ordinal -> ACTION_ID_REJECT_INCOMING
+        else -> ACTION_ID_END_ONGOING
     }
 
     private fun handleAnswerCall(context: Context, txPushMetadata: PushMetaData?) {
@@ -118,6 +154,10 @@ class CallNotificationReceiver : BroadcastReceiver() {
     }
 
     companion object {
+        internal const val ACTION_ID_ANSWER_INCOMING = "answer_incoming"
+        internal const val ACTION_ID_REJECT_INCOMING = "reject_incoming"
+        internal const val ACTION_ID_END_ONGOING = "end_ongoing"
+
         /**
          * Maps a notification state to the observed user action for telemetry.
          *

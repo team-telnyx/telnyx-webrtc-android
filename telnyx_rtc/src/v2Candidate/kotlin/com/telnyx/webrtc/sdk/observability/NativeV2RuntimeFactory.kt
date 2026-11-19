@@ -21,6 +21,20 @@ internal fun createNativeV2Runtime(scope: CoroutineScope, client: TelnyxClient,
 
 internal const val NATIVE_V2_SERVER_GATE_SUPPORTED = true
 
+/**
+ * The candidate shared contract owns the six native-push families, so SDK-owned
+ * observations decode through the exact shared decoder before the authenticated
+ * observe call. A decode failure drops the observation only; it never blocks the
+ * reporting boundary and never suppresses business errors.
+ */
+internal const val NATIVE_V2_TYPED_PUSH_SUPPORTED = true
+
+internal fun decodeNativePushV2(name: String, json: String): EventPayload? = try {
+    NativePushEvents.decode(name, json)
+} catch (_: kotlinx.serialization.SerializationException) {
+    null
+}
+
 internal const val NATIVE_V2_RETARGET_SUPPORTED = true
 
 internal suspend fun retargetV2Runtime(runtime: V2Runtime, config: CallReportV2Config) {

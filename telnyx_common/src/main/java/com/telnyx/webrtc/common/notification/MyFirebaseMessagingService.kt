@@ -94,21 +94,27 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
         Timber.d("Message Received From Firebase Priority: ${remoteMessage.priority}")
         Timber.d("Message Received From Firebase: ${remoteMessage.originalPriority}")
 
+        // Integration-created correlation for this one locally-forwarded input. It links
+        // the observations this helper produced from one FCM callback and is never a
+        // provider delivery proof; the SDK mints its own correlation for its own chain.
+        val pushId = UUID.randomUUID().toString()
+        val channel = if (remoteMessage.notification != null) CHANNEL_FCM_NOTIFICATION else CHANNEL_FCM_DATA
+
         when (val receipt = PushReceiptParser.parse(remoteMessage.data)) {
             is PushReceipt.Cleanup -> {
                 Timber.d("Call notification cleanup message received: ${receipt.kind.name.lowercase(Locale.ROOT)}")
-                recordPushReceipt(receipt.callId, receipt.kind, remoteMessage.messageId,
+                recordPushReceipt(pushId, channel, receipt.callId, receipt.kind, remoteMessage.messageId,
                     receiptEpochMs, receiptMonotonicMs)
-                dismissIncomingCallNotification()
+                dismissIncomingCallNotification(pushId, receipt.kind)
             }
             is PushReceipt.Incoming -> {
-                recordPushReceipt(receipt.callId, messageKind = null, deliveryId = remoteMessage.messageId,
+                recordPushReceipt(pushId, channel, receipt.callId, messageKind = null, deliveryId = remoteMessage.messageId,
                     receiptEpochMs = receiptEpochMs, receiptMonotonicMs = receiptMonotonicMs)
                 // Initialize CallNotificationService if needed
                 if (callNotificationService == null) {
                     callNotificationService = CallNotificationService(this, CallNotificationReceiver::class.java)
                 }
-                callNotificationService?.showIncomingCallNotification(receipt.metadata)
+                callNotificationService?.showIncomingCallNotification(receipt.metadata, pushId, receiptEpochMs)
             }
             PushReceipt.Unrecognized -> {
                 Timber.d("Push data did not contain a known message or valid call metadata; using legacy notification")
@@ -117,12 +123,18 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
         }
     }
 
-    private fun recordPushReceipt(callId: UUID?, messageKind: CallReportV2PushEvent.MessageKind?,
+    private fun recordPushReceipt(pushId: String, channel: String, callId: UUID?,
+        messageKind: CallReportV2PushEvent.MessageKind?,
         deliveryId: String?, receiptEpochMs: Long, receiptMonotonicMs: Long) {
         callId ?: return
         runCatching {
-            com.telnyx.webrtc.common.TelnyxCommon.getInstance().recordPushTelemetry(
-                CallReportV2PushEvent(
+            com.telnyx.webrtc.common.TelnyxCommon.getInstance().recordV2NativePushObservation(
+                NativePushHelperObservations.receipt(pushId, channel,
+                    messageKind?.name?.lowercase(Locale.ROOT)
+                        ?: com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.MESSAGE_KIND_INCOMING_CALL,
+                    deliveryId),
+                occurrenceEpochMs = receiptEpochMs,
+                legacy = CallReportV2PushEvent(
                     CallReportV2PushEvent.Fact.PUSH_RECEIVED, callId,
                     messageKind = messageKind,
                     originId = CallReportV2PushEvent.originFor(
@@ -130,6 +142,54 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
                         deliveryId = deliveryId, messageKind = messageKind),
                     observedAtEpochMs = receiptEpochMs, observedAtMonotonicMs = receiptMonotonicMs))
         }.onFailure { Timber.e(it, "Failed to record push receipt telemetry") }
+    }
+
+    /**
+     * The application-scope onDeletedMessages callback. It carries no affected message
+     * IDs and no counts, so the payload carries no push context and no loss attribution;
+     * nothing here can mark an affected call.
+     */
+    override fun onDeletedMessages() {
+        super.onDeletedMessages()
+        runCatching {
+            com.telnyx.webrtc.common.TelnyxCommon.getInstance().recordV2NativePushObservation(
+                NativePushHelperObservations.fcmDeleted(),
+                occurrenceEpochMs = System.currentTimeMillis())
+        }.onFailure { Timber.e(it, "Failed to record FCM deletion diagnostic") }
+    }
+
+    /**
+     * A real FCM token was observed as available to this integration. Token values are
+     * never recorded; the state alone is the observation.
+     */
+    private fun recordTokenAvailable(occurredAtEpochMs: Long) {
+        runCatching {
+            com.telnyx.webrtc.common.TelnyxCommon.getInstance().recordV2NativePushObservation(
+                NativePushHelperObservations.tokenAvailable(),
+                occurrenceEpochMs = occurredAtEpochMs)
+        }.onFailure { Timber.e(it, "Failed to record push registration telemetry") }
+    }
+
+    /**
+     * The cleanup flow asked the platform to remove the incoming call notification.
+     * This is the request only; the prompting cleanup kind is reported, never re-read
+     * as a call outcome.
+     */
+    private fun dismissIncomingCallNotification(pushId: String, kind: CallReportV2PushEvent.MessageKind) {
+        val removalEpochMs = System.currentTimeMillis()
+        runCatching {
+            com.telnyx.webrtc.common.TelnyxCommon.getInstance().recordV2NativePushObservation(
+                NativePushHelperObservations.cleanupRemoval(pushId, kind.name.lowercase(Locale.ROOT)),
+                occurrenceEpochMs = removalEpochMs)
+        }.onFailure { Timber.e(it, "Failed to record notification removal telemetry") }
+
+        CallNotificationService.cancelNotification(this)
+
+        val serviceIntent = Intent(this, LegacyCallNotificationService::class.java).apply {
+            putExtra("action", LegacyCallNotificationService.STOP_ACTION)
+            action = LegacyCallNotificationService.STOP_ACTION
+        }
+        stopService(serviceIntent)
     }
 
     private fun startLegacyServiceWith(metadata: String?) {
@@ -145,6 +205,7 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
      * is initially generated so this is where you would retrieve the token.
      */
     override fun onNewToken(token: String) {
+        recordTokenAvailable(System.currentTimeMillis())
         sendRegistrationToServer(token)
     }
 
@@ -165,18 +226,11 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
         }
     }
 
-    private fun dismissIncomingCallNotification() {
-        CallNotificationService.cancelNotification(this)
-
-        val serviceIntent = Intent(this, LegacyCallNotificationService::class.java).apply {
-            putExtra("action", LegacyCallNotificationService.STOP_ACTION)
-            action = LegacyCallNotificationService.STOP_ACTION
-        }
-        stopService(serviceIntent)
-    }
-
     companion object {
         private const val METADATA_DATA_KEY = "metadata"
+
+        const val CHANNEL_FCM_DATA = "fcm_data"
+        const val CHANNEL_FCM_NOTIFICATION = "fcm_notification"
 
         const val ANSWER_REQUEST_CODE = 0
         const val REJECT_REQUEST_CODE = 1

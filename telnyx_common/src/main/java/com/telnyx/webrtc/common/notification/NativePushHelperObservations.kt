@@ -1,0 +1,119 @@
+package com.telnyx.webrtc.common.notification
+
+import com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation
+
+/**
+ * SDK-owned typed native-push facts observed by this helper. Every value here comes
+ * from a boundary the helper actually observed: the FCM service callback, the
+ * notification presentation API, the notification action receiver, and the removal
+ * requests it issues. Nothing is invented: no swipe dismissal, no fullscreen-launch
+ * click, no OS observers beyond the callbacks the helper already runs.
+ */
+internal object NativePushHelperObservations {
+
+    /**
+     * Declared coverage for a helper-owned surface. Dismissal stays unset: no dismissal
+     * callback is wired, and an ordinary cancel is never a dismissal observation.
+     */
+    fun coverage(surface: String): CallReportV2NativePushObservation.CallNotification =
+        CallReportV2NativePushObservation.CallNotification(
+            stage = CallReportV2NativePushObservation.STAGE_CONFIGURED,
+            source = CallReportV2NativePushObservation.SOURCE_SDK_ENTRY,
+            surface = surface,
+            uiOwner = CallReportV2NativePushObservation.UI_OWNER_TELNYX_COMMON,
+            instrumentation = CallReportV2NativePushObservation.Instrumentation(
+                receipt = CallReportV2NativePushObservation.INSTRUMENTED,
+                presentation = CallReportV2NativePushObservation.INSTRUMENTED,
+                actions = CallReportV2NativePushObservation.INSTRUMENTED))
+
+    /** A genuine FCM callback handed the payload over; stage received is only ever reported here. */
+    fun receipt(pushId: String, channel: String, messageKind: String?,
+        providerMessageId: String?): CallReportV2NativePushObservation.PushNotification =
+        CallReportV2NativePushObservation.PushNotification(
+            stage = CallReportV2NativePushObservation.STAGE_RECEIVED,
+            source = CallReportV2NativePushObservation.SOURCE_FCM_CALLBACK,
+            push = CallReportV2NativePushObservation.Push(
+                pushId = pushId,
+                providerMessageId = providerMessageId,
+                provider = "fcm",
+                channel = channel,
+                messageKind = messageKind))
+
+    /** The cleanup flow asked the platform to remove the incoming call notification. */
+    fun cleanupRemoval(pushId: String, messageKind: String): CallReportV2NativePushObservation.CallNotification =
+        CallReportV2NativePushObservation.CallNotification(
+            stage = CallReportV2NativePushObservation.STAGE_REMOVAL_REQUESTED,
+            source = CallReportV2NativePushObservation.SOURCE_NOTIFICATION_API,
+            push = CallReportV2NativePushObservation.Push(
+                pushId = pushId,
+                messageKind = messageKind),
+            reason = messageKind)
+
+    /** A real FCM token was observed as available; the token value is never recorded. */
+    fun tokenAvailable(): CallReportV2NativePushObservation.PushRegistration =
+        CallReportV2NativePushObservation.PushRegistration(
+            state = CallReportV2NativePushObservation.REGISTRATION_TOKEN_AVAILABLE,
+            source = CallReportV2NativePushObservation.SOURCE_FCM_CALLBACK,
+            provider = "fcm")
+
+    /** The integration observed no usable token; not a claim about the provider's answer. */
+    fun tokenUnavailable(): CallReportV2NativePushObservation.PushRegistration =
+        CallReportV2NativePushObservation.PushRegistration(
+            state = CallReportV2NativePushObservation.REGISTRATION_TOKEN_UNAVAILABLE,
+            source = CallReportV2NativePushObservation.SOURCE_SDK_ENTRY,
+            provider = "fcm",
+            reason = "integration_observed_no_usable_token")
+
+    /** Application-scope onDeletedMessages: no push context, no IDs, no counts. */
+    fun fcmDeleted(): CallReportV2NativePushObservation.PushDiagnostic =
+        CallReportV2NativePushObservation.PushDiagnostic(
+            kind = CallReportV2NativePushObservation.DIAGNOSTIC_FCM_MESSAGES_DELETED,
+            source = CallReportV2NativePushObservation.SOURCE_FCM_CALLBACK)
+
+    fun presentationRequested(surface: String, pushId: String?,
+        messageKind: String?): CallReportV2NativePushObservation.CallNotification =
+        CallReportV2NativePushObservation.CallNotification(
+            stage = CallReportV2NativePushObservation.STAGE_PRESENTATION_REQUESTED,
+            source = CallReportV2NativePushObservation.SOURCE_NOTIFICATION_API,
+            surface = surface,
+            uiOwner = CallReportV2NativePushObservation.UI_OWNER_TELNYX_COMMON,
+            push = pushId?.let { id ->
+                CallReportV2NativePushObservation.Push(
+                    pushId = id,
+                    provider = "fcm",
+                    messageKind = messageKind)
+            })
+
+    fun presentationResult(surface: String, outcome: String, reason: String?, durationMs: Double?,
+        pushId: String?, messageKind: String?): CallReportV2NativePushObservation.CallNotification =
+        CallReportV2NativePushObservation.CallNotification(
+            stage = CallReportV2NativePushObservation.STAGE_PRESENTATION_RESULT,
+            source = CallReportV2NativePushObservation.SOURCE_NOTIFICATION_API,
+            surface = surface,
+            uiOwner = CallReportV2NativePushObservation.UI_OWNER_TELNYX_COMMON,
+            push = pushId?.let { id ->
+                CallReportV2NativePushObservation.Push(
+                    pushId = id,
+                    provider = "fcm",
+                    messageKind = messageKind)
+            },
+            outcome = outcome,
+            reason = reason,
+            durationMs = durationMs)
+
+    /** The removal request only; the prompting cause is reported, never a call outcome. */
+    fun removalRequested(reason: String?): CallReportV2NativePushObservation.CallNotification =
+        CallReportV2NativePushObservation.CallNotification(
+            stage = CallReportV2NativePushObservation.STAGE_REMOVAL_REQUESTED,
+            source = CallReportV2NativePushObservation.SOURCE_NOTIFICATION_API,
+            reason = reason)
+
+    /** A real notification action callback; a SDK action is never claimed here. */
+    fun action(action: String, actionId: String): CallReportV2NativePushObservation.CallNotification =
+        CallReportV2NativePushObservation.CallNotification(
+            stage = CallReportV2NativePushObservation.STAGE_ACTION,
+            source = CallReportV2NativePushObservation.SOURCE_OS_CALLBACK,
+            uiOwner = CallReportV2NativePushObservation.UI_OWNER_TELNYX_COMMON,
+            action = action,
+            actionId = actionId)
+}

@@ -24,6 +24,8 @@ import com.telnyx.webrtc.sdk.TelnyxClient.SpeakerMode.SPEAKER
 import com.telnyx.webrtc.sdk.TelnyxClient.SpeakerMode.UNASSIGNED
 import com.telnyx.webrtc.sdk.model.*
 import com.telnyx.webrtc.sdk.model.AudioConstraints
+import com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation
+import com.telnyx.webrtc.sdk.observability.NATIVE_V2_TYPED_PUSH_SUPPORTED
 import com.telnyx.webrtc.sdk.peer.Peer
 import com.telnyx.webrtc.sdk.socket.TxSocket
 import com.telnyx.webrtc.sdk.socket.TxSocketListener
@@ -193,6 +195,9 @@ class TelnyxClient private constructor(
         /** Timeout in milliseconds for reconnection attempts (60 seconds) */
         const val RECONNECT_TIMEOUT: Long = 60000
         internal const val PUSH_INVITE_TIMEOUT_MS: Long = 10000
+
+        /** Upper bound for awaiting the local Call Report V2 observation queue to drain. */
+        internal const val CALL_REPORT_V2_DRAIN_TIMEOUT_MS: Long = 1500
 
         /** Maximum number of reconnection retries when server closes connection during reconnection */
         const val MAX_RECONNECTION_RETRIES = 3
@@ -516,7 +521,12 @@ class TelnyxClient private constructor(
     private var pushMetaData: PushMetaData? = null
     private var pendingPushAppCallId: UUID? = null
     // Telemetry-only identity. Never reuse attachCallId, which controls actual RPC error routing.
-    private var pushTelemetryAttachAttempt: Pair<UUID, UUID>? = null
+    private data class PendingPushAttachAttempt(val callId: UUID, val originId: UUID, val attemptId: String)
+    private var pushTelemetryAttachAttempt: PendingPushAttachAttempt? = null
+    // Integration-created correlation for one forwarded push delivery; never a provider ID
+    // and never inferred from a call UUID.
+    private var pushTelemetryPushId: String? = null
+    private data class PendingPushClaim(val callId: UUID?, val pushId: String?, val attemptId: String?)
     private var pushInviteTimeoutJob: Job? = null
     internal var pushInviteTimeoutMs: Long = PUSH_INVITE_TIMEOUT_MS
 
@@ -531,13 +541,45 @@ class TelnyxClient private constructor(
     }
 
     /**
+     * Host hook for typed native-push observations: custom notification UI, declared
+     * instrumentation coverage, and genuinely observed platform callbacks. Correlation
+     * is optional and only belongs here when the host actually observed it; the SDK
+     * never invents provider delivery IDs from call UUIDs. [occurrenceEpochMs] carries
+     * the host's real callback time so pre-initialization or queued reporting never
+     * rewrites when the event happened. [call] scopes the observation to a call the
+     * host can identify: the capture token is taken from the call before enqueue, and a
+     * call this reporting owner does not own (unknown or already torn down) is rejected
+     * instead of being attributed elsewhere; when omitted the observation stays SDK-wide
+     * under the existing per-active-call fanout rule.
+     */
+    fun recordCallReportV2NativePushObservation(observation: CallReportV2NativePushObservation,
+        occurrenceEpochMs: Long? = null, call: Call? = null) {
+        try { callReportV2?.pushObservation(observation, call?.v2CaptureToken, occurrenceEpochMs) }
+        catch (_: Exception) { /* Telemetry cannot fail call handling. */ }
+    }
+
+    /**
+     * Whether this build can record typed native-push observations. The published
+     * observability runtime 0.2.3 does not; an unavailable report there states the gap
+     * explicitly and is never a delivery acknowledgement.
+     */
+    fun isCallReportV2NativePushTypedSupported(): Boolean = NATIVE_V2_TYPED_PUSH_SUPPORTED
+
+    /** Narrow telemetry isolation: a throwing or malformed observation never changes call handling. */
+    private fun recordV2PushObservation(observation: CallReportV2NativePushObservation,
+        token: com.telnyx.webrtc.sdk.observability.V2CaptureToken? = null) {
+        try { callReportV2?.pushObservation(observation, token) }
+        catch (_: Exception) { /* Telemetry cannot fail call handling. */ }
+    }
+
+    /**
      * Waits at most 1500ms for already-observed V2 events to leave the local pending queue.
      * Best effort only: true is NOT a server acknowledgement or proof of persistence.
      * Intended for background cleanup after the call action has completed, not its critical path.
      */
-    suspend fun awaitCallReportV2Drain(timeoutMs: Long = 1500L): Boolean {
+    suspend fun awaitCallReportV2Drain(timeoutMs: Long = CALL_REPORT_V2_DRAIN_TIMEOUT_MS): Boolean {
         val reporter = callReportV2 ?: return true
-        val boundedTimeout = timeoutMs.coerceIn(0L, 1500L)
+        val boundedTimeout = timeoutMs.coerceIn(0L, CALL_REPORT_V2_DRAIN_TIMEOUT_MS)
         return try {
             withTimeoutOrNull(boundedTimeout) { reporter.awaitDrain(boundedTimeout) } ?: false
         } catch (cancelled: CancellationException) {
@@ -549,7 +591,7 @@ class TelnyxClient private constructor(
         callId: UUID?, reason: com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Reason? = null) {
         if (callId != null) {
             val origin = if (fact.name.startsWith("PUSH_ATTACH_")) synchronized(this) {
-                pushTelemetryAttachAttempt?.takeIf { it.first == callId }?.second
+                pushTelemetryAttachAttempt?.takeIf { it.callId == callId }?.originId
             } else null
             recordCallReportV2PushEvent(com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent(
                 fact, callId, reason = reason,
@@ -563,15 +605,45 @@ class TelnyxClient private constructor(
         val callId = synchronized(this) {
             if (!isCallPendingFromPush) return@synchronized null
             val pending = pushMetaData?.callId.toUuidOrNull() ?: pendingPushAppCallId ?: return@synchronized null
-            pushTelemetryAttachAttempt = pending to origin
+            pushTelemetryAttachAttempt = PendingPushAttachAttempt(pending, origin, requestId)
             pending
         }
-        reportPushMilestone(com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Fact.PUSH_ATTACH_STARTED, callId)
+        if (NATIVE_V2_TYPED_PUSH_SUPPORTED) {
+            callId ?: return
+            recordV2PushObservation(CallReportV2NativePushObservation.PushAttachment(
+                stage = CallReportV2NativePushObservation.ATTACHMENT_STARTED,
+                source = CallReportV2NativePushObservation.SOURCE_SDK_ENTRY,
+                push = pendingPushCorrelation(),
+                attemptId = requestId))
+        } else {
+            reportPushMilestone(com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Fact.PUSH_ATTACH_STARTED, callId)
+        }
+    }
+
+    /** The SDK-owned correlation currently attached to pending push state, when known. */
+    private fun pendingPushCorrelation(): CallReportV2NativePushObservation.Push? =
+        synchronized(this) { pushCorrelation(pushTelemetryPushId) }
+
+    private fun pushCorrelation(pushId: String?): CallReportV2NativePushObservation.Push? = pushId?.let { id ->
+        CallReportV2NativePushObservation.Push(
+            pushId = id,
+            messageKind = CallReportV2NativePushObservation.MESSAGE_KIND_INCOMING_CALL)
     }
 
     private fun processCallFromPush(metaData: PushMetaData, pushWhenActive: Boolean = false) {
-        reportPushMilestone(com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Fact.PUSH_METADATA_PROCESSED,
-            metaData.callId.toUuidOrNull())
+        // SDK-forwarded boundary: the SDK only ever reports processing stages, never an OS
+        // receipt it did not observe. The correlation is minted here, not derived from a
+        // call UUID, and is preserved until the pending push state is claimed or cleared.
+        val telemetryPushId = if (NATIVE_V2_TYPED_PUSH_SUPPORTED) UUID.randomUUID().toString() else null
+        if (NATIVE_V2_TYPED_PUSH_SUPPORTED) {
+            recordV2PushObservation(CallReportV2NativePushObservation.PushNotification(
+                stage = CallReportV2NativePushObservation.STAGE_PROCESSING_STARTED,
+                source = CallReportV2NativePushObservation.SOURCE_SDK_ENTRY,
+                push = pushCorrelation(telemetryPushId)))
+        } else {
+            reportPushMilestone(com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Fact.PUSH_METADATA_PROCESSED,
+                metaData.callId.toUuidOrNull())
+        }
         v2Logger.d("processCallFromPush PushMetaData", metaData.toJson())
         // Write pending push state under the same synchronized(this) lock used by
         // claimPendingPushCall(), clearPendingPushCall(), inviteAppCallId(), and
@@ -585,6 +657,14 @@ class TelnyxClient private constructor(
             // Pass the config's pushWhenActive directly because the session config may not be saved yet
             // (tokenLogin/credentialLogin runs after processCallFromPush in the connect() flow).
             pendingPushAppCallId = pushAppCallId(metaData, pushWhenActive)
+            pushTelemetryPushId = telemetryPushId
+        }
+        if (NATIVE_V2_TYPED_PUSH_SUPPORTED) {
+            recordV2PushObservation(CallReportV2NativePushObservation.PushNotification(
+                stage = CallReportV2NativePushObservation.STAGE_PROCESSING_RESULT,
+                source = CallReportV2NativePushObservation.SOURCE_SDK_ENTRY,
+                push = pushCorrelation(telemetryPushId),
+                outcome = CallReportV2NativePushObservation.OUTCOME_ACCEPTED))
         }
     }
 
@@ -676,6 +756,15 @@ class TelnyxClient private constructor(
 
         val acceptCall =
             calls[callId] ?: throw IllegalStateException("Call not found for ID: $callId")
+
+        if (NATIVE_V2_TYPED_PUSH_SUPPORTED) {
+            recordV2PushObservation(CallReportV2NativePushObservation.CallAction(
+                action = CallReportV2NativePushObservation.CALL_ACTION_ANSWER,
+                source = CallReportV2NativePushObservation.SOURCE_SDK_ENTRY,
+                push = acceptCall.pushObservationCorrelation,
+                interactionSource = CallReportV2NativePushObservation.INTERACTION_SDK_API),
+                token = acceptCall.v2CaptureToken)
+        }
 
         // JS parity (VSDK-393): warn when accepting a call while other
         // non-terminal calls are still active (ANSWER_WHILE_PEER_ACTIVE).
@@ -1205,6 +1294,14 @@ class TelnyxClient private constructor(
         val appFacingCallId = appCallId(signalingCallId)
         val endCall = calls[signalingCallId]
         endCall?.apply {
+            if (NATIVE_V2_TYPED_PUSH_SUPPORTED) {
+                recordV2PushObservation(CallReportV2NativePushObservation.CallAction(
+                    action = CallReportV2NativePushObservation.CALL_ACTION_END,
+                    source = CallReportV2NativePushObservation.SOURCE_SDK_ENTRY,
+                    push = pushObservationCorrelation,
+                    interactionSource = CallReportV2NativePushObservation.INTERACTION_SDK_API),
+                    token = v2CaptureToken)
+            }
             callReportV2?.termination(v2CaptureToken, local = true)
             val uuid: String = UUID.randomUUID().toString()
             // Determine cause code and name based on call state
@@ -2108,6 +2205,16 @@ class TelnyxClient private constructor(
             is CredentialConfig -> config.copy(autoReconnect = false)
             is TokenConfig -> config.copy(autoReconnect = false)
         }
+        if (NATIVE_V2_TYPED_PUSH_SUPPORTED) {
+            recordV2PushObservation(CallReportV2NativePushObservation.CallAction(
+                action = CallReportV2NativePushObservation.CALL_ACTION_DECLINE,
+                source = CallReportV2NativePushObservation.SOURCE_SDK_ENTRY,
+                push = if (txPushMetaData != null) {
+                    CallReportV2NativePushObservation.Push(
+                        messageKind = CallReportV2NativePushObservation.MESSAGE_KIND_INCOMING_CALL)
+                } else null,
+                interactionSource = CallReportV2NativePushObservation.INTERACTION_SDK_API))
+        }
         try {
             emitSocketResponse(SocketResponse.initialised())
             waitingForReg = true
@@ -2445,9 +2552,12 @@ class TelnyxClient private constructor(
         v2Logger.d(message = "Starting post-attach INVITE timeout for push call $pendingCallId")
         pushInviteTimeoutJob = clientScope.launch {
             delay(pushInviteTimeoutMs)
-            val claimedCallId = claimPendingPushCall() ?: return@launch
-            reportPushMilestone(com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Fact.PUSH_ATTACH_FAILED,
-                claimedCallId, com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Reason.INVITE_TIMEOUT)
+            val claimed = claimPendingPushTelemetry() ?: return@launch
+            val claimedCallId = claimed.callId ?: return@launch
+            reportPushAttachOutcome(claimed, succeeded = false,
+                outcome = CallReportV2NativePushObservation.OUTCOME_FAILED, reason = "invite_timeout",
+                token = null,
+                legacyReason = com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Reason.INVITE_TIMEOUT)
 
             val terminationReason = CallTerminationReason(
                 cause = "ORIGINATOR_CANCEL",
@@ -2466,15 +2576,40 @@ class TelnyxClient private constructor(
     }
 
     /** Atomically takes ownership of pending push cleanup for INVITE/BYE/timeout races. */
-    private fun claimPendingPushCall(): UUID? = synchronized(this) {
+    private fun claimPendingPushCall(): UUID? = claimPendingPushTelemetry()?.callId
+
+    private fun claimPendingPushTelemetry(): PendingPushClaim? = synchronized(this) {
         if (!isCallPendingFromPush) return@synchronized null
         val callId = pushMetaData?.callId.toUuidOrNull() ?: pendingPushAppCallId
+        val pushId = pushTelemetryPushId
+        val attemptId = pushTelemetryAttachAttempt?.takeIf { it.callId == callId }?.attemptId
         isCallPendingFromPush = false
         pendingPushAppCallId = null
         pushMetaData = null
+        pushTelemetryPushId = null
         pushInviteTimeoutJob?.cancel()
         pushInviteTimeoutJob = null
-        callId
+        PendingPushClaim(callId, pushId, attemptId)
+    }
+
+    /** One attach start/result pair, emitted exactly once at the observed boundary. */
+    private fun reportPushAttachOutcome(claimed: PendingPushClaim?, succeeded: Boolean,
+        outcome: String?, reason: String?, token: com.telnyx.webrtc.sdk.observability.V2CaptureToken?,
+        legacyReason: com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Reason?) {
+        if (claimed == null) return
+        if (NATIVE_V2_TYPED_PUSH_SUPPORTED) {
+            recordV2PushObservation(CallReportV2NativePushObservation.PushAttachment(
+                stage = CallReportV2NativePushObservation.ATTACHMENT_RESULT,
+                source = CallReportV2NativePushObservation.SOURCE_SDK_ENTRY,
+                push = pushCorrelation(claimed.pushId),
+                outcome = outcome,
+                reason = reason,
+                attemptId = claimed.attemptId), token = token)
+        } else {
+            reportPushMilestone(if (succeeded) com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Fact.PUSH_ATTACH_SUCCEEDED
+                else com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Fact.PUSH_ATTACH_FAILED,
+                claimed.callId, legacyReason)
+        }
     }
 
     private fun emitPendingPushBye(
@@ -3752,11 +3887,13 @@ class TelnyxClient private constructor(
         val isAttachCallError = errorCode == null && id != null && attachCallId == id
         if (isAttachCallError) {
             v2Logger.d(message = "Call Failed Error Received")
-            val pendingCallId = claimPendingPushCall()
-            reportPushMilestone(com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Fact.PUSH_ATTACH_FAILED,
-                pendingCallId, com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Reason.SERVER_ERROR)
+            val claimed = claimPendingPushTelemetry()
+            reportPushAttachOutcome(claimed, succeeded = false,
+                outcome = CallReportV2NativePushObservation.OUTCOME_FAILED, reason = "server_error",
+                token = null,
+                legacyReason = com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Reason.SERVER_ERROR)
             emitError(TelnyxErrorCode.SESSION_NOT_REATTACHED.code, "Call Failed") // SESSION_NOT_REATTACHED — attach-call failure means reattach failed
-            pendingCallId?.let {
+            claimed?.callId?.let {
                 emitPendingPushBye(it, "REMOTE_ERROR", null, null, null)
             }
             disconnectTransientDeclinePushConnection()
@@ -3764,11 +3901,26 @@ class TelnyxClient private constructor(
         }
         // Login with attach_call=true can fail before an INVITE exists. This is
         // telemetry only; preserve the original authentication/retry behavior below.
-        val failedPushLogin = synchronized(this) {
-            pushTelemetryAttachAttempt?.takeIf { isCallPendingFromPush && it.second.toString() == id }?.first
+        val failedPushLogin: UUID? = synchronized(this) {
+            pushTelemetryAttachAttempt?.takeIf { isCallPendingFromPush && it.originId.toString() == id }?.callId
         }
-        reportPushMilestone(com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Fact.PUSH_ATTACH_FAILED,
-            failedPushLogin, com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Reason.SERVER_ERROR)
+        if (NATIVE_V2_TYPED_PUSH_SUPPORTED) {
+            if (failedPushLogin != null) {
+                val attemptId = synchronized(this) {
+                    pushTelemetryAttachAttempt?.takeIf { isCallPendingFromPush && it.callId == failedPushLogin }?.attemptId
+                }
+                recordV2PushObservation(CallReportV2NativePushObservation.PushAttachment(
+                    stage = CallReportV2NativePushObservation.ATTACHMENT_RESULT,
+                    source = CallReportV2NativePushObservation.SOURCE_SDK_ENTRY,
+                    push = pendingPushCorrelation(),
+                    outcome = CallReportV2NativePushObservation.OUTCOME_FAILED,
+                    reason = "server_error",
+                    attemptId = attemptId))
+            }
+        } else {
+            reportPushMilestone(com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Fact.PUSH_ATTACH_FAILED,
+                failedPushLogin, com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Reason.SERVER_ERROR)
+        }
         @Suppress("SwallowedException")
         val errorMessage = try {
             jsonObject.get("error")?.asJsonObject?.get("message")?.asString
@@ -4185,9 +4337,21 @@ class TelnyxClient private constructor(
                 // the alias read depends on. If the read is moved after the claim, the push app call ID is
                 // lost and the alias mapping (registerCallIdAlias) would use the socket ID as the app-facing ID.
                 // INVITE atomically wins against BYE/timeout before the call is exposed.
-                val attachedPushCall = claimPendingPushCall()
-                reportPushMilestone(com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Fact.PUSH_ATTACH_SUCCEEDED,
-                    attachedPushCall)
+                val claimed = claimPendingPushTelemetry()
+                var deferredAttachClaim: PendingPushClaim? = null
+                if (NATIVE_V2_TYPED_PUSH_SUPPORTED) {
+                    // The actual attach result is deferred until the call's capture lease is
+                    // registered below, so the one real observation binds to the call it belongs
+                    // to. Business ordering and the claim itself are untouched.
+                    deferredAttachClaim = claimed
+                    if (claimed?.callId != null) {
+                        pushObservationCorrelation = pushCorrelation(claimed.pushId)
+                    }
+                } else {
+                    reportPushAttachOutcome(claimed, succeeded = true,
+                        outcome = CallReportV2NativePushObservation.OUTCOME_SUCCEEDED, reason = null,
+                        token = null, legacyReason = null)
+                }
                 registerCallIdAlias(appCallId, offerCallId)
                 val remoteSdp = params.get("sdp").asString
 
@@ -4239,6 +4403,11 @@ class TelnyxClient private constructor(
                 beginV2Capture(inbound = true, callerName = callerName, callerNumber = callerNumber,
                     destinationNumber = v2LocalSipIdentity(),
                     customHeaders = customHeaders?.toCustomHeaders()?.associate { it.name to it.value })
+                deferredAttachClaim?.let { deferred ->
+                    reportPushAttachOutcome(deferred, succeeded = true,
+                        outcome = CallReportV2NativePushObservation.OUTCOME_SUCCEEDED, reason = null,
+                        token = v2CaptureToken, legacyReason = null)
+                }
                 bindV2ProviderIds(v2CaptureToken, params)
                 
                 // Start latency tracking when invite is received (for answer delay calculation)
@@ -4741,6 +4910,7 @@ class TelnyxClient private constructor(
             isCallPendingFromPush = false
             pendingPushAppCallId = null
             pushMetaData = null
+            pushTelemetryPushId = null
         }
     }
 

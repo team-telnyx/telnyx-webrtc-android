@@ -146,6 +146,15 @@ class BackgroundCallDeclineService : Service() {
             try {
                 ProfileManager.getProfilesList(this@BackgroundCallDeclineService).lastOrNull()?.let { lastProfile ->
                     val fcmToken = lastProfile.fcmToken ?: ""
+                    if (fcmToken.isBlank()) {
+                        // The integration observed no usable token for this decline
+                        // registration. This says nothing about what the provider returned.
+                        runCatching {
+                            com.telnyx.webrtc.common.TelnyxCommon.getInstance().recordV2NativePushObservation(
+                                NativePushHelperObservations.tokenUnavailable(),
+                                occurrenceEpochMs = System.currentTimeMillis())
+                        }
+                    }
 
                     if (!isActiveOperation(operation)) {
                         Timber.d("Skipping client creation for superseded background decline startId=${operation.startId}")
