@@ -57,6 +57,38 @@ class CallNotificationService @RequiresApi(Build.VERSION_CODES.O) constructor(
         fun cancelNotification(context: Context) {
             context.getSystemService<NotificationManager>()?.cancel(NOTIFICATION_ID)
         }
+
+        /**
+         * One presentation observation at the real notify() boundary. The occurrence time
+         * the caller observed is carried through unchanged so a buffered observation keeps
+         * the time it happened, never the time it was flushed.
+         */
+        internal fun recordPresentationObservation(stage: String, surface: String, outcome: String?,
+            reason: String?, durationMs: Double?, pushId: String?, messageKind: String?,
+            occurredAtEpochMs: Long?) {
+            runCatching {
+                TelnyxCommon.getInstance().recordV2NativePushObservation(
+                    if (stage == CallReportV2NativePushObservation.STAGE_PRESENTATION_REQUESTED) {
+                        NativePushHelperObservations.presentationRequested(surface, pushId, messageKind)
+                    } else {
+                        NativePushHelperObservations.presentationResult(surface,
+                            outcome ?: return, reason, durationMs, pushId, messageKind)
+                    },
+                    occurrenceEpochMs = occurredAtEpochMs)
+            }
+        }
+
+        /**
+         * The removal is requested at the cancel boundary; that moment is the occurrence
+         * and is carried through so buffering never rewrites when it happened.
+         */
+        internal fun recordRemovalObservation(reason: String?) {
+            runCatching {
+                TelnyxCommon.getInstance().recordV2NativePushObservation(
+                    NativePushHelperObservations.removalRequested(reason),
+                    occurrenceEpochMs = System.currentTimeMillis())
+            }
+        }
     }
 
     /**
@@ -76,26 +108,6 @@ class CallNotificationService @RequiresApi(Build.VERSION_CODES.O) constructor(
         runCatching {
             TelnyxCommon.getInstance().recordV2NativePushObservation(
                 NativePushHelperObservations.coverage(surface))
-        }
-    }
-
-    private fun recordPresentation(stage: String, surface: String, outcome: String?, reason: String?,
-        durationMs: Double?, pushId: String?, messageKind: String?, occurredAtEpochMs: Long?) {
-        runCatching {
-            TelnyxCommon.getInstance().recordV2NativePushObservation(
-                if (stage == CallReportV2NativePushObservation.STAGE_PRESENTATION_REQUESTED) {
-                    NativePushHelperObservations.presentationRequested(surface, pushId, messageKind)
-                } else {
-                    NativePushHelperObservations.presentationResult(surface,
-                        outcome ?: return, reason, durationMs, pushId, messageKind)
-                })
-        }
-    }
-
-    private fun recordRemoval(reason: String?) {
-        runCatching {
-            TelnyxCommon.getInstance().recordV2NativePushObservation(
-                NativePushHelperObservations.removalRequested(reason))
         }
     }
 
@@ -167,14 +179,14 @@ class CallNotificationService @RequiresApi(Build.VERSION_CODES.O) constructor(
         messageKind: String?, occurredAtEpochMs: Long?) {
         val beganAtMs = android.os.SystemClock.elapsedRealtime()
         val requestedAtEpochMs = System.currentTimeMillis()
-        recordPresentation(
+        recordPresentationObservation(
             CallReportV2NativePushObservation.STAGE_PRESENTATION_REQUESTED, surface,
             outcome = null, reason = null, durationMs = null,
             pushId = pushId, messageKind = messageKind, occurredAtEpochMs = occurredAtEpochMs ?: requestedAtEpochMs)
         try {
             notificationManager.notify(NOTIFICATION_ID, notification)
         } catch (failure: Exception) {
-            recordPresentation(
+            recordPresentationObservation(
                 CallReportV2NativePushObservation.STAGE_PRESENTATION_RESULT, surface,
                 outcome = CallReportV2NativePushObservation.OUTCOME_FAILED,
                 reason = failure.javaClass.simpleName,
@@ -182,7 +194,7 @@ class CallNotificationService @RequiresApi(Build.VERSION_CODES.O) constructor(
                 pushId = pushId, messageKind = messageKind, occurredAtEpochMs = null)
             throw failure
         }
-        recordPresentation(
+        recordPresentationObservation(
             CallReportV2NativePushObservation.STAGE_PRESENTATION_RESULT, surface,
             outcome = CallReportV2NativePushObservation.OUTCOME_SUCCEEDED, reason = null,
             durationMs = (android.os.SystemClock.elapsedRealtime() - beganAtMs).coerceAtLeast(0).toDouble(),
@@ -217,18 +229,21 @@ class CallNotificationService @RequiresApi(Build.VERSION_CODES.O) constructor(
      * is inferred from it.
      */
     fun cancelNotification() {
-        recordRemoval(reason = null)
+        recordRemovalObservation(reason = null)
         notificationManager.cancel(NOTIFICATION_ID)
     }
 
     private fun createIncomingCallNotification(txPushMetaData: PushMetaData, pushId: String?): IncomingPresentation {
         val targetActivityClass = Class.forName(getActivityClassName())
+        // One push delivery, one push_id: the helper correlation travels inside the
+        // forwarded metadata so the SDK reuses it instead of minting its own.
+        val forwardedMetadata = txPushMetaData.copy(telemetryPushId = pushId)
 
         // Intent for full screen activity
         val fullScreenIntent = Intent(context, targetActivityClass).apply {
             action = Intent.ACTION_VIEW
             putExtra(MyFirebaseMessagingService.EXT_KEY_DO_ACTION, MyFirebaseMessagingService.ACT_OPEN_TO_REPLY)
-            putExtra(MyFirebaseMessagingService.TX_PUSH_METADATA, txPushMetaData.toJson())
+            putExtra(MyFirebaseMessagingService.TX_PUSH_METADATA, forwardedMetadata.toJson())
         }
         val fullScreenPendingIntent = PendingIntent.getActivity(
             context, MyFirebaseMessagingService.OPEN_TO_REPLY_REQUEST_CODE, fullScreenIntent,
@@ -249,7 +264,7 @@ class CallNotificationService @RequiresApi(Build.VERSION_CODES.O) constructor(
         val answerResultIntent = Intent(context, targetActivityClass).apply {
             action = Intent.ACTION_VIEW
             putExtra(MyFirebaseMessagingService.EXT_KEY_DO_ACTION, MyFirebaseMessagingService.ACT_ANSWER_CALL)
-            putExtra(MyFirebaseMessagingService.TX_PUSH_METADATA, txPushMetaData.toJson())
+            putExtra(MyFirebaseMessagingService.TX_PUSH_METADATA, forwardedMetadata.toJson())
             putExtra(NOTIFICATION_PUSH_ID, pushId)
             putExtra(NOTIFICATION_SURFACE, surface)
         }
@@ -261,7 +276,7 @@ class CallNotificationService @RequiresApi(Build.VERSION_CODES.O) constructor(
         // Reject call intent - use broadcast receiver instead of opening main activity
         val rejectResultIntent = Intent(context, notificationReceiverClass).apply {
             putExtra(NOTIFICATION_ACTION, NotificationState.REJECT.ordinal)
-            putExtra(MyFirebaseMessagingService.TX_PUSH_METADATA, txPushMetaData.toJson())
+            putExtra(MyFirebaseMessagingService.TX_PUSH_METADATA, forwardedMetadata.toJson())
             putExtra(NOTIFICATION_PUSH_ID, pushId)
             putExtra(NOTIFICATION_SURFACE, surface)
         }

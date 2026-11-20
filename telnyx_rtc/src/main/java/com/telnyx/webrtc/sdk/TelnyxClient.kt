@@ -647,9 +647,13 @@ class TelnyxClient private constructor(
 
     private fun processCallFromPush(metaData: PushMetaData, pushWhenActive: Boolean = false) {
         // SDK-forwarded boundary: the SDK only ever reports processing stages, never an OS
-        // receipt it did not observe. The correlation is minted here, not derived from a
-        // call UUID, and is preserved until the pending push state is claimed or cleared.
-        val telemetryPushId = if (NATIVE_V2_TYPED_PUSH_SUPPORTED) UUID.randomUUID().toString() else null
+        // receipt it did not observe. The correlation comes from the helper when it carried
+        // one (one push delivery, one push_id end to end), is minted here otherwise, and is
+        // never derived from a call UUID; it is preserved until the pending push state is
+        // claimed or cleared.
+        val telemetryPushId = if (NATIVE_V2_TYPED_PUSH_SUPPORTED) {
+            metaData.telemetryPushId?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
+        } else null
         if (NATIVE_V2_TYPED_PUSH_SUPPORTED) {
             recordV2PushObservation(CallReportV2NativePushObservation.PushNotification(
                 stage = CallReportV2NativePushObservation.STAGE_PROCESSING_STARTED,
@@ -2226,25 +2230,30 @@ class TelnyxClient private constructor(
             is CredentialConfig -> config.fcmToken
             is TokenConfig -> config.fcmToken
         })
-        if (NATIVE_V2_TYPED_PUSH_SUPPORTED) {
-            recordV2PushObservation(CallReportV2NativePushObservation.CallAction(
-                action = CallReportV2NativePushObservation.CALL_ACTION_DECLINE,
-                source = CallReportV2NativePushObservation.SOURCE_SDK_ENTRY,
-                push = if (txPushMetaData != null) {
-                    CallReportV2NativePushObservation.Push(
-                        messageKind = CallReportV2NativePushObservation.MESSAGE_KIND_INCOMING_CALL)
-                } else null,
-                interactionSource = CallReportV2NativePushObservation.INTERACTION_SDK_API))
-        }
         try {
+            // One push delivery, one push_id: the helper correlation carried in the
+            // forwarded metadata is reused for the SDK-owned observations of this decline.
+            val pushMetadata = if (txPushMetaData != null) {
+                Gson().fromJson(txPushMetaData, PushMetaData::class.java)
+            } else null
+            if (NATIVE_V2_TYPED_PUSH_SUPPORTED) {
+                recordV2PushObservation(CallReportV2NativePushObservation.CallAction(
+                    action = CallReportV2NativePushObservation.CALL_ACTION_DECLINE,
+                    source = CallReportV2NativePushObservation.SOURCE_SDK_ENTRY,
+                    push = pushCorrelation(pushMetadata?.telemetryPushId?.takeIf { it.isNotBlank() })
+                        ?: if (txPushMetaData != null) {
+                        CallReportV2NativePushObservation.Push(
+                            messageKind = CallReportV2NativePushObservation.MESSAGE_KIND_INCOMING_CALL)
+                    } else null,
+                    interactionSource = CallReportV2NativePushObservation.INTERACTION_SDK_API))
+            }
             emitSocketResponse(SocketResponse.initialised())
             waitingForReg = true
             invalidateGatewayResponseTimer()
             resetGatewayCounters()
 
             providedHostAddress = if (txPushMetaData != null) {
-                val metadata = Gson().fromJson(txPushMetaData, PushMetaData::class.java)
-                pushMetaData = metadata
+                pushMetaData = pushMetadata
                 providedServerConfig.host
             } else {
                 providedServerConfig.host
@@ -2267,8 +2276,7 @@ class TelnyxClient private constructor(
             if (ConnectivityHelper.isNetworkEnabled(context)) {
                 v2Logger.d(message = "Provided Host Address: $providedHostAddress")
                 if (txPushMetaData != null) {
-                    val metadata = Gson().fromJson(txPushMetaData, PushMetaData::class.java)
-                    voiceSDKID = metadata.voiceSdkId
+                    voiceSDKID = pushMetadata?.voiceSdkId
                 } else if (voiceSDKID != null) {
                     pushMetaData = PushMetaData(
                         callerName = "",

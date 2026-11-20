@@ -12,6 +12,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.arch.core.executor.testing.InstantTaskExecutorRule
 import androidx.lifecycle.LiveData
 import androidx.lifecycle.Observer
+import com.google.gson.Gson
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.telnyx.webrtc.sdk.model.AudioDevice
@@ -39,6 +40,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.setMain
 import org.junit.Before
+import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.jupiter.api.assertDoesNotThrow
@@ -227,6 +229,71 @@ class TelnyxClientTest : BaseTest() {
         )
         assertTrue(typed.filterIsInstance<com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.PushRegistration>().isEmpty())
         client.callReportV2 = null
+    }
+
+    @Test
+    fun `processCallFromPush reuses the helper telemetryPushId for SDK push observations`() {
+        assumeTrue("typed native-push correlation is a candidate-runtime expectation",
+            client.isCallReportV2NativePushTypedSupported())
+        val sink = mockk<com.telnyx.webrtc.sdk.observability.CallReportV2Ingress>(relaxed = true)
+        val typed = mutableListOf<com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation>()
+        every { sink.pushObservation(capture(typed), any(), any()) } just Runs
+        client.callReportV2 = sink
+        val callId = UUID.randomUUID().toString()
+        val metadata = PushMetaData(
+            callerName = "caller", callerNumber = "+1000", callId = callId,
+            telemetryPushId = "helper-push-1")
+        client.connect(
+            TxServerConfiguration(),
+            TokenConfig("synthetic-token", null, null, "synthetic-fcm-token", null, null),
+            metadata.toJson(),
+            true,
+        )
+        val processing = typed.filterIsInstance<com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.PushNotification>()
+        assertTrue(processing.isNotEmpty())
+        processing.forEach { observation ->
+            assertEquals("helper-push-1", observation.push?.pushId)
+        }
+        client.callReportV2 = null
+    }
+
+    @Test
+    fun `processCallFromPush mints a correlation that is never the call id when metadata carries none`() {
+        assumeTrue("typed native-push correlation is a candidate-runtime expectation",
+            client.isCallReportV2NativePushTypedSupported())
+        val sink = mockk<com.telnyx.webrtc.sdk.observability.CallReportV2Ingress>(relaxed = true)
+        val typed = mutableListOf<com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation>()
+        every { sink.pushObservation(capture(typed), any(), any()) } just Runs
+        client.callReportV2 = sink
+        val callId = UUID.randomUUID().toString()
+        val metadata = PushMetaData(
+            callerName = "caller", callerNumber = "+1000", callId = callId)
+        client.connect(
+            TxServerConfiguration(),
+            TokenConfig("synthetic-token", null, null, "synthetic-fcm-token", null, null),
+            metadata.toJson(),
+            true,
+        )
+        val processing = typed.filterIsInstance<com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.PushNotification>()
+        assertTrue(processing.isNotEmpty())
+        val minted = processing.mapNotNull { it.push?.pushId }.distinct()
+        assertEquals(1, minted.size)
+        UUID.fromString(minted.single())
+        assertTrue(minted.single() != callId)
+        client.callReportV2 = null
+    }
+
+    @Test
+    fun `push metadata stays backward compatible on the wire without telemetryPushId`() {
+        val legacyJson = """{"caller_name":"caller","caller_number":"+1000","call_id":"${UUID.randomUUID()}"}"""
+        val parsed = Gson().fromJson(legacyJson, PushMetaData::class.java)
+        assertNull(parsed.telemetryPushId)
+        assertEquals("caller", parsed.callerName)
+
+        val roundTripped = Gson().fromJson(
+            parsed.copy(telemetryPushId = "helper-push-1").toJson(), PushMetaData::class.java)
+        assertEquals("helper-push-1", roundTripped.telemetryPushId)
+        assertEquals(parsed.callId, roundTripped.callId)
     }
 
     @Test
