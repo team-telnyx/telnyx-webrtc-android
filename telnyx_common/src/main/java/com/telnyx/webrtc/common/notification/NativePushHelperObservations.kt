@@ -101,12 +101,21 @@ internal object NativePushHelperObservations {
             reason = reason,
             durationMs = durationMs)
 
-    /** The removal request only; the prompting cause is reported, never a call outcome. */
-    fun removalRequested(reason: String?): CallReportV2NativePushObservation.CallNotification =
+    /**
+     * The removal request only; the prompting cause is reported, never a call outcome.
+     * The push correlation travels when the helper minted one for the delivery that
+     * presented the notification, so the removal joins the same push's observations.
+     */
+    fun removalRequested(reason: String?, pushId: String? = null): CallReportV2NativePushObservation.CallNotification =
         CallReportV2NativePushObservation.CallNotification(
             stage = CallReportV2NativePushObservation.STAGE_REMOVAL_REQUESTED,
             source = CallReportV2NativePushObservation.SOURCE_NOTIFICATION_API,
-            reason = reason)
+            reason = reason,
+            push = pushId?.let { id ->
+                CallReportV2NativePushObservation.Push(
+                    pushId = id,
+                    provider = "fcm")
+            })
 
     /**
      * A real notification action callback on a helper-owned surface. The action is what

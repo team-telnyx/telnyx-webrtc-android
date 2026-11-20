@@ -111,6 +111,27 @@ class NativePushHelperObservationsTest {
         assertNull(bare.uiOwner)
     }
 
+    @Test fun `decline and cleanup removal requests carry the helper push correlation`() {
+        val decline = NativePushHelperObservations.removalRequested(
+            CallReportV2NativePushObservation.CALL_ACTION_DECLINE, "push-decline-1")
+        assertEquals(CallReportV2NativePushObservation.STAGE_REMOVAL_REQUESTED, decline.stage)
+        assertEquals(CallReportV2NativePushObservation.SOURCE_NOTIFICATION_API, decline.source)
+        assertEquals("decline", decline.reason)
+        val declinePush = requireNotNull(decline.push)
+        assertEquals("push-decline-1", declinePush.pushId)
+        assertEquals("fcm", declinePush.provider)
+
+        val cleanup = NativePushHelperObservations.cleanupRemoval(
+            "push-cleanup-1", CallReportV2NativePushObservation.MESSAGE_KIND_MISSED_CALL)
+        assertEquals(CallReportV2NativePushObservation.STAGE_REMOVAL_REQUESTED, cleanup.stage)
+        assertEquals(CallReportV2NativePushObservation.SOURCE_NOTIFICATION_API, cleanup.source)
+        assertEquals("missed_call", cleanup.reason)
+        assertEquals("push-cleanup-1", requireNotNull(cleanup.push).pushId)
+
+        // No minted correlation -> none invented.
+        assertNull(NativePushHelperObservations.removalRequested("decline", null).push)
+    }
+
     @Test fun `receiver actions map to real callbacks with stable action ids`() {
         val answer = NativePushHelperObservations.action(
             CallReportV2NativePushObservation.CALL_ACTION_ANSWER,

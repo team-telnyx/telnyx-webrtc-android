@@ -65,10 +65,12 @@ class CallNotificationReceiver : BroadcastReceiver() {
 
             // The removal follows the observed action; it is the request only, and no
             // outcome is inferred from it. A bare cancel without a call identity stays
-            // unreported rather than being called a user dismissal.
+            // unreported rather than being called a user dismissal. The helper minted
+            // correlation for the delivery that presented the notification joins the
+            // removal so it links to the same push's earlier observations.
             if (observedAction != null) {
                 com.telnyx.webrtc.common.TelnyxCommon.getInstance().recordV2NativePushObservation(
-                    NativePushHelperObservations.removalRequested(actionName(observedAction)),
+                    NativePushHelperObservations.removalRequested(actionName(observedAction), pushId),
                     occurrenceEpochMs = System.currentTimeMillis())
             }
             CallNotificationService.cancelNotification(context)

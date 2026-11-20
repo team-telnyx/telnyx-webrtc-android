@@ -71,37 +71,41 @@ class TelnyxCommon private constructor() {
         }
     }
 
-    /** Transfers only this push call's pending observations to its dedicated decline owner. */
+    /** Arms the dedicated decline owner to receive the buffered observations once its
+     * decline login session binds (the legacy facts for this push call still drain now,
+     * unchanged); delivery waits so the observations are serialized on the owner's
+     * configured environment, not before it is known. */
     @Synchronized
     internal fun drainPushTelemetry(callId: java.util.UUID, owner: TelnyxClient) {
-        drainPendingNativePushObservations(owner)
+        owner.onSessionBound = { drainPendingNativePushObservations(owner) }
         val matching = pendingPushTelemetry.filter { it.callId == callId }
         pendingPushTelemetry.removeAll { it.callId == callId }
         matching.forEach(owner::recordCallReportV2PushEvent)
     }
 
     /**
-     * Routes one genuinely observed native-push fact to the attached reporting owner.
-     * Typed observations are recorded only through the owner this process already has:
-     * without an SDK owner nothing is invented, coverage is not faked, and no arbitrary
-     * client is selected. When no owner exists yet (app backgrounded, pre-login push
-     * handling), the observation is buffered with its original occurrence time and
-     * handed to the reporting owner when the push-triggered client attaches, so it
-     * lands in the same report as the later events. On the published 0.2.3 runtime
-     * (or before an owner exists) the optional legacy fact, when supplied, follows
-     * the existing preinit bridge unchanged.
+     * Routes one genuinely observed native-push fact to a reporting owner that can
+     * currently report. Typed observations are recorded only through the owner this
+     * process already has while its login session is bound: without an SDK owner, or
+     * while the owner is attached but disconnected (for example after the app's
+     * onStop disconnect), nothing is delivered, coverage is not faked, and no arbitrary
+     * client is selected — the observation is buffered with its original occurrence
+     * time and handed over when the owner binds a login session on its configured
+     * environment, so it lands in the same report as the later events. On the
+     * published 0.2.3 runtime (or before an owner exists) the optional legacy fact,
+     * when supplied, follows the existing preinit bridge unchanged.
      */
     fun recordV2NativePushObservation(observation: com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation,
         occurrenceEpochMs: Long? = null, call: Call? = null,
         legacy: com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent? = null) {
         val client = _telnyxClient
-        if (client != null && client.isCallReportV2NativePushTypedSupported()) {
+        if (client != null && client.isSessionBound && client.isCallReportV2NativePushTypedSupported()) {
             try {
                 client.recordCallReportV2NativePushObservation(observation, occurrenceEpochMs, call)
             } catch (_: Exception) { /* Telemetry cannot fail helper flows. */ }
             return
         }
-        if (client == null) {
+        if (client == null || !client.isSessionBound) {
             bufferPendingNativePushObservation(observation, occurrenceEpochMs)
         }
         legacy?.let { recordPushTelemetry(it) }
@@ -144,19 +148,20 @@ class TelnyxCommon private constructor() {
     }
 
     /**
-     * Hands every pre-session observation to the reporting owner that just attached,
-     * in original occurrence order and with the original occurrence time. A client
-     * build that cannot record typed observations keeps its queue; nothing is invented.
+     * Hands every buffered pre-session observation to the reporting owner once its
+     * login session is bound on the configured environment, in original occurrence
+     * order and with the original occurrence time. A client build that cannot record
+     * typed observations keeps its queue; nothing is invented.
      */
     @Synchronized
     internal fun drainPendingNativePushObservations(owner: TelnyxClient) {
-        if (!owner.isCallReportV2NativePushTypedSupported()) return
+        if (!owner.isSessionBound || !owner.isCallReportV2NativePushTypedSupported()) return
         while (pendingNativePushObservations.isNotEmpty()) {
             val pending = pendingNativePushObservations.removeFirst()
             try {
                 owner.recordCallReportV2NativePushObservation(
                     pending.observation, pending.occurrenceEpochMs, null)
-            } catch (_: Exception) { /* Telemetry cannot fail attach flows. */ }
+            } catch (_: Exception) { /* Telemetry cannot fail drain flows. */ }
         }
     }
 
@@ -359,7 +364,10 @@ class TelnyxCommon private constructor() {
         return _telnyxClient ?: synchronized(this) {
             _telnyxClient ?: TelnyxClient(context.applicationContext, commonsSdkIdentity).also {
                 _telnyxClient = it
-                drainPendingNativePushObservations(it)
+                // Buffered pre-session observations are delivered when this client binds
+                // a login session on its configured environment (after login confirmed),
+                // never at bare attach — the environment is not known before then.
+                it.onSessionBound = { drainPendingNativePushObservations(it) }
                 while (pendingPushTelemetry.isNotEmpty()) it.recordCallReportV2PushEvent(pendingPushTelemetry.removeFirst())
                 observeConnectionMetrics(it)
             }

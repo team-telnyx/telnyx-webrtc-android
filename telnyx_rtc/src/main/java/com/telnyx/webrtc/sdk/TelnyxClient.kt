@@ -90,6 +90,28 @@ class TelnyxClient private constructor(
         get() = com.telnyx.webrtc.sdk.observability.AndroidV2Installer.installedConfigFor(this)
     @Volatile internal var callReportV2: com.telnyx.webrtc.sdk.observability.CallReportV2Ingress? = null
 
+    /**
+     * Whether this client currently has a bound login session (socket connected and
+     * logged in). Additive, non-breaking accessor: integrations use it to hand
+     * pre-session observations only to a client that can currently report, and to
+     * hold them while it cannot (for example between a disconnect and the next
+     * push-triggered login). Never derived from a call UUID.
+     */
+    val isSessionBound: Boolean
+        get() = synchronized(this) {
+            val currentSocket = socket
+            currentSocket.isConnected && currentSocket.isLoggedIn
+        }
+
+    /**
+     * Invoked after a login session binds (socket connected and logged in), at the
+     * point where the reporting owner's environment is known. Additive hook: the
+     * integration uses it to deliver buffered pre-session observations. Contained
+     * by the invocation sites; telemetry can never affect login behavior.
+     */
+    @Volatile
+    var onSessionBound: (() -> Unit)? = null
+
     /** Configure reporting before login/call creation; identical settings preserve the owner. */
     fun configureCallReportV2(config: com.telnyx.webrtc.sdk.observability.CallReportV2Config): Boolean =
         try {
@@ -3515,6 +3537,9 @@ class TelnyxClient private constructor(
                 confirmedSessionId
             )
         )
+        // Post-commit observation: the session is bound and the reporting owner's
+        // environment is known. Contained so telemetry can never affect login.
+        runCatching { onSessionBound?.invoke() }
     }
 
     /** Latest outstanding LOGIN publication; only its exact correlated response may bind. */
@@ -3563,6 +3588,10 @@ class TelnyxClient private constructor(
         )
 
         socket.isLoggedIn = true
+
+        // The session is bound on the configured environment; buffered pre-session
+        // observations can be delivered. Contained so telemetry can never affect login.
+        runCatching { onSessionBound?.invoke() }
 
         if (reconnecting) {
             // t027: resolve the reconnection state machine on a confirmed

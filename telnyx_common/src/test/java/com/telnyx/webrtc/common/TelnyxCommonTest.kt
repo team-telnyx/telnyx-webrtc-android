@@ -99,10 +99,11 @@ class TelnyxCommonTest {
         assertNull(telnyxCommon.telnyxClient)
         assertEquals(1, telnyxCommon.pendingNativePushObservationCount())
 
-        // The push-triggered owner attaches and receives the buffered observation with
-        // the original occurrence time, so it lands where it happened, not when flushed.
+        // The push-triggered owner binds its session and receives the buffered observation
+        // with the original occurrence time, so it lands where it happened, not when flushed.
         val owner = mockk<com.telnyx.webrtc.sdk.TelnyxClient>(relaxed = true)
         every { owner.isCallReportV2NativePushTypedSupported() } returns true
+        every { owner.isSessionBound } returns true
         telnyxCommon.drainPendingNativePushObservations(owner)
         io.mockk.verify(exactly = 1) {
             owner.recordCallReportV2NativePushObservation(observation, occurredAtEpochMs, null)
@@ -127,6 +128,7 @@ class TelnyxCommonTest {
 
         val owner = mockk<com.telnyx.webrtc.sdk.TelnyxClient>(relaxed = true)
         every { owner.isCallReportV2NativePushTypedSupported() } returns true
+        every { owner.isSessionBound } returns true
         telnyxCommon.drainPendingNativePushObservations(owner)
         observations.take(2).forEach { oldest ->
             io.mockk.verify(exactly = 0) {
@@ -138,6 +140,72 @@ class TelnyxCommonTest {
                 owner.recordCallReportV2NativePushObservation(observation, (index + 2).toLong(), null)
             }
         }
+    }
+
+    @Test
+    fun observationIsBufferedWhileTheAttachedClientCannotReport() {
+        // An owner exists (for example recreated after the app's onStop disconnect) but
+        // its login session is not bound: nothing may be handed to it, because its
+        // instance would never deliver.
+        val client = telnyxCommon.getTelnyxClient(context)
+        org.junit.Assert.assertFalse(client.isSessionBound)
+        val observation = com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.PushNotification(
+            com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.STAGE_RECEIVED,
+            com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.SOURCE_FCM_CALLBACK,
+            push = com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.Push(pushId = "push-stale-owner"))
+
+        telnyxCommon.recordV2NativePushObservation(observation, occurrenceEpochMs = 1_700_000_000_123L)
+
+        // Delivery returns before buffering, so a buffered count of 1 proves nothing was handed over.
+        assertEquals(1, telnyxCommon.pendingNativePushObservationCount())
+    }
+
+    @Test
+    fun bufferedObservationsDrainOnlyOnceTheSessionBindsInOrderWithOriginalTimes() {
+        val first = com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.PushNotification(
+            com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.STAGE_RECEIVED,
+            com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.SOURCE_FCM_CALLBACK,
+            push = com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.Push(pushId = "push-first"))
+        val second = com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.PushNotification(
+            com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.STAGE_RECEIVED,
+            com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.SOURCE_FCM_CALLBACK,
+            push = com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.Push(pushId = "push-second"))
+        telnyxCommon.recordV2NativePushObservation(first, occurrenceEpochMs = 1_000L)
+        telnyxCommon.recordV2NativePushObservation(second, occurrenceEpochMs = 2_000L)
+        val owner = mockk<com.telnyx.webrtc.sdk.TelnyxClient>(relaxed = true)
+        every { owner.isCallReportV2NativePushTypedSupported() } returns true
+
+        // Before the login session binds, nothing drains.
+        every { owner.isSessionBound } returns false
+        telnyxCommon.drainPendingNativePushObservations(owner)
+        io.mockk.verify(exactly = 0) { owner.recordCallReportV2NativePushObservation(any(), any(), any()) }
+        assertEquals(2, telnyxCommon.pendingNativePushObservationCount())
+
+        // Login confirmed: the buffered observations drain in occurrence order, each
+        // with its original time.
+        every { owner.isSessionBound } returns true
+        telnyxCommon.drainPendingNativePushObservations(owner)
+        io.mockk.verifyOrder {
+            owner.recordCallReportV2NativePushObservation(first, 1_000L, null)
+            owner.recordCallReportV2NativePushObservation(second, 2_000L, null)
+        }
+        assertEquals(0, telnyxCommon.pendingNativePushObservationCount())
+    }
+
+    @Test
+    fun attachArmsTheSessionBoundDrainAndPreLoginDrainIsANoOp() {
+        val client = telnyxCommon.getTelnyxClient(context)
+        val observation = com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.PushNotification(
+            com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.STAGE_RECEIVED,
+            com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.SOURCE_FCM_CALLBACK)
+        telnyxCommon.recordV2NativePushObservation(observation, occurrenceEpochMs = 1_700_000_000_123L)
+        assertEquals(1, telnyxCommon.pendingNativePushObservationCount())
+
+        // Attach arms the delivery hook; while the session is unbound the hook is a no-op
+        // and the observation stays buffered for the next bind.
+        org.junit.Assert.assertNotNull(client.onSessionBound)
+        client.onSessionBound?.invoke()
+        assertEquals(1, telnyxCommon.pendingNativePushObservationCount())
     }
 
     @Test
