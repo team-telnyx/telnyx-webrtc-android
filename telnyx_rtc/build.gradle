@@ -83,6 +83,7 @@ android {
 
         buildConfigField("String", "SDK_VERSION", "\"${getVersionName()}\"" ?: "1.0")
         buildConfigField "java.util.concurrent.atomic.AtomicBoolean", "IS_TESTING", "new java.util.concurrent.atomic.AtomicBoolean(false)"
+        buildConfigField "boolean", "CALL_REPORT_V2_PROTOBUF", "${providers.gradleProperty('callReportV2Protobuf').map { it.toBoolean() }.getOrElse(false)}"
     }
 
     buildTypes {
@@ -261,6 +262,9 @@ dependencies {
     implementation 'com.github.team-telnyx.telnyx-shared-module:observability-core:0.2.3'
     implementation 'com.github.team-telnyx.telnyx-shared-module:observability-contract:0.2.3'
     implementation 'com.github.team-telnyx.telnyx-shared-module:observability-transport-ws:0.2.3'
+    if (providers.gradleProperty('callReportV2RuntimeDir').isPresent()) {
+        implementation 'com.github.team-telnyx.telnyx-shared-module:observability-proto:0.2.3'
+    }
 }
 
 android.sourceSets.main.java.srcDir(providers.gradleProperty('callReportV2RuntimeDir').isPresent()
