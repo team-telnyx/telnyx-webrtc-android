@@ -38,7 +38,7 @@ include(":samples:compose_app")
 providers.gradleProperty("callReportV2RuntimeDir").orNull?.let { candidate ->
     includeBuild(candidate) {
         dependencySubstitution {
-            for (capability in listOf("core", "contract", "transport-ws")) {
+            for (capability in listOf("core", "contract", "transport-ws", "proto")) {
                 substitute(module("com.github.team-telnyx.telnyx-shared-module:observability-$capability"))
                     .using(project(":modules:observability:$capability"))
             }
