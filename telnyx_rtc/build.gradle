@@ -83,7 +83,7 @@ android {
 
         buildConfigField("String", "SDK_VERSION", "\"${getVersionName()}\"" ?: "1.0")
         buildConfigField "java.util.concurrent.atomic.AtomicBoolean", "IS_TESTING", "new java.util.concurrent.atomic.AtomicBoolean(false)"
-        buildConfigField "boolean", "CALL_REPORT_V2_PROTOBUF", "${providers.gradleProperty('callReportV2Protobuf').map { it.toBoolean() }.getOrElse(false)}"
+        buildConfigField "boolean", "CALL_REPORT_V2_PROTOBUF", "${providers.gradleProperty('callReportV2Protobuf').map { it.toBoolean() }.getOrElse(true)}"
     }
 
     buildTypes {
