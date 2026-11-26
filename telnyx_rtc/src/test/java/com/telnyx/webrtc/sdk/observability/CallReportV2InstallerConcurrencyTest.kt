@@ -30,6 +30,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okio.ByteString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -95,8 +96,9 @@ class CallReportV2InstallerConcurrencyTest : BaseTest() {
         frames: CopyOnWriteArrayList<JsonObject>,
         loginAccepted: CountDownLatch,
     ) = object : WebSocketListener() {
-        override fun onMessage(webSocket: WebSocket, text: String) {
-            val frame = try { Json.parseToJsonElement(text).jsonObject } catch (_: Exception) { return }
+        // Shared handling for TEXT frames (login RPCs) and BINARY frames (protobuf telemetry
+        // events), decoded back into the same JSON notification the text path delivers.
+        private fun handle(webSocket: WebSocket, frame: JsonObject) {
             if (frame["method"]?.jsonPrimitive?.content == "telnyx_rtc.telemetry_login") {
                 frames.add(frame)
                 webSocket.send(buildJsonObject {
@@ -107,6 +109,14 @@ class CallReportV2InstallerConcurrencyTest : BaseTest() {
             } else if (frame["method"]?.jsonPrimitive?.content == "telnyx_rtc.telemetry") {
                 frames.add(frame)
             }
+        }
+        override fun onMessage(webSocket: WebSocket, text: String) {
+            val frame = try { Json.parseToJsonElement(text).jsonObject } catch (_: Exception) { return }
+            handle(webSocket, frame)
+        }
+        override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+            val frame = CallReportV2ProtobufTestSupport.telemetryNotification(bytes.toByteArray()) ?: return
+            handle(webSocket, frame)
         }
     }
 
@@ -186,8 +196,11 @@ class CallReportV2InstallerConcurrencyTest : BaseTest() {
             assertSame("owner must survive the configuration race", ownerBefore, client.callReportV2)
             assertEquals(false, client.callReportV2InstalledConfig?.development)
             val startedOnWire = wire.first { wireName(it) == "sdk_creation_started" }
-            assertEquals("original creation timestamp must reach the wire unchanged",
-                originalTimestamp, startedOnWire["params"]!!.jsonObject["timestamp"]!!.jsonPrimitive.content)
+            // Binary frames carry Instant-normalized ISO-8601 timestamps, so the wire value is
+            // asserted as the same instant rather than exact JSON text.
+            assertTrue("original creation timestamp must reach the wire unchanged",
+                CallReportV2ProtobufTestSupport.sameTimestamp(
+                    originalTimestamp, startedOnWire["params"]!!.jsonObject["timestamp"]!!.jsonPrimitive.content))
         } finally {
             dispose(client)
             unmockkObject(ConnectivityHelper)
@@ -234,8 +247,11 @@ class CallReportV2InstallerConcurrencyTest : BaseTest() {
             }
             assertSame("owner must survive the restoration", ownerBefore, client.callReportV2)
             val startedOnWire = wire.first { wireName(it) == "sdk_creation_started" }
-            assertEquals("original creation timestamp must reach the wire unchanged",
-                originalTimestamp, startedOnWire["params"]!!.jsonObject["timestamp"]!!.jsonPrimitive.content)
+            // Binary frames carry Instant-normalized ISO-8601 timestamps, so the wire value is
+            // asserted as the same instant rather than exact JSON text.
+            assertTrue("original creation timestamp must reach the wire unchanged",
+                CallReportV2ProtobufTestSupport.sameTimestamp(
+                    originalTimestamp, startedOnWire["params"]!!.jsonObject["timestamp"]!!.jsonPrimitive.content))
         } finally {
             dispose(client)
             unmockkObject(ConnectivityHelper)
@@ -306,8 +322,11 @@ class CallReportV2InstallerConcurrencyTest : BaseTest() {
             val wire = awaitPairOnWire(frames)
             assertOriginalPairOnWire(wire)
             val startedOnWire = wire.first { wireName(it) == "sdk_creation_started" }
-            assertEquals("original creation timestamp must reach the wire unchanged",
-                originalTimestamp, startedOnWire["params"]!!.jsonObject["timestamp"]!!.jsonPrimitive.content)
+            // Binary frames carry Instant-normalized ISO-8601 timestamps, so the wire value is
+            // asserted as the same instant rather than exact JSON text.
+            assertTrue("original creation timestamp must reach the wire unchanged",
+                CallReportV2ProtobufTestSupport.sameTimestamp(
+                    originalTimestamp, startedOnWire["params"]!!.jsonObject["timestamp"]!!.jsonPrimitive.content))
             assertEquals("unretargeted environment must hold on the wire", "production", wireEnvironment(startedOnWire))
         } finally {
             dispose(client)

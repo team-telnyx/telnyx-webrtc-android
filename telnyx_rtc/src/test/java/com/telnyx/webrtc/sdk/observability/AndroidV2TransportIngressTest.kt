@@ -16,6 +16,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.*
 import okhttp3.*
 import okhttp3.mockwebserver.*
+import okio.ByteString
 import org.junit.Test
 import org.junit.Rule
 import org.junit.Assert.*
@@ -97,6 +98,19 @@ class AndroidV2TransportIngressTest : BaseTest() {
         val closedBoth = CountDownLatch(2)
         val sockets = CopyOnWriteArrayList<WebSocket>()
         val server = MockWebServer()
+        // Shared handling for TEXT frames (login RPCs) and BINARY frames (protobuf telemetry
+        // events), decoded back into the same JSON notification the text path delivers.
+        val handleFrame: (WebSocket, JsonObject) -> Unit = { socket, frame ->
+            frames.add(frame)
+            if (frame["method"]?.jsonPrimitive?.content == "telnyx_rtc.telemetry_login") {
+                socket.send(buildJsonObject { put("jsonrpc", "2.0"); put("id", frame["id"]!!); put("result", buildJsonObject {}) }.toString())
+            }
+            if (frame["params"]?.jsonObject?.get("name")?.jsonPrimitive?.content == "signaling_message") rawSignaling.countDown()
+            if (frame["params"]?.jsonObject?.get("name")?.jsonPrimitive?.content == "login_started") {
+                event.countDown()
+                if (frame["params"]?.jsonObject?.get("login_type")?.jsonPrimitive?.content == "token") tokenEvent.countDown()
+            }
+        }
         val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) { sockets.add(webSocket) }
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) { closed.countDown(); closedBoth.countDown() }
@@ -104,15 +118,11 @@ class AndroidV2TransportIngressTest : BaseTest() {
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, reason) }
             override fun onMessage(webSocket: WebSocket, text: String) {
                 val frame = Json.parseToJsonElement(text).jsonObject
-                frames.add(frame)
-                if (frame["method"]?.jsonPrimitive?.content == "telnyx_rtc.telemetry_login") {
-                    webSocket.send(buildJsonObject { put("jsonrpc", "2.0"); put("id", frame["id"]!!); put("result", buildJsonObject {}) }.toString())
-                }
-                if (frame["params"]?.jsonObject?.get("name")?.jsonPrimitive?.content == "signaling_message") rawSignaling.countDown()
-                if (frame["params"]?.jsonObject?.get("name")?.jsonPrimitive?.content == "login_started") {
-                    event.countDown()
-                    if (frame["params"]?.jsonObject?.get("login_type")?.jsonPrimitive?.content == "token") tokenEvent.countDown()
-                }
+                handleFrame(webSocket, frame)
+            }
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                val frame = CallReportV2ProtobufTestSupport.telemetryNotification(bytes.toByteArray()) ?: return
+                handleFrame(webSocket, frame)
             }
         }
         repeat(2) { server.enqueue(MockResponse().withWebSocketUpgrade(listener)) }

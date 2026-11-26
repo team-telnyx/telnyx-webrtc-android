@@ -31,6 +31,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okio.ByteString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -106,10 +107,14 @@ class CallReportV2BootstrapWireTest : BaseTest() {
         val createdIdx = wire.indexOfFirst { eventName(it) == "sdk_created" }
         assertTrue("sdk_creation_started must precede sdk_created on the wire", createdIdx > startedIdx)
         assertTrue("sequence must be monotonically preserved", eventSequence(created.first()) > eventSequence(started.first()))
-        assertEquals(
+        // Binary frames carry Instant-normalized ISO-8601 timestamps, so the wire value is
+        // asserted as the same instant rather than exact JSON text.
+        assertTrue(
             "sdk_creation_started must carry the original constructor timestamp",
-            originalStartedTimestamp,
-            eventParams(started.first())["timestamp"]!!.jsonPrimitive.content
+            CallReportV2ProtobufTestSupport.sameTimestamp(
+                originalStartedTimestamp,
+                eventParams(started.first())["timestamp"]!!.jsonPrimitive.content
+            )
         )
         assertEquals(
             "sdk_created must carry the original creation duration",
@@ -130,22 +135,31 @@ class CallReportV2BootstrapWireTest : BaseTest() {
         val server = MockWebServer()
         val loginAccepted = CountDownLatch(1)
         val frames = CopyOnWriteArrayList<JsonObject>()
+        // Shared handling for TEXT frames (login RPCs) and BINARY frames (protobuf telemetry
+        // events), decoded back into the same JSON notification the text path delivers.
+        val handleFrame: (WebSocket, JsonObject) -> Unit = { socket, frame ->
+            val method = frame["method"]?.jsonPrimitive?.content
+            if (method != null) frameNames.add(method)
+            when (method) {
+                "telnyx_rtc.telemetry_login" -> {
+                    frames.add(frame)
+                    socket.send(buildJsonObject {
+                        put("jsonrpc", "2.0"); put("id", frame["id"]!!); put("result", buildJsonObject { })
+                    }.toString())
+                    loginAccepted.countDown()
+                }
+                "telnyx_rtc.telemetry" -> frames.add(frame)
+                else -> {}
+            }
+        }
         val listener = object : WebSocketListener() {
             override fun onMessage(webSocket: WebSocket, text: String) {
                 val frame = try { Json.parseToJsonElement(text).jsonObject } catch (_: Exception) { return }
-                val method = frame["method"]?.jsonPrimitive?.content
-                if (method != null) frameNames.add(method)
-                when (method) {
-                    "telnyx_rtc.telemetry_login" -> {
-                        frames.add(frame)
-                        webSocket.send(buildJsonObject {
-                            put("jsonrpc", "2.0"); put("id", frame["id"]!!); put("result", buildJsonObject { })
-                        }.toString())
-                        loginAccepted.countDown()
-                    }
-                    "telnyx_rtc.telemetry" -> frames.add(frame)
-                    else -> {}
-                }
+                handleFrame(webSocket, frame)
+            }
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                val frame = CallReportV2ProtobufTestSupport.telemetryNotification(bytes.toByteArray()) ?: return
+                handleFrame(webSocket, frame)
             }
         }
         server.enqueue(MockResponse().withWebSocketUpgrade(listener))
@@ -189,22 +203,31 @@ class CallReportV2BootstrapWireTest : BaseTest() {
         val server = MockWebServer()
         val loginAccepted = CountDownLatch(1)
         val frames = CopyOnWriteArrayList<JsonObject>()
+        // Shared handling for TEXT frames (login RPCs) and BINARY frames (protobuf telemetry
+        // events), decoded back into the same JSON notification the text path delivers.
+        val handleFrame: (WebSocket, JsonObject) -> Unit = { socket, frame ->
+            val method = frame["method"]?.jsonPrimitive?.content
+            if (method != null) frameNames.add(method)
+            when (method) {
+                "telnyx_rtc.telemetry_login" -> {
+                    frames.add(frame)
+                    socket.send(buildJsonObject {
+                        put("jsonrpc", "2.0"); put("id", frame["id"]!!); put("result", buildJsonObject { })
+                    }.toString())
+                    loginAccepted.countDown()
+                }
+                "telnyx_rtc.telemetry" -> frames.add(frame)
+                else -> {}
+            }
+        }
         val listener = object : WebSocketListener() {
             override fun onMessage(webSocket: WebSocket, text: String) {
                 val frame = try { Json.parseToJsonElement(text).jsonObject } catch (_: Exception) { return }
-                val method = frame["method"]?.jsonPrimitive?.content
-                if (method != null) frameNames.add(method)
-                when (method) {
-                    "telnyx_rtc.telemetry_login" -> {
-                        frames.add(frame)
-                        webSocket.send(buildJsonObject {
-                            put("jsonrpc", "2.0"); put("id", frame["id"]!!); put("result", buildJsonObject { })
-                        }.toString())
-                        loginAccepted.countDown()
-                    }
-                    "telnyx_rtc.telemetry" -> frames.add(frame)
-                    else -> {}
-                }
+                handleFrame(webSocket, frame)
+            }
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                val frame = CallReportV2ProtobufTestSupport.telemetryNotification(bytes.toByteArray()) ?: return
+                handleFrame(webSocket, frame)
             }
         }
         server.enqueue(MockResponse().withWebSocketUpgrade(listener))
