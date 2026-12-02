@@ -392,6 +392,7 @@ class AndroidV2Capture(private val client: TelnyxClient,
                 AppState.FOREGROUND -> APP_STATE_FOREGROUND
                 else -> null
             }) else observation
+            if (resolved.correlatedProvider == "fcm") client.observePushProviderFcm()
             val family = resolved.wireFamily()
             val snapshot = try {
                 resolved.wirePayload { newObservationId() }
@@ -791,14 +792,17 @@ class AndroidV2Capture(private val client: TelnyxClient,
                     camera_id_provided = null, is_reattach = reattach,
                     preferred_codecs = options.preferredCodecs?.takeIf { it.isNotEmpty() },
                     custom_header_names = options.customHeaderNames?.takeIf { it.isNotEmpty() }),
-                    // t027: sanitized app-supplied call options (names only for custom headers;
-                    // secrets/tokens/SDP are never in options — see FIELD_DELTA.csv).
-                    options.rawCallOptions,
-                    // t029: the configured server-URL count stays separate from the effective
-                    // count in ice_servers_count (provenance, not the runtime peer state).
-                    extra = buildJsonObject {
-                        put("ice_servers_configured_count", options.configuredIceServerCount.toDouble())
-                    })), timestamp, capture.lease)
+                // t027: sanitized app-supplied call options (names only for custom headers;
+                // secrets/tokens/SDP are never in options — see FIELD_DELTA.csv).
+                options.rawCallOptions,
+                // A8: the live SDK options snapshot (login configuration and the push
+                // wiring this client observed) rides on every call_started.
+                sdk_options = v2CallSdkOptions(),
+                // t029: the configured server-URL count stays separate from the effective
+                // count in ice_servers_count (provenance, not the runtime peer state).
+                extra = buildJsonObject {
+                    put("ice_servers_configured_count", options.configuredIceServerCount.toDouble())
+                })), timestamp, capture.lease)
             }
         }
         override fun state(token: V2CaptureToken, state: NativeCallState) {
@@ -1313,6 +1317,55 @@ class AndroidV2Capture(private val client: TelnyxClient,
     private suspend fun maybeEmitTimings(call: Capture, timestamp: String) {
         if (call.answered && "dtls_connected_ms" in call.timings) emitTimings(call, timestamp, true)
     }
+    /**
+     * SDK options as they exist for a call report at call time: the current login
+     * configuration and the push wiring this client has actually observed (FCM), so
+     * call_started carries the JS-parity live snapshot instead of the honest
+     * construction-time placeholder.
+     */
+    private fun v2CallSdkOptions(): SdkOptions {
+        val snapshot = v2SdkOptions()
+        return SdkOptions(
+            login = snapshot.login,
+            debug = false,
+            login_type = when (login) {
+                LoginType.TOKEN -> SdkOptionsLoginType.TOKEN
+                LoginType.ANONYMOUS -> SdkOptionsLoginType.ANONYMOUS
+                LoginType.GENCRED -> SdkOptionsLoginType.GENCRED
+                else -> SdkOptionsLoginType.SIP_CREDENTIALS
+            },
+            explicit_rtc_provided = false,
+            use_canary = null,
+            skip_trailing = false,
+            region = snapshot.region,
+            keep_connection_alive_on_socket_close = null,
+            hangup_on_before_unload = null,
+            trickle_ice = client.getUseTrickleIce(),
+            prefetch_ice_candidates = client.prefetchIceCandidates,
+            force_relay_candidate = client.getForceRelayCandidate(),
+            muted_mic_on_start = null,
+            push_when_active = null,
+            early_sdp_answer = null,
+            media_permissions_recovery = null,
+            ice_servers = snapshot.iceServers,
+            custom_ice_servers = snapshot.customIceServers,
+            push_provider = client.callReportV2ObservedPushProvider,
+            log_level = snapshot.logLevel,
+            telemetry_enabled = effectiveConfig.enabled,
+        )
+    }
+
+    /** The push provider a typed observation genuinely observed, when one traveled with it. */
+    private val CallReportV2NativePushObservation.correlatedProvider: String?
+        get() = when (this) {
+            is CallReportV2NativePushObservation.PushNotification -> push?.provider
+            is CallReportV2NativePushObservation.CallNotification -> push?.provider
+            is CallReportV2NativePushObservation.PushAttachment -> push?.provider
+            is CallReportV2NativePushObservation.CallAction -> push?.provider
+            is CallReportV2NativePushObservation.PushRegistration -> provider
+            is CallReportV2NativePushObservation.PushDiagnostic -> push?.provider
+        }
+
     private suspend fun emitTimings(call: Capture, timestamp: String, complete: Boolean) {
         if (call.timingsSent) return
         call.timingsSent = true

@@ -822,6 +822,51 @@ class AndroidV2CaptureTest {
         } finally { capture.shutdown() }
     }
 
+    @Test fun `call_started carries the observed fcm wiring in sdk_options`() = runBlocking {
+        val client = client("push-provider-fcm")
+        every { client.callReportV2ObservedPushProvider } returns
+            com.telnyx.webrtc.mobile.shared.observability.contract.v2.SdkOptionsPushProvider.FCM
+        val capture = AndroidV2Capture(client)
+        try {
+            val sink = client.callReportV2!!
+            sink.started(V2CaptureToken(), "provider-call", false, false, true, options)
+            val payload = params(capture.capturedFrames())
+                .first { it["name"]!!.jsonPrimitive.content == "call_started" }["payload"]!!.jsonObject
+            assertEquals("fcm", payload["sdk_options"]!!.jsonObject["push_provider"]!!.jsonPrimitive.content)
+        } finally { capture.shutdown() }
+    }
+    @Test fun `call_started keeps push provider none until fcm wiring is observed`() = runBlocking {
+        val client = client("push-provider-none")
+        every { client.callReportV2ObservedPushProvider } returns
+            com.telnyx.webrtc.mobile.shared.observability.contract.v2.SdkOptionsPushProvider.NONE
+        val capture = AndroidV2Capture(client)
+        try {
+            val sink = client.callReportV2!!
+            sink.started(V2CaptureToken(), "provider-call-none", false, false, true, options)
+            val payload = params(capture.capturedFrames())
+                .first { it["name"]!!.jsonPrimitive.content == "call_started" }["payload"]!!.jsonObject
+            assertEquals("none", payload["sdk_options"]!!.jsonObject["push_provider"]!!.jsonPrimitive.content)
+        } finally { capture.shutdown() }
+    }
+    @Test fun `typed fcm observations mark the client push provider for later calls`() = runBlocking {
+        val client = client("push-provider-typed")
+        var observed = com.telnyx.webrtc.mobile.shared.observability.contract.v2.SdkOptionsPushProvider.NONE
+        every { client.observePushProviderFcm() } answers { observed = com.telnyx.webrtc.mobile.shared.observability.contract.v2.SdkOptionsPushProvider.FCM }
+        every { client.callReportV2ObservedPushProvider } answers { observed }
+        val capture = AndroidV2Capture(client)
+        try {
+            val sink = client.callReportV2!!
+            sink.pushObservation(CallReportV2NativePushObservation.PushRegistration(
+                state = CallReportV2NativePushObservation.REGISTRATION_TOKEN_AVAILABLE,
+                source = CallReportV2NativePushObservation.SOURCE_FCM_CALLBACK,
+                provider = "fcm"))
+            sink.started(V2CaptureToken(), "provider-call-typed", false, false, true, options)
+            val payload = params(capture.capturedFrames())
+                .first { it["name"]!!.jsonPrimitive.content == "call_started" }["payload"]!!.jsonObject
+            assertEquals("fcm", payload["sdk_options"]!!.jsonObject["push_provider"]!!.jsonPrimitive.content)
+        } finally { capture.shutdown() }
+    }
+
     @Test fun `device selection and inventory keep session scope with concurrent calls`() = runBlocking {
         val client = client("devices"); val capture = AndroidV2Capture(client)
         try {

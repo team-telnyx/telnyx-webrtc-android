@@ -91,6 +91,22 @@ class TelnyxClient private constructor(
     @Volatile internal var callReportV2: com.telnyx.webrtc.sdk.observability.CallReportV2Ingress? = null
 
     /**
+     * Push wiring as this client observed it, for call report V2 option reporting. FCM
+     * is observed exactly when the SDK saw a genuine FCM boundary: a push delivery the
+     * SDK processed, or a real push token handed to it at login. The constructor-time
+     * options frame honestly reports nothing observed; call-time frames report the
+     * current observation.
+     */
+    @Volatile
+    internal var callReportV2ObservedPushProvider: com.telnyx.webrtc.mobile.shared.observability.contract.v2.SdkOptionsPushProvider =
+        com.telnyx.webrtc.mobile.shared.observability.contract.v2.SdkOptionsPushProvider.NONE
+
+    internal fun observePushProviderFcm() {
+        callReportV2ObservedPushProvider =
+            com.telnyx.webrtc.mobile.shared.observability.contract.v2.SdkOptionsPushProvider.FCM
+    }
+
+    /**
      * Whether this client currently has a bound login session (socket connected and
      * logged in). Additive, non-breaking accessor: integrations use it to hand
      * pre-session observations only to a client that can currently report, and to
@@ -604,6 +620,7 @@ class TelnyxClient private constructor(
      */
     private fun reportPushRegistrationToken(fcmToken: String?) {
         if (fcmToken.isNullOrBlank()) return
+        observePushProviderFcm()
         recordV2PushObservation(CallReportV2NativePushObservation.PushRegistration(
             state = CallReportV2NativePushObservation.REGISTRATION_TOKEN_AVAILABLE,
             source = CallReportV2NativePushObservation.SOURCE_SDK_ENTRY,
@@ -720,6 +737,7 @@ class TelnyxClient private constructor(
         // A newer push delivery supersedes the previous pending push: its attach attempt
         // (if one was started) gets exactly one terminal outcome, and the previous pending
         // call record ends (never connected, cleanup before any INVITE).
+        observePushProviderFcm()
         val supersededPending = synchronized(this) { isCallPendingFromPush }
         reportSupersededAttachOutcome()
         if (supersededPending) releasePendingPushCallReporting(resolved = false)
@@ -2311,6 +2329,7 @@ class TelnyxClient private constructor(
             val pushMetadata = if (txPushMetaData != null) {
                 Gson().fromJson(txPushMetaData, PushMetaData::class.java)
             } else null
+            if (txPushMetaData != null) observePushProviderFcm()
             if (NATIVE_V2_TYPED_PUSH_SUPPORTED) {
                 recordV2PushObservation(CallReportV2NativePushObservation.CallAction(
                     action = CallReportV2NativePushObservation.CALL_ACTION_DECLINE,
