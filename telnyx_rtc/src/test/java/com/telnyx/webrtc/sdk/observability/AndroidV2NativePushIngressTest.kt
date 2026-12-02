@@ -23,7 +23,7 @@ import java.util.concurrent.TimeUnit
 /**
  * SDK-owned typed native-push facts: exact six-family wire vocabulary, honest
  * absence vs observed zero/false, per-observation identity, the existing SDK-wide
- * per-active-call fanout rule, and the published variant's explicit unavailability
+ * per-active-call fanout rule, and a runtime without the typed decoders reporting
  * with legacy reporting intact. Variant-specific expectations are guarded with
  * Assume so the same harness is exercised by the parent on both variants.
  */
@@ -210,10 +210,10 @@ class AndroidV2NativePushIngressTest {
         assertEquals("call_action", named.wireFamily())
     }
 
-    @Test fun `published capture reports typed support unavailable once and keeps legacy push reporting`() = runBlocking {
-        assumeFalse("published 0.2.3 runtime: typed native push is unavailable there",
+    @Test fun `capture without typed decoders reports typed support unavailable once and keeps legacy push reporting`() = runBlocking {
+        assumeFalse("runtimes without the typed decoders report typed observations unavailable",
             NATIVE_V2_TYPED_PUSH_SUPPORTED)
-        val client = client("push-published"); val capture = AndroidV2Capture(client)
+        val client = client("push-unavailable"); val capture = AndroidV2Capture(client)
         try {
             val sink = client.callReportV2!!
             val callId = java.util.UUID.randomUUID()
@@ -229,11 +229,11 @@ class AndroidV2NativePushIngressTest {
             val unavailable = logs.single()["payload"]!!.jsonObject
             assertEquals("native_push_typed_unavailable", unavailable["message"]!!.jsonPrimitive.content)
             val details = unavailable["details"]!!.jsonObject
-            assertTrue(details["message"]!!.jsonPrimitive.content.contains("0.2.3"))
+            assertTrue(details["message"]!!.jsonPrimitive.content.contains("unavailable"))
             assertFalse(unavailable.keys.contains("push_notification"))
             assertFalse(unavailable.keys.contains("call_action"))
 
-            // Legacy reporting stays the producer of record on the published variant.
+            // Legacy reporting stays the producer of record on runtimes without typed decoders.
             sink.pushEvent(CallReportV2PushEvent(CallReportV2PushEvent.Fact.PUSH_RECEIVED, callId,
                 observedAtEpochMs = 1_000, observedAtMonotonicMs = 10))
             val legacy = params(capture.capturedFrames()).filter { it["name"]!!.jsonPrimitive.content == "logs" }
@@ -270,8 +270,8 @@ class AndroidV2NativePushIngressTest {
         client.callReportV2 = null
     }
 
-    @Test fun `published variant keeps push milestones absent from typed ingress on the live call`() = runBlocking {
-        assumeFalse("published 0.2.3 runtime: legacy milestones stay the producer of record",
+    @Test fun `run without typed decoders keeps push milestones absent from typed ingress on the live call`() = runBlocking {
+        assumeFalse("runtimes without the typed decoders keep legacy milestones as the producer of record",
             NATIVE_V2_TYPED_PUSH_SUPPORTED)
         val client = client("push-lease"); val capture = AndroidV2Capture(client)
         try {
@@ -430,11 +430,11 @@ class AndroidV2NativePushIngressTest {
         } finally { capture.shutdown() }
     }
 
-    @Test fun `published variant keeps a single unavailable record with sdk scope`() = runBlocking {
-        assumeFalse("published 0.2.3 runtime: typed native push is unavailable there",
+    @Test fun `runtime without typed decoders keeps a single unavailable record with sdk scope`() = runBlocking {
+        assumeFalse("runtimes without the typed decoders report typed observations unavailable",
             NATIVE_V2_TYPED_PUSH_SUPPORTED)
         val clock = SteppingClock(6_000)
-        val client = client("published-scope"); val capture = AndroidV2Capture(client, clock = clock)
+        val client = client("unavailable-scope"); val capture = AndroidV2Capture(client, clock = clock)
         try {
             val sink = typed(client)
             sink.pushObservation(processingStarted())

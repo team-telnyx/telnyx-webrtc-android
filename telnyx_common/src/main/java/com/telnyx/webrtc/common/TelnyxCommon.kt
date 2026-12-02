@@ -91,9 +91,9 @@ class TelnyxCommon private constructor() {
      * onStop disconnect), nothing is delivered, coverage is not faked, and no arbitrary
      * client is selected — the observation is buffered with its original occurrence
      * time and handed over when the owner binds a login session on its configured
-     * environment, so it lands in the same report as the later events. On the
-     * published 0.2.3 runtime (or before an owner exists) the optional legacy fact,
-     * when supplied, follows the existing preinit bridge unchanged.
+     * environment, so it lands in the same report as the later events. Before an owner
+     * exists (or with a reporting runtime without the typed decoders) the optional
+     * legacy fact, when supplied, follows the existing preinit bridge unchanged.
      */
     fun recordV2NativePushObservation(observation: com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation,
         occurrenceEpochMs: Long? = null, call: Call? = null,

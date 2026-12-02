@@ -34,7 +34,7 @@ include(":samples:connection_service_app")
 include(":samples:xml_app")
 include(":samples:compose_app")
 
-// Explicit local qualification only. Normal builds keep immutable public 0.2.3.
+// Explicit local qualification only. Normal builds resolve the published public 0.2.4.
 providers.gradleProperty("callReportV2RuntimeDir").orNull?.let { candidate ->
     includeBuild(candidate) {
         dependencySubstitution {

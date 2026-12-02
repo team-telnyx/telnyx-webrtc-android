@@ -581,9 +581,10 @@ class TelnyxClient private constructor(
     }
 
     /**
-     * Whether this build can record typed native-push observations. The published
-     * observability runtime 0.2.3 does not; an unavailable report there states the gap
-     * explicitly and is never a delivery acknowledgement.
+     * Whether this build can record typed native-push observations. The shared
+     * observability runtime 0.2.4 owns the typed native-push decoders; an
+     * unavailable report here would state a real capability gap and is never a
+     * delivery acknowledgement.
      */
     fun isCallReportV2NativePushTypedSupported(): Boolean = NATIVE_V2_TYPED_PUSH_SUPPORTED
 
@@ -598,8 +599,8 @@ class TelnyxClient private constructor(
      * A real push credential was handed to this client at login. The token value is
      * never recorded; only the observed availability is, exactly as it arrived. This
      * is the SDK boundary of the token hand-off, so the event is attributable to the
-     * client instance that logs in. On the published 0.2.3 runtime the capture reports
-     * typed unavailability instead of inventing an event.
+     * client instance that logs in. Without a reporting runtime that owns the typed
+     * decoders the capture reports typed unavailability instead of inventing an event.
      */
     private fun reportPushRegistrationToken(fcmToken: String?) {
         if (fcmToken.isNullOrBlank()) return

@@ -309,8 +309,8 @@ class AndroidV2Capture(private val client: TelnyxClient,
                 "Call Report V2 retargeting only supports environment or endpoint changes; " +
                     "the requested configuration also changes reporting mode")
             !NATIVE_V2_RETARGET_SUPPORTED -> UnsupportedOperationException(
-                "retargetBeforeFirstCredential is unavailable in the published observability runtime 0.2.3; " +
-                    "environment or endpoint changes require candidate runtime capability")
+                "retargetBeforeFirstCredential is unavailable in this observability runtime; " +
+                    "environment or endpoint changes require a reporting runtime with retarget capability")
             client.callReportV2DisabledByServer.get() -> IllegalStateException(
                 "telemetry was disabled by the server; retarget refused")
             else -> null
@@ -343,7 +343,7 @@ class AndroidV2Capture(private val client: TelnyxClient,
                     runtime.observe(EventPayload.Logs(LogEntry(LogEntryLevel.INFO, LogCategory.GENERAL,
                         "native_push_typed_unavailable", buildJsonObject {
                             put("source", "android_sdk")
-                            put("message", "typed native push telemetry is unavailable in the published observability runtime 0.2.3")
+                            put("message", "typed native push telemetry is unavailable in this observability runtime")
                         })), unavailableAt, noActiveCall = true)
                 }
                 return

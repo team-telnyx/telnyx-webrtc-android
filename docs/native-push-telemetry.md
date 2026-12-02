@@ -1,13 +1,14 @@
 # Native push telemetry (Android SDK implementation)
 
-Status: **candidate source, parent qualification pending**. This is the Android
+Status: **published runtime 0.2.4**. This is the Android
 side of the proposed native-push extension of contract 2.1 (six event families,
 `native_push.proto`, contract head `1e88869ac1a5a6555d8e1156d54b674b7b7b9ea3c2`
-pinned in `validation/native-push/inputs/`). The events exist only in the
-pinned proposal: they are not in the published 0.2.3 contract, not in any
-registry, and no transport carries them. The shared KMP source that defines
-`NativePushEvents.decode` is written but its compilation is a parent gate; the
-Android SDK consumes it only through the frozen interface.
+pinned in `validation/native-push/inputs/`). The shared observability runtime
+0.2.4 is published (JitPack `observability-{api,core,contract,proto,transport-ws}`),
+so the default build resolves the public artifacts that own
+`NativePushEvents.decode`, the protobuf V2 wire codec and the six typed families.
+Local composite qualification still substitutes these coordinates through
+`settings.gradle.kts` dependency substitution.
 
 ## Frozen interface
 
@@ -23,18 +24,19 @@ shared runtime.
 
 | Variant | Typed six-family support | Behavior |
 | --- | --- | --- |
-| `v2Candidate` | yes (`NATIVE_V2_TYPED_PUSH_SUPPORTED = true`) | Factory decodes through `NativePushEvents.decode`, then observes; legacy push milestones are replaced by typed observations at migrated boundaries. |
-| `v2Published` | no (`NATIVE_V2_TYPED_PUSH_SUPPORTED = false`) | Compiles against the unchanged public 0.2.3 dependency, keeps legacy `CallReportV2PushEvent` reporting, and every typed observation is explicitly reported once as a generic `native_push_typed_unavailable` log — never as a fake typed success and never as a six-family payload. |
+| `v2Candidate` | yes (`NATIVE_V2_TYPED_PUSH_SUPPORTED = true`) | Factory decodes through `NativePushEvents.decode`, then observes; legacy push milestones are replaced by typed observations at migrated boundaries. Selected only for explicit local qualification builds (`callReportV2RuntimeDir`), where the shared modules are substituted with the local composite. |
+| `v2Published` | yes (`NATIVE_V2_TYPED_PUSH_SUPPORTED = true`) since runtime 0.2.4 | Compiles against the published 0.2.4 dependency, which owns the typed decoders, the retarget API, the server gate and the protobuf frame codec; identical capabilities to `v2Candidate`. A runtime without the typed decoders would keep legacy `CallReportV2PushEvent` reporting and report every typed observation once as a generic `native_push_typed_unavailable` log — never a fake typed success. |
 
-References to the new shared symbols exist only in `telnyx_rtc/src/v2Candidate/`.
-`main`, `v2Published`, and all public API compile unchanged against 0.2.3.
+References to the shared symbols live in both source sets; with runtime 0.2.4 the
+two factories are capability-equivalent. `main`, `v2Published`, and all public API
+compile against 0.2.4.
 
 ## Source checklist: family → actual producer → owner
 
 | Family | Boundary | Owner class | Status |
 | --- | --- | --- | --- |
 | `push_notification` | `processCallFromPush` — SDK-forwarded push processing (`processing_started`, `processing_result` with `outcome: accepted`) | automatic SDK | implemented (candidate) |
-| `push_notification` | FCM service callback (`received`, `fcm_callback`) with the genuine callback time; incoming and cleanup pushes | optional helper (`telnyx_common`) | implemented (candidate); published 0.2.3 keeps the legacy receipt fact |
+| `push_notification` | FCM service callback (`received`, `fcm_callback`) with the genuine callback time; incoming and cleanup pushes | optional helper (`telnyx_common`) | implemented (published 0.2.4 runtime) |
 | `call_notification` | helper surfaces: channels/coverage declaration (`configured`), presentation requested, API result, receiver actions, removal requests | optional helper (`telnyx_common`) | implemented (candidate) |
 | `call_notification` | custom UI stages (presentation, action, dismissal, capabilities) | explicit host hook | hook ready; missing host observations stay unknown |
 | `push_attachment` | attach start (`login attach_call=true`, `attach_call` RPC) and result: `succeeded` at the real signaling-invite claim, `failed` with `invite_timeout` / `server_error` | automatic SDK | implemented (candidate) |
@@ -49,14 +51,14 @@ only through the SDK owner this process already has: without an owner nothing is
 invented, coverage is not faked, and no arbitrary client is selected. No custom-notification
 configuration or delegate takeover was added that does not already exist. The
 public support query `TelnyxClient.isCallReportV2NativePushTypedSupported()`
-reports build capability honestly (published 0.2.3: false); a void or
+reports build capability honestly (published 0.2.4: true); a void or
 unavailable report states a capability gap and is never a delivery
 acknowledgement.
 
 Missing host observations are unknown, not failures. No custom-notification
 configuration or delegate takeover was added that does not already exist. The
 public support query `TelnyxClient.isCallReportV2NativePushTypedSupported()`
-reports build capability honestly (published 0.2.3: false); a void or
+reports build capability honestly (published 0.2.4: true); a void or
 unavailable report states a capability gap and is never a delivery
 acknowledgement.
 
@@ -91,10 +93,12 @@ acknowledgement.
   signaling-invite attach result) carry the live call lease with leg/session
   ids. A token whose call is gone (stale owner/lease) is rejected in the sink.
 - **No double emission.** Legacy `push_metadata_processed`,
-  `push_attach_started` and attach-outcome milestones are emitted only by the
-  published variant now; the candidate emits the typed equivalent instead, so a
-  single semantic observation never appears as both a generic fact and a typed
-  event. The legacy public `CallReportV2PushEvent` constructor, API and
+  `push_attach_started` and attach-outcome milestones are emitted only by a
+  reporting runtime without the typed decoders; runtimes that own the typed
+  decoders (published 0.2.4 and the local qualification candidate) emit the
+  typed equivalent instead, so a single semantic observation never appears as
+  both a generic fact and a typed event. The legacy public
+  `CallReportV2PushEvent` constructor, API and
   PendingIntent dedup behavior are unchanged for hosts.
 - **Durations.** Processing and attachment durations are measured inside the
   capture on its own clock, keyed by `push_id`/`attempt_id`; unmeasured stays

@@ -527,11 +527,17 @@ class AndroidV2CaptureTest {
             sink.stats(token, mediaReport()); sink.stats(token, mediaReport("pair-b", localAddress = "10.0.0.21")); sink.stats(token, mediaReport("pair-b", localAddress = "10.0.0.21"))
             val frames = capture.capturedFrames()
             val media = params(frames).filter { it["name"]!!.jsonPrimitive.content == "call_media_changed" }
-            assertEquals(2, media.size)
-            val first = media.first()["payload"]!!.jsonObject
-            assertEquals("audio/opus", first["codec_in"]!!.jsonObject["mime_type"]!!.jsonPrimitive.content)
-            assertEquals("connected", first["dtls_state"]!!.jsonPrimitive.content)
-            val firstLocal = first["local_candidate"]!!.jsonObject
+            fun withKey(key: String) = media.filter { it["payload"]!!.jsonObject.containsKey(key) }
+            fun record(key: String, first: Boolean = true): kotlinx.serialization.json.JsonObject =
+                (if (first) withKey(key).first() else withKey(key).last())["payload"]!!.jsonObject
+            // Runtime 0.2.4 splits the call's first full snapshot into one record per media
+            // group on the binary path; the pair reselection stays a single-group record.
+            assertEquals(4, media.size)
+            val codec = record("codec_in")
+            assertEquals("audio/opus", codec["codec_in"]!!.jsonObject["mime_type"]!!.jsonPrimitive.content)
+            val peer = record("dtls_state")
+            assertEquals("connected", peer["dtls_state"]!!.jsonPrimitive.content)
+            val firstLocal = record("local_candidate")["local_candidate"]!!.jsonObject
             assertEquals("relay", firstLocal["candidate_type"]!!.jsonPrimitive.content)
             assertEquals("udp", firstLocal["protocol"]!!.jsonPrimitive.content)
             assertEquals("udp", firstLocal["relay_protocol"]!!.jsonPrimitive.content)

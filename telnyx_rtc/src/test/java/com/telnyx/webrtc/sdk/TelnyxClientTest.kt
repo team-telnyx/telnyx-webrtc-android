@@ -400,7 +400,7 @@ class TelnyxClientTest : BaseTest() {
                 assertEquals(requestId, started.attemptId)
                 assertTrue(observed.isEmpty())
             } else {
-                // Published 0.2.3: legacy push events stay the producer of record.
+                // Runtime without the typed decoders: legacy push events stay the producer of record.
                 val started = observed.single()
                 assertEquals(com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Fact.PUSH_ATTACH_STARTED, started.fact)
                 assertEquals(pendingCallId, started.callId)

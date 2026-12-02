@@ -56,7 +56,7 @@ class AndroidV2OutputMetadataTest {
         (event["payload"]!!.jsonObject["changed"] as? kotlinx.serialization.json.JsonArray)
             ?.map { it.jsonPrimitive.content }.orEmpty()
 
-    private fun statsReport(dtlsState: String? = null): RTCStatsReport {
+    private fun statsReport(dtlsState: String? = null, sending: Boolean? = true): RTCStatsReport {
         fun row(id: String, type: String, members: Map<String, Any>): RTCStats = mockk<RTCStats>().also {
             every { it.id } returns id; every { it.type } returns type; every { it.members } returns members
         }
@@ -70,8 +70,21 @@ class AndroidV2OutputMetadataTest {
             add(row("remote", "remote-candidate", mapOf("candidateType" to "host", "protocol" to "udp",
                 "foundation" to "f2", "priority" to 41, "address" to "10.0.0.3", "port" to 2)))
             add(row("audio", "inbound-rtp", mapOf("kind" to "audio", "packetsReceived" to 12)))
+            // A real producer's report carries the outbound audio track once sending starts;
+            // runtime 0.2.4 splits call_media_changed per group on the binary path and the
+            // audio group exists only when sending is observed.
+            sending?.let { active -> add(row("outbound-audio", "outbound-rtp", mapOf("kind" to "audio", "active" to active))) }
         }
         return mockk<RTCStatsReport>().also { every { it.statsMap } returns rows.associateBy { r -> r.id } }
+    }
+
+    /** The audio-group split record: device counts, labels and sending live there. */
+    private fun audioRecord(frames: List<kotlinx.serialization.json.JsonObject>) =
+        frames.lastOrNull { event -> AUDIO_GROUP_KEYS.any { event["payload"]!!.jsonObject.containsKey(it) } }
+
+    private companion object {
+        val AUDIO_GROUP_KEYS = listOf("sending", "input_device", "output_device_label",
+            "input_device_count", "output_device_count", "echo_return_loss_db", "echo_return_loss_enhancement_db")
     }
 
     /** configured = server URLs the client was configured with (provenance); effective = shared peer plan (5). */
@@ -91,7 +104,7 @@ class AndroidV2OutputMetadataTest {
             sink.outputDevice(V2AudioDevice("out2", "bluetooth", input = false))
             sink.started(token, "seeded-call", false, false, true, startedOptions())
             sink.stats(token, statsReport())
-            val snapshot = named(capture.capturedFrames(), "call_media_changed").single()
+            val snapshot = audioRecord(named(capture.capturedFrames(), "call_media_changed"))!!
             val payload = snapshot["payload"]!!.jsonObject
             assertEquals("bluetooth", payload["output_device_label"]!!.jsonPrimitive.content)
             assertEquals("known inventory measures the output count", 2.0,
@@ -111,7 +124,7 @@ class AndroidV2OutputMetadataTest {
                 V2AudioDevice("out1", "speaker", input = false)))
             sink.started(token, "unselected-call", false, false, true, startedOptions())
             sink.stats(token, statsReport())
-            val payload = named(capture.capturedFrames(), "call_media_changed").single()["payload"]!!.jsonObject
+            val payload = audioRecord(named(capture.capturedFrames(), "call_media_changed"))!!["payload"]!!.jsonObject
             assertFalse("available devices never become a selected output", payload.containsKey("output_device_label"))
             assertEquals(1.0, payload["output_device_count"]!!.jsonPrimitive.double, 0.0)
         } finally { capture.shutdown() }
@@ -125,7 +138,7 @@ class AndroidV2OutputMetadataTest {
             val token = V2CaptureToken()
             sink.started(token, "unknown-counts", false, false, true, startedOptions())
             sink.stats(token, statsReport())
-            val unknown = named(capture.capturedFrames(), "call_media_changed").single()["payload"]!!.jsonObject
+            val unknown = audioRecord(named(capture.capturedFrames(), "call_media_changed"))!!["payload"]!!.jsonObject
             assertFalse(unknown.containsKey("input_device_count"))
             assertFalse(unknown.containsKey("output_device_count"))
             assertFalse(unknown.containsKey("output_device_label"))
@@ -133,7 +146,7 @@ class AndroidV2OutputMetadataTest {
             clock.nowMs += 1_500
             sink.devices(emptyList())
             sink.stats(token, statsReport())
-            val known = named(capture.capturedFrames(), "call_media_changed").last()["payload"]!!.jsonObject
+            val known = audioRecord(named(capture.capturedFrames(), "call_media_changed"))!!["payload"]!!.jsonObject
             assertEquals("known-empty inventory is a measured 0", 0.0,
                 known["input_device_count"]!!.jsonPrimitive.double, 0.0)
             assertEquals(0.0, known["output_device_count"]!!.jsonPrimitive.double, 0.0)
@@ -152,7 +165,7 @@ class AndroidV2OutputMetadataTest {
             sink.outputDevice(V2AudioDevice("out1", "speaker", input = false))
             sink.started(token, "inventory-call", false, false, true, startedOptions())
             sink.stats(token, statsReport())
-            val first = named(capture.capturedFrames(), "call_media_changed").single()
+            val first = audioRecord(named(capture.capturedFrames(), "call_media_changed"))!!
             assertEquals(1.0, first["payload"]!!.jsonObject["output_device_count"]!!.jsonPrimitive.double, 0.0)
 
             // Plugging in two extra outputs does NOT change the selected communication device:
@@ -164,7 +177,7 @@ class AndroidV2OutputMetadataTest {
                 V2AudioDevice("out2", "bluetooth", input = false),
                 V2AudioDevice("out3", "usb", input = false)))
             sink.stats(token, statsReport())
-            val updated = named(capture.capturedFrames(), "call_media_changed").last()
+            val updated = audioRecord(named(capture.capturedFrames(), "call_media_changed"))!!
             val payload = updated["payload"]!!.jsonObject
             assertEquals("inventory change reaches the call row without a route change", 3.0,
                 payload["output_device_count"]!!.jsonPrimitive.double, 0.0)
@@ -173,7 +186,7 @@ class AndroidV2OutputMetadataTest {
                 changedOf(updated).contains("output_device"))
             assertFalse("unchanged input count is not marked", changedOf(updated).contains("input_device"))
             assertTrue("no duplicated route-change event was required",
-                named(capture.capturedFrames(), "call_media_changed").size == 2)
+                audioRecord(named(capture.capturedFrames(), "call_media_changed")) == updated)
         } finally { capture.shutdown() }
     }
 
@@ -193,9 +206,9 @@ class AndroidV2OutputMetadataTest {
             clock.nowMs += 1_500
             sink.stats(token, statsReport(dtlsState = "connected"))
             val snapshots = named(capture.capturedFrames(), "call_media_changed")
-            assertEquals(2, snapshots.size)
-            val later = snapshots.last()["payload"]!!.jsonObject
-            assertTrue(changedOf(snapshots.last()).contains("dtls_state"))
+            assertEquals(2, snapshots.count { event -> audioRecord(listOf(event)) != null })
+            val later = audioRecord(snapshots)!!["payload"]!!.jsonObject
+            assertTrue(snapshots.any { changedOf(it).contains("dtls_state") })
             assertEquals("retained label survives the media delta", "bluetooth",
                 later["output_device_label"]!!.jsonPrimitive.content)
             assertEquals(2.0, later["output_device_count"]!!.jsonPrimitive.double, 0.0)
@@ -225,7 +238,7 @@ class AndroidV2OutputMetadataTest {
                 it["payload"]!!.jsonObject["options"]!!.jsonObject["is_reattach"]?.jsonPrimitive?.boolean == false
             }
             assertEquals(2, startedB.size)
-            val bFacts = named(capture.capturedFrames(), "call_media_changed").last()["payload"]!!.jsonObject
+            val bFacts = audioRecord(named(capture.capturedFrames(), "call_media_changed"))!!["payload"]!!.jsonObject
             assertEquals("bluetooth", bFacts["output_device_label"]!!.jsonPrimitive.content)
             assertEquals(2.0, bFacts["output_device_count"]!!.jsonPrimitive.double, 0.0)
             clock.nowMs += 1_500

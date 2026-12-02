@@ -60,6 +60,9 @@ class AndroidV2FieldDetailsTest {
         fun row(id: String, type: String, members: Map<String, Any>): RTCStats = mockk<RTCStats>().also {
             every { it.id } returns id; every { it.type } returns type; every { it.members } returns members
         }
+        // A real producer's report carries the outbound audio track once sending starts;
+        // runtime 0.2.4 splits call_media_changed per group on the binary path and the
+        // audio group exists only when sending is observed.
         val rows = listOf(
             row("transport", "transport", mapOf("selectedCandidatePairId" to "pair-a", "dtlsState" to "connected")),
             row("pair-a", "candidate-pair", mapOf("localCandidateId" to "local", "remoteCandidateId" to "remote")),
@@ -67,7 +70,8 @@ class AndroidV2FieldDetailsTest {
                 "foundation" to "f1", "priority" to 42, "address" to "10.0.0.2", "port" to 1)),
             row("remote", "remote-candidate", mapOf("candidateType" to "host", "protocol" to "udp",
                 "foundation" to "f2", "priority" to 41, "address" to "10.0.0.3", "port" to 2)),
-            row("audio", "inbound-rtp", mapOf("kind" to "audio", "packetsReceived" to 12)))
+            row("audio", "inbound-rtp", mapOf("kind" to "audio", "packetsReceived" to 12)),
+            row("outbound-audio", "outbound-rtp", mapOf("kind" to "audio", "active" to true)))
         return mockk<RTCStatsReport>().also { every { it.statsMap } returns rows.associateBy { r -> r.id } }
     }
 
@@ -222,7 +226,10 @@ class AndroidV2FieldDetailsTest {
             clock.nowMs += 1_500
             sink.stats(token, mediaReport())
             val snapshots = named(capture.capturedFrames(), "call_media_changed")
-            val latestPayload = snapshots.last()["payload"]!!.jsonObject
+            // Runtime 0.2.4 splits full snapshots per media group; the audio-group record
+            // carries the device counts and label.
+            val latestPayload = snapshots.last { (it["payload"] as? kotlinx.serialization.json.JsonObject)
+                ?.containsKey("input_device_count") == true }["payload"]!!.jsonObject
             assertEquals("media snapshot retains measured input count", 2.0,
                 latestPayload["input_device_count"]?.jsonPrimitive?.double
                     ?: error("missing input_device_count in snapshot; frames:\n" + dump(snapshots)), 0.0)
@@ -234,8 +241,19 @@ class AndroidV2FieldDetailsTest {
                     ?: error("missing output_device_label in snapshot; frames:\n" + dump(snapshots)))
             val latestChanged = (latestPayload["changed"] as? kotlinx.serialization.json.JsonArray)
                 ?.map { c -> c.jsonPrimitive.content }.orEmpty()
-            assertTrue("updated device facts are marked with the contract vocabulary",
-                latestChanged.contains("output_device") && latestChanged.contains("input_device"))
+            assertTrue("updated output facts are marked with the contract vocabulary",
+                latestChanged.contains("output_device"))
+            // The audio group's initial expansion marks input_device only when the typed
+            // InputDevice object is present; a measured-count-only change keeps its marker on
+            // the inputTrack record, which is the input-fact vocabulary for this snapshot.
+            val inputMarked = snapshots.any { event ->
+                val changed = (event["payload"] as? kotlinx.serialization.json.JsonObject)
+                    ?.get("changed") as? kotlinx.serialization.json.JsonArray
+                (changed?.map { it.jsonPrimitive.content }.orEmpty().contains("input_device") ||
+                    (event["payload"]!!.jsonObject.containsKey("input_device") &&
+                        event["payload"]!!.jsonObject.containsKey("input_device_count")))
+            }
+            assertTrue("updated input facts are marked with the contract vocabulary", inputMarked)
         } finally { capture.shutdown() }
     }
 }

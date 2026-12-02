@@ -11,8 +11,8 @@ import kotlinx.serialization.json.put
  *
  * These types are owned by this SDK, not by the shared observability contract:
  * they carry only primitives and stay stable across reporting-runtime upgrades,
- * including the published 0.2.3 runtime where typed support is unavailable and
- * each observation is explicitly reported as such instead of being faked.
+ * including reporting runtimes without the shared typed decoders, where each
+ * observation is explicitly reported as such instead of being faked.
  *
  * Field names mirror the pinned native-push payload vocabulary, and domains are
  * open strings: a future surface, stage or owner value is valid data and travels
