@@ -791,4 +791,34 @@ class AndroidV2CaptureTest {
         assertNotNull(media.local_candidate); assertNotNull(media.remote_candidate)
     }
 
+    @Test fun `media-playout rows contribute playout metrics regardless of kind`() = runBlocking {
+        fun row(id: String, type: String, members: Map<String, Any>): RTCStats = mockk<RTCStats>().also {
+            every { it.id } returns id; every { it.type } returns type; every { it.members } returns members
+        }
+        val report = mockk<RTCStatsReport>().also {
+            every { it.statsMap } returns mapOf(
+                "playout" to row("playout", "media-playout", mapOf(
+                    "kind" to "video", "totalSamplesCount" to 4800.0,
+                    "synthesizedSamplesDuration" to 0.5, "synthesizedSamplesEvents" to 2.0,
+                    "totalPlayoutDelay" to 0.6)),
+                "video-in" to row("video-in", "inbound-rtp", mapOf("kind" to "video", "packetsReceived" to 9.0)))
+        }
+        val client = client("playout-metrics"); val capture = AndroidV2Capture(client, clock = SteppingClock(3_000))
+        try {
+            val sink = client.callReportV2!!; val token = V2CaptureToken()
+            sink.started(token, "playout-metrics-call", false, false, true, options)
+            sink.signaling(1, "voice-playout", "session-playout")
+            sink.stats(token, report)
+            val payload = params(capture.capturedFrames()).single {
+                it["name"]!!.jsonPrimitive.content == "call_metrics"
+            }["payload"]!!.jsonObject
+            assertEquals(4800.0, payload["played_samples"]!!.jsonPrimitive.double, 0.0)
+            assertEquals(500.0, payload["synthesized_ms"]!!.jsonPrimitive.double, 0.0)
+            assertEquals(2.0, payload["extra"]!!.jsonObject["synthesized_events"]!!.jsonPrimitive.double, 0.0)
+            assertEquals(0.1, payload["playout_delay_ms"]!!.jsonPrimitive.double, 0.001)
+            assertFalse(payload.containsKey("in_packets"))
+            assertFalse(payload.containsKey("in_lost"))
+        } finally { capture.shutdown() }
+    }
+
 }

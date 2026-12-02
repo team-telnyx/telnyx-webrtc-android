@@ -1352,6 +1352,9 @@ class AndroidV2Capture(private val client: TelnyxClient,
     private fun reportPrefix(stat: com.telnyx.webrtc.lib.RTCStats, selectedPair: String?): String? = when {
         stat.type == "candidate-pair" -> "pair".takeIf { stat.id == selectedPair }
         stat.type == "transport" -> "tr"
+        // JS parity: media-playout rows qualify without a kind/mediaType member (the JS
+        // collector takes every media-playout row); the audio gate below would drop them.
+        stat.type == "media-playout" -> "play"
         stat.members["kind"] != "audio" && stat.members["mediaType"] != "audio" -> null
         else -> mapOf("media-playout" to "play", "media-source" to "src", "inbound-rtp" to "in",
             "outbound-rtp" to "out", "remote-inbound-rtp" to "rin", "remote-outbound-rtp" to "rout")[stat.type]
