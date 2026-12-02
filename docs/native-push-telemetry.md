@@ -92,6 +92,20 @@ acknowledgement.
   runtime per active call; call-bound observations (`call_action`, the
   signaling-invite attach result) carry the live call lease with leg/session
   ids. A token whose call is gone (stale owner/lease) is rejected in the sink.
+  While a push delivery is being processed before any Call object exists, the
+  SDK-owned families carry the push metadata call_id instead: the capture holds
+  a pending lease for that call id, so `push_notification`, `call_notification`
+  and `push_attachment` frames carry `ids.call_id` from the push metadata and a
+  callee-side call record can exist (see the pending-call lifecycle below).
+- **Pending push call record.** The pending lease is superseded by the real
+  Call's `started()` for the same id (push-when-active aliasing) and released
+  with `resolved=true` when the INVITE's socket call id differs (no record is
+  invented for the pending identity — matching the iOS placeholder behavior).
+  Every cleanup without a real call — invite timeout, unmatched BYE before
+  INVITE, attach failure, and session teardown — releases the pending lease as
+  a missed call with exactly one `call_ended` (`answered=false`, classified
+  from the observed cause the way the shared termination vocabulary does:
+  busy/rejected/no_answer/cancelled; an unobserved cause stays `cancelled`).
 - **No double emission.** Legacy `push_metadata_processed`,
   `push_attach_started` and attach-outcome milestones are emitted only by a
   reporting runtime without the typed decoders; runtimes that own the typed
@@ -132,8 +146,11 @@ acknowledgement.
 
 ## Known gaps (follow-ups, not fake support)
 
-- Remote BYE before INVITE does not yet emit an attachment `cancelled` result;
-  the legacy flow reports nothing there either, and inventing an outcome now
-  would be unobserved data.
+- The pending push call record is attribution-only: the capture holds a lease so
+  push families carry the push metadata call_id and missed-call cleanups end
+  with one `call_ended`, but no `call_started` is fabricated for a call that
+  never reached the SDK as a real Call. iOS's placeholder Call emits one; the
+  Android Call object only exists after the INVITE arrives, and a duplicated
+  `call_started` for push-when-active aliasing (same id) is avoided instead.
 - iOS-side helpers and `NativePushEvents` consumers in the Apple factory are
   parent-owned; the Android factory mirrors the same frozen decode call.

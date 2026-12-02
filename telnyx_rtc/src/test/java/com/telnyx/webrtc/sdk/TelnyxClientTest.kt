@@ -297,6 +297,138 @@ class TelnyxClientTest : BaseTest() {
     }
 
     @Test
+    fun `processCallFromPush attributes pre-call push families to the push metadata call id`() {
+        assumeTrue("pre-call push attribution is a typed-runtime expectation",
+            client.isCallReportV2NativePushTypedSupported())
+        val sink = mockk<com.telnyx.webrtc.sdk.observability.CallReportV2Ingress>(relaxed = true)
+        client.callReportV2 = sink
+        val pushCallId = UUID.randomUUID()
+        val metadata = PushMetaData(callerName = "caller", callerNumber = "+1000",
+            callId = pushCallId.toString())
+        client.connect(
+            TxServerConfiguration(),
+            TokenConfig("synthetic-token", null, null, "synthetic-fcm-token", null, null),
+            metadata.toJson(),
+            true,
+        )
+        verify(exactly = 1) { sink.pushPendingCall(pushCallId) }
+        verify(exactly = 0) { sink.releasePendingPushCall(any(), any()) }
+        client.callReportV2 = null
+    }
+
+    @Test
+    fun `a newer push supersedes the previous attach attempt and releases the pending call`() {
+        assumeTrue("pre-call push attribution is a typed-runtime expectation",
+            client.isCallReportV2NativePushTypedSupported())
+        val sink = mockk<com.telnyx.webrtc.sdk.observability.CallReportV2Ingress>(relaxed = true)
+        val typed = mutableListOf<com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation>()
+        every { sink.pushObservation(capture(typed), any(), any()) } just Runs
+        client.callReportV2 = sink
+        val firstCallId = UUID.randomUUID().toString()
+        val secondCallId = UUID.randomUUID().toString()
+        client.connect(
+            TxServerConfiguration(),
+            TokenConfig("synthetic-token", null, null, "synthetic-fcm-token", null, null),
+            PushMetaData(callerName = "caller", callerNumber = "+1000", callId = firstCallId).toJson(),
+            true,
+        )
+        // The login attach attempt for the first push is started (reportPendingPushAttachStarted
+        // needs a UUID requestId because the origin id is derived from it).
+        val attemptRequestId = UUID.randomUUID().toString()
+        val attachStarted = TelnyxClient::class.java.getDeclaredMethod("reportPendingPushAttachStarted",
+            String::class.java).apply { isAccessible = true }
+        attachStarted.invoke(client, attemptRequestId)
+        val startedAttempt = typed.filterIsInstance<com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.PushAttachment>()
+            .singleOrNull { it.stage == com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.ATTACHMENT_STARTED }
+        assertEquals(attemptRequestId, startedAttempt?.attemptId,
+            "started attempt carries the attach request id")
+        typed.clear()
+        client.connect(
+            TxServerConfiguration(),
+            TokenConfig("synthetic-token", null, null, "synthetic-fcm-token", null, null),
+            PushMetaData(callerName = "caller", callerNumber = "+2000", callId = secondCallId).toJson(),
+            true,
+        )
+        val superseded = typed.filterIsInstance<com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.PushAttachment>()
+            .singleOrNull { it.outcome == com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.OUTCOME_SUPERSEDED }
+        assertEquals(attemptRequestId, superseded?.attemptId,
+            "the previous attach attempt gets exactly one superseded terminal")
+        verify(atLeast = 1) { sink.releasePendingPushCall(false, null) }
+        verify(exactly = 1) { sink.pushPendingCall(UUID.fromString(firstCallId)) }
+        verify(exactly = 1) { sink.pushPendingCall(UUID.fromString(secondCallId)) }
+        client.callReportV2 = null
+    }
+
+    @Test
+    fun `unmatched bye records the attach terminal and ends the pending push call record`() {
+        assumeTrue("pre-call push attribution is a typed-runtime expectation",
+            client.isCallReportV2NativePushTypedSupported())
+        val sink = mockk<com.telnyx.webrtc.sdk.observability.CallReportV2Ingress>(relaxed = true)
+        val typed = mutableListOf<com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation>()
+        every { sink.pushObservation(capture(typed), any(), any()) } just Runs
+        client.callReportV2 = sink
+        val pushCallId = UUID.randomUUID()
+        val signalingCallId = UUID.randomUUID()
+        setPrivateField("isCallPendingFromPush", true)
+        setPrivateField("pushMetaData", PushMetaData(callerName = "Alice", callerNumber = "1001",
+            callId = pushCallId.toString(), voiceSdkId = "voice-sdk-id"))
+        setPrivateField("pendingPushAppCallId", null)
+        setPrivateField("pushTelemetryAttachAttempt",
+            TelnyxClient::class.java.declaredClasses
+                .single { it.simpleName == "PendingPushAttachAttempt" }
+                .constructors.first().apply { isAccessible = true }
+                .newInstance(pushCallId, UUID.randomUUID(), "attempt-bye"))
+        // The pending push identity is what processCallFromPush establishes on a real push;
+        // seed it here so the pre-call families and the cleanup record carry the call id.
+        TelnyxClient::class.java.getDeclaredMethod("reportPendingPushCallId",
+            PushMetaData::class.java).apply { isAccessible = true }
+            .invoke(client, PushMetaData(callerName = "Alice", callerNumber = "1001",
+                callId = pushCallId.toString()))
+
+        client.onByeReceived(JsonObject().apply {
+            add("params", JsonObject().apply {
+                addProperty("callID", signalingCallId.toString())
+                addProperty("cause", "PICKED_OFF")
+                addProperty("sipCode", 486)
+            })
+        })
+
+        val attachment = typed.filterIsInstance<com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.PushAttachment>()
+            .lastOrNull { it.stage == com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.ATTACHMENT_RESULT }
+        assertEquals("rejected_by_bye", attachment?.reason)
+        assertEquals(com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.OUTCOME_FAILED,
+            attachment?.outcome)
+        verify(exactly = 1) { sink.releasePendingPushCall(eq(false), match { reason ->
+            reason.cause == "PICKED_OFF" && reason.sipCode == 486
+        }) }
+        verify(exactly = 1) { sink.pushPendingCall(pushCallId) }
+        assertFalse(getPrivateField("isCallPendingFromPush"))
+        client.callReportV2 = null
+    }
+
+    @Test
+    fun `disconnect clears pending push state and releases the pending call record`() {
+        assumeTrue("pre-call push attribution is a typed-runtime expectation",
+            client.isCallReportV2NativePushTypedSupported())
+        val sink = mockk<com.telnyx.webrtc.sdk.observability.CallReportV2Ingress>(relaxed = true)
+        client.callReportV2 = sink
+        val pushCallId = UUID.randomUUID()
+        setPrivateField("isCallPendingFromPush", true)
+        setPrivateField("pushMetaData", PushMetaData(callerName = "Alice", callerNumber = "1001",
+            callId = pushCallId.toString(), voiceSdkId = "voice-sdk-id"))
+        val attachStarted = TelnyxClient::class.java.getDeclaredMethod("reportPendingPushCallId",
+            PushMetaData::class.java).apply { isAccessible = true }
+        attachStarted.invoke(client, PushMetaData(callerName = "Alice", callerNumber = "1001",
+            callId = pushCallId.toString()))
+
+        client.disconnect()
+
+        verify(atLeast = 1) { sink.pushPendingCall(pushCallId) }
+        verify(atLeast = 1) { sink.releasePendingPushCall(false, null) }
+        client.callReportV2 = null
+    }
+
+    @Test
     fun `telemetry cleanup drain is immediate without a reporter and bounded with one`() = kotlinx.coroutines.test.runTest {
         client.callReportV2 = null
         assertTrue(client.awaitCallReportV2Drain(0))

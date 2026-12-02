@@ -97,6 +97,25 @@ internal interface CallReportV2Ingress {
      */
     fun pushObservation(observation: CallReportV2NativePushObservation, token: V2CaptureToken? = null,
         occurrenceEpochMs: Long? = null) {}
+
+    /**
+     * The push call the SDK is processing before any Call object exists, identified by the
+     * push metadata call_id. The capture holds its own lease for that call id so pre-call
+     * push families (push_notification, call_notification, push_attachment) carry
+     * `ids.call_id` from the push metadata instead of fanning out or staying empty. A real
+     * [started] for the same id supersedes the pending lease; a newer push replaces it.
+     */
+    fun pushPendingCall(callId: java.util.UUID) {}
+
+    /**
+     * The pending push call ended without ever becoming a real Call: the invite timed out,
+     * the server sent an unmatched BYE, the attach failed, or the session tore down. With
+     * [resolved] the real signaling call took over (no record is invented for the pending
+     * identity); otherwise the pending lease is finished with exactly one call_ended
+     * (answered=false) so a callee-side record exists and the lease cannot linger.
+     */
+    fun releasePendingPushCall(resolved: Boolean,
+        terminated: com.telnyx.webrtc.sdk.model.CallTerminationReason? = null) {}
     suspend fun awaitDrain(timeoutMs: Long): Boolean = true
     /** Diagnostic access to locally captured frames; empty for mock sinks. */
     suspend fun capturedFrames(): List<String> = emptyList()

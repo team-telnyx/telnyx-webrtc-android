@@ -668,12 +668,61 @@ class TelnyxClient private constructor(
             messageKind = CallReportV2NativePushObservation.MESSAGE_KIND_INCOMING_CALL)
     }
 
+    /**
+     * Attributes pre-call push families (push_notification, call_notification, push_attachment)
+     * to the push metadata call_id: the capture holds a pending lease for that call id until
+     * the push call resolves or is cleaned up, so the envelope carries ids.call_id from the
+     * push metadata instead of staying empty. Narrow telemetry isolation: never affects
+     * push handling.
+     */
+    private fun reportPendingPushCallId(metaData: PushMetaData?) {
+        val callId = metaData?.callId?.toUuidOrNull() ?: return
+        try { callReportV2?.pushPendingCall(callId) } catch (_: Exception) { /* Telemetry cannot fail call handling. */ }
+    }
+
+    /**
+     * Ends the pending push call's reporting lifetime at the pending-state boundary.
+     * `resolved` means the real signaling call took over (INVITE arrived): no record is
+     * invented for the pending identity. Otherwise the pending lease is finished with
+     * exactly one call_ended (answered=false) so a callee-side record exists for the
+     * push metadata call_id and the lease cannot linger past the cleanup.
+     */
+    private fun releasePendingPushCallReporting(resolved: Boolean,
+        terminated: CallTerminationReason? = null) {
+        try { callReportV2?.releasePendingPushCall(resolved, terminated) }
+        catch (_: Exception) { /* Telemetry cannot fail call handling. */ }
+    }
+
+    /** The attach attempt one push delivery is superseding, exactly once, at its boundary. */
+    private fun reportSupersededAttachOutcome() {
+        val superseded = synchronized(this) { pushTelemetryAttachAttempt }
+        if (NATIVE_V2_TYPED_PUSH_SUPPORTED) {
+            if (superseded == null) return
+            recordV2PushObservation(CallReportV2NativePushObservation.PushAttachment(
+                stage = CallReportV2NativePushObservation.ATTACHMENT_RESULT,
+                source = CallReportV2NativePushObservation.SOURCE_SDK_ENTRY,
+                push = pendingPushCorrelation(),
+                outcome = CallReportV2NativePushObservation.OUTCOME_SUPERSEDED,
+                reason = "superseded",
+                attemptId = superseded.attemptId))
+        } else {
+            reportPushMilestone(com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Fact.PUSH_ATTACH_FAILED,
+                superseded?.callId)
+        }
+    }
+
     private fun processCallFromPush(metaData: PushMetaData, pushWhenActive: Boolean = false) {
         // SDK-forwarded boundary: the SDK only ever reports processing stages, never an OS
         // receipt it did not observe. The correlation comes from the helper when it carried
         // one (one push delivery, one push_id end to end), is minted here otherwise, and is
         // never derived from a call UUID; it is preserved until the pending push state is
         // claimed or cleared.
+        // A newer push delivery supersedes the previous pending push: its attach attempt
+        // (if one was started) gets exactly one terminal outcome, and the previous pending
+        // call record ends (never connected, cleanup before any INVITE).
+        val supersededPending = synchronized(this) { isCallPendingFromPush }
+        reportSupersededAttachOutcome()
+        if (supersededPending) releasePendingPushCallReporting(resolved = false)
         val telemetryPushId = if (NATIVE_V2_TYPED_PUSH_SUPPORTED) {
             metaData.telemetryPushId?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
         } else null
@@ -701,6 +750,9 @@ class TelnyxClient private constructor(
             pendingPushAppCallId = pushAppCallId(metaData, pushWhenActive)
             pushTelemetryPushId = telemetryPushId
         }
+        // Pre-call push families carry the push metadata call_id: the capture holds a
+        // pending lease for it until the push call resolves or is cleaned up.
+        reportPendingPushCallId(metaData)
         if (NATIVE_V2_TYPED_PUSH_SUPPORTED) {
             recordV2PushObservation(CallReportV2NativePushObservation.PushNotification(
                 stage = CallReportV2NativePushObservation.STAGE_PROCESSING_RESULT,
@@ -2624,6 +2676,10 @@ class TelnyxClient private constructor(
                 sipCode = terminationReason.sipCode,
                 sipReason = terminationReason.sipReason
             )
+            // Missed-call cleanup: the pending push call never received its INVITE. The
+            // pending lease is finished with exactly one call_ended (answered=false) so a
+            // callee-side record exists for the push metadata call_id.
+            releasePendingPushCallReporting(resolved = false, terminated = terminationReason)
         }
     }
 
@@ -3955,6 +4011,10 @@ class TelnyxClient private constructor(
             claimed?.callId?.let {
                 emitPendingPushBye(it, "REMOTE_ERROR", null, null, null)
             }
+            // Missed-call cleanup: the attach attempt failed with a server error, so the
+            // pending push call never connected. The pending lease is finished with exactly
+            // one call_ended (answered=false) for the push metadata call_id.
+            releasePendingPushCallReporting(resolved = false)
             disconnectTransientDeclinePushConnection()
             return
         }
@@ -4092,10 +4152,26 @@ class TelnyxClient private constructor(
                 _transcript.clear()
                 _transcriptUpdateFlow.tryEmit(emptyList())
             } ?: run {
-                val pendingCallId = claimPendingPushCall()
-                if (pendingCallId != null) {
+                val claimed = claimPendingPushTelemetry()
+                val pendingCallId = claimed?.callId
+                if (claimed != null && pendingCallId != null) {
                     v2Logger.d(message = "Received BYE for pending push call before INVITE: signaling=$callId push=$pendingCallId")
+                    // The attach attempt this push delivery started never succeeded: record
+                    // exactly one terminal outcome before the missed-call cleanup.
+                    reportPushAttachOutcome(claimed, succeeded = false,
+                        outcome = CallReportV2NativePushObservation.OUTCOME_FAILED, reason = "rejected_by_bye",
+                        token = null,
+                        legacyReason = com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Reason.SERVER_ERROR)
                     emitPendingPushBye(pendingCallId, cause, causeCode, sipCode, sipReason)
+                    // Missed-call cleanup: the pending push call ended with the BYE's cause
+                    // before any INVITE reached the SDK. The pending lease is finished with
+                    // exactly one call_ended (answered=false) for the push metadata call_id.
+                    val terminated = if (cause != null || causeCode != null || sipCode != null ||
+                        sipReason != null) {
+                        CallTerminationReason(cause = cause, causeCode = causeCode,
+                            sipCode = sipCode, sipReason = sipReason)
+                    } else null
+                    releasePendingPushCallReporting(resolved = false, terminated = terminated)
                 } else {
                     v2Logger.w(message = "Received BYE for a callId not found in active calls: $callId")
                 }
@@ -4466,6 +4542,14 @@ class TelnyxClient private constructor(
                     reportPushAttachOutcome(deferred, succeeded = true,
                         outcome = CallReportV2NativePushObservation.OUTCOME_SUCCEEDED, reason = null,
                         token = v2CaptureToken, legacyReason = null)
+                }
+                // The real Call took over the pending push identity. When the app-facing
+                // call id differs from the push call id, release the pending reporting
+                // identity: no record is invented for the pending call_id, and pre-call
+                // push families stop attributing to it. With push-when-active aliasing the
+                // same-id started() already superseded the pending lease.
+                if (claimed?.callId != null && appCallId.toString() != claimed.callId.toString()) {
+                    releasePendingPushCallReporting(resolved = true)
                 }
                 bindV2ProviderIds(v2CaptureToken, params)
                 
@@ -4971,6 +5055,9 @@ class TelnyxClient private constructor(
             pushMetaData = null
             pushTelemetryPushId = null
         }
+        // Missed-call cleanup: the pending push call was abandoned without ever connecting
+        // (session torn down, or the last real call removed while push state lingered).
+        releasePendingPushCallReporting(resolved = false)
     }
 
     /**

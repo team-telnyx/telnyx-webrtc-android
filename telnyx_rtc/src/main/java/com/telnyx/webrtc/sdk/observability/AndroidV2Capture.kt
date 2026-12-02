@@ -136,6 +136,33 @@ class AndroidV2Capture(private val client: TelnyxClient,
     private var gatewayCheckCount = 0.0
     private val calls = mutableMapOf<V2CaptureToken, Capture>()
     private val observedPushOrigins = linkedSetOf<Pair<CallReportV2PushEvent.Fact, java.util.UUID>>()
+    // Pre-call push identity: the push metadata call_id the SDK is processing before any
+    // Call object exists. Pre-call push families are attributed to this lease so the
+    // envelope carries ids.call_id from the push metadata; a real started() for the same
+    // id supersedes it, and every other pending-state end releases it (see below).
+    private var pendingPushCallId: java.util.UUID? = null
+    private var pendingPushLease: V2CallLease? = null
+    private var pendingPushBeganAt: Long? = null
+    // Classification mirrors the shared termination vocabulary (see iOS NativeV2Termination):
+    // a missed push call is answered=false, so only remote causes and cancellation map here.
+    private val MISSED_BUSY_SIP_CODES = setOf(486, 600)
+    private val MISSED_NO_ANSWER_SIP_CODES = setOf(480, 408)
+    private fun missedEndReason(terminated: com.telnyx.webrtc.sdk.model.CallTerminationReason?): CallEndReason =
+        when {
+            terminated?.cause?.uppercase(Locale.ROOT) == "USER_BUSY" || terminated?.causeCode == 17 ||
+                terminated?.sipCode in MISSED_BUSY_SIP_CODES -> CallEndReason.BUSY
+            terminated?.cause?.uppercase(Locale.ROOT) == "CALL_REJECTED" || terminated?.causeCode == 21 ||
+                terminated?.sipCode == 603 -> CallEndReason.REJECTED
+            terminated?.cause?.uppercase(Locale.ROOT) in listOf("NO_USER_RESPONSE", "NO_ANSWER") ||
+                terminated?.causeCode in listOf(18, 19) || terminated?.sipCode in MISSED_NO_ANSWER_SIP_CODES ->
+                CallEndReason.NO_ANSWER
+            terminated?.cause?.uppercase(Locale.ROOT) == "ORIGINATOR_CANCEL" || terminated?.causeCode == 487 ||
+                terminated?.sipCode == 487 -> CallEndReason.CANCELLED
+            terminated?.cause?.uppercase(Locale.ROOT) == "NORMAL_CLEARING" || terminated?.causeCode == 16 ->
+                CallEndReason.REMOTE_HANGUP
+            (terminated?.sipCode ?: 0) >= 400 -> CallEndReason.FAILED
+            else -> CallEndReason.CANCELLED
+        }
     private val worker = scope.launch {
         for (command in ingress) {
             try {
@@ -384,6 +411,14 @@ class AndroidV2Capture(private val client: TelnyxClient,
                     runtime.observe(decoded, occurredAt, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
                     return@submit
                 }
+                // Pre-call push families belong to the push call the SDK is processing: the
+                // pending lease carries the push metadata call_id, so the envelope carries
+                // ids.call_id from the push metadata instead of fanning out to unrelated
+                // active calls or staying empty.
+                pendingPushLease?.let { lease ->
+                    runtime.observe(decoded, occurredAt, lease)
+                    return@submit
+                }
                 val activeCalls = calls.values.toList()
                 if (activeCalls.isEmpty()) {
                     runtime.observe(decoded, occurredAt, noActiveCall = true)
@@ -394,6 +429,55 @@ class AndroidV2Capture(private val client: TelnyxClient,
                 }
             }
         }
+        override fun pushPendingCall(callId: java.util.UUID) {
+            submit {
+                if (pendingPushCallId == callId) return@submit
+                // A newer push replaces the previous pending call: the previous pending lease
+                // is finished as a missed call (it never reached a real Call), exactly once.
+                releasePendingMissed(terminated = null)
+                pendingPushCallId = callId
+                pendingPushBeganAt = clock.monotonicMs()
+                pendingPushLease = runtime.beginCall(callId.toString())
+            }
+        }
+
+        override fun releasePendingPushCall(resolved: Boolean,
+            terminated: com.telnyx.webrtc.sdk.model.CallTerminationReason?) {
+            submit {
+                if (resolved) {
+                    // The real signaling call took over: keep the lease lifecycle untouched
+                    // (a same-id started() already superseded it; a different id stays until
+                    // the runtime releases it) and stop attributing pre-call push families.
+                    pendingPushCallId = null
+                    pendingPushLease = null
+                    pendingPushBeganAt = null
+                    return@submit
+                }
+                releasePendingMissed(terminated)
+                pendingPushCallId = null
+                pendingPushLease = null
+                pendingPushBeganAt = null
+            }
+        }
+
+        /** One call_ended for a push call that never became a real Call; drops, never throws. */
+        private suspend fun releasePendingMissed(terminated: com.telnyx.webrtc.sdk.model.CallTerminationReason?) {
+            val lease = pendingPushLease ?: return
+            pendingPushLease = null
+            val endedAt = clock.monotonicMs()
+            val totals = runCatching { runtime.callTotals(lease) }.getOrNull()
+            val zero = com.telnyx.webrtc.mobile.shared.observability.contract.v2.CallTotals(
+                in_packets = 0.0, in_bytes = 0.0, in_lost = 0.0, in_discarded = 0.0, out_packets = 0.0,
+                out_bytes = 0.0, pair_changes = 0.0)
+            val timestamp = clock.wallTimestamp()
+            runtime.observe(EventPayload.CallEnded(CallEndedPayload(
+                end_reason = missedEndReason(terminated), cause = terminated?.cause,
+                cause_code = terminated?.causeCode?.toDouble(), sip_code = terminated?.sipCode?.toDouble(),
+                sip_reason = terminated?.sipReason, last_state = CallState.NEW, answered = false,
+                duration_ms = (endedAt - (pendingPushBeganAt ?: endedAt)).coerceAtLeast(0).toDouble(),
+                metrics_samples = 0.0, totals = totals?.toCallTotals() ?: zero)), timestamp, lease)
+        }
+
         override fun pushEvent(event: CallReportV2PushEvent) {
             val timestamp = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
                 timeZone = TimeZone.getTimeZone("UTC")
@@ -670,6 +754,13 @@ class AndroidV2Capture(private val client: TelnyxClient,
                 if (calls.size >= MAX_ACTIVE_CALLS) { dropped.incrementAndGet(); return@submit }
                 calls.entries.removeAll { it.value.lease.callId == callId }
                 val capture = Capture(runtime.beginCall(callId), began, inbound = inbound)
+                if (pendingPushCallId?.toString() == callId) {
+                    // The real Call took over the pending push identity (push-when-active
+                    // aliasing): the pending lease is superseded by this same-id lease.
+                    pendingPushCallId = null
+                    pendingPushLease = null
+                    pendingPushBeganAt = null
+                }
                 // t029: seed this call from the measured global device cache. The counts come from
                 // the last delivered inventory (null = observer never delivered one, unknown);
                 // the label comes from the latest known output selection, which is an OS-wide
@@ -735,7 +826,7 @@ class AndroidV2Capture(private val client: TelnyxClient,
             }
         }
         override fun collectsStats(): Boolean = !client.callReportV2DisabledByServer.get() && scope.isActive && !ingressStopped.get()
-        override fun hasActiveCall(): Boolean = calls.isNotEmpty()
+        override fun hasActiveCall(): Boolean = calls.isNotEmpty() || pendingPushLease != null
         override fun sendsToServerForLogin(): Boolean = config.enabled && !config.captureOnly && collectsStats()
         override fun sendsToServer(): Boolean = config.enabled && !config.captureOnly && !anonymousUpload &&
             collectsStats()

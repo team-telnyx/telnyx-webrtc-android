@@ -557,4 +557,156 @@ class AndroidV2NativePushIngressTest {
             capture.shutdown()
         }
     }
+
+    @Test fun `pre-call push families carry the push metadata call id via the pending lease`() = runBlocking {
+        assumeTrue("typed ingress required for pre-call push attribution", NATIVE_V2_TYPED_PUSH_SUPPORTED)
+        val client = client("pending-push-call"); val capture = AndroidV2Capture(client)
+        try {
+            val sink = typed(client)
+            val pushCallId = java.util.UUID.randomUUID()
+            sink.pushPendingCall(pushCallId)
+            sink.pushObservation(processingStarted())
+            sink.pushObservation(processingResult())
+            sink.pushObservation(CallReportV2NativePushObservation.PushAttachment(
+                stage = CallReportV2NativePushObservation.ATTACHMENT_STARTED,
+                source = CallReportV2NativePushObservation.SOURCE_SDK_ENTRY,
+                push = pushCorrelation, attemptId = "attempt-1"))
+            // Helper-scope call_notification flows through the same pre-call attribution.
+            sink.pushObservation(CallReportV2NativePushObservation.CallNotification(
+                stage = CallReportV2NativePushObservation.STAGE_ACTION,
+                source = CallReportV2NativePushObservation.SOURCE_NOTIFICATION_API,
+                surface = CallReportV2NativePushObservation.SURFACE_ANDROID_CALLSTYLE,
+                push = pushCorrelation))
+            val preCall = params(capture.capturedFrames())
+            // push_notification carries both processing stages; the other families one record.
+            for ((family, expected) in listOf(Pair("push_notification", 2), Pair("push_attachment", 1),
+                Pair("call_notification", 1))) {
+                val records = preCall.filter { it["name"]!!.jsonPrimitive.content == family }
+                assertEquals(family, expected, records.size)
+                assertEquals(family, expected,
+                    records.count { it["ids"]!!.jsonObject["call_id"]!!.jsonPrimitive.content == pushCallId.toString() })
+            }
+            // With the pending push call resolved by a real call (normal push flow: the
+            // INVITE's socket id differs), the existing SDK-wide fanout stays intact.
+            val token = V2CaptureToken()
+            sink.started(token, "live-call", false, false, true, options)
+            sink.releasePendingPushCall(resolved = true)
+            sink.pushObservation(processingStarted())
+            val live = pushEvents(params(capture.capturedFrames()), "push_notification").last()
+            assertEquals("live-call", live["ids"]!!.jsonObject["call_id"]!!.jsonPrimitive.content)
+        } finally { capture.shutdown() }
+    }
+
+    @Test fun `missed push cleanup ends the pending lease with one answered-false call_ended`() = runBlocking {
+        assumeTrue("typed ingress required for the missed push call record", NATIVE_V2_TYPED_PUSH_SUPPORTED)
+        val clock = SteppingClock(2_000)
+        val client = client("missed-push"); val capture = AndroidV2Capture(client, clock = clock)
+        try {
+            val sink = typed(client)
+            val pushCallId = java.util.UUID.randomUUID()
+            sink.pushPendingCall(pushCallId)
+            // Drain so the pending lease begins at the clock's current value, not after a
+            // later clock step races the reporting worker.
+            capture.capturedFrames()
+            sink.pushObservation(processingStarted())
+            clock.nowMs = 2_800
+            // BYE before INVITE: the remote cause classifies the record exactly like a call.
+            sink.releasePendingPushCall(resolved = false,
+                terminated = com.telnyx.webrtc.sdk.model.CallTerminationReason(
+                    cause = "USER_BUSY", causeCode = 17, sipCode = 486, sipReason = "Busy Here"))
+            val events = params(capture.capturedFrames())
+            val ended = events.filter { it["name"]!!.jsonPrimitive.content == "call_ended" }
+            assertEquals("exactly one callee-side record for the push call", 1, ended.size)
+            val payload = ended.single()["payload"]!!.jsonObject
+            assertEquals(pushCallId.toString(), ended.single()["ids"]!!.jsonObject["call_id"]!!.jsonPrimitive.content)
+            assertEquals("busy", payload["end_reason"]!!.jsonPrimitive.content)
+            assertEquals(false, payload["answered"]!!.jsonPrimitive.boolean)
+            assertEquals("new", payload["last_state"]!!.jsonPrimitive.content)
+            assertEquals(486.0, payload["sip_code"]!!.jsonPrimitive.double, 0.0)
+            assertEquals(800.0, payload["duration_ms"]!!.jsonPrimitive.double, 0.0)
+            // The released identity stops receiving further push observations: a later
+            // observation with no active call and no pending lease stays SDK-scoped.
+            sink.pushObservation(processingResult())
+            val after = pushEvents(params(capture.capturedFrames()), "push_notification").last()
+            assertNull(after["ids"]!!.jsonObject["call_id"])
+            // The invite-timeout cleanup classifies ORIGINATOR_CANCEL/487 as cancelled.
+            val second = java.util.UUID.randomUUID()
+            sink.pushPendingCall(second)
+            sink.releasePendingPushCall(resolved = false,
+                terminated = com.telnyx.webrtc.sdk.model.CallTerminationReason(
+                    cause = "ORIGINATOR_CANCEL", causeCode = 487, sipCode = 487, sipReason = "Request Terminated"))
+            val secondEnd = params(capture.capturedFrames())
+                .filter { it["name"]!!.jsonPrimitive.content == "call_ended" }.last()
+            assertEquals(second.toString(), secondEnd["ids"]!!.jsonObject["call_id"]!!.jsonPrimitive.content)
+            assertEquals("cancelled", secondEnd["payload"]!!.jsonObject["end_reason"]!!.jsonPrimitive.content)
+            // A session teardown with no observed cause stays cancelled, not failed.
+            val third = java.util.UUID.randomUUID()
+            sink.pushPendingCall(third)
+            sink.releasePendingPushCall(resolved = false, terminated = null)
+            val thirdEnd = params(capture.capturedFrames())
+                .filter { it["name"]!!.jsonPrimitive.content == "call_ended" }.last()
+            assertEquals(third.toString(), thirdEnd["ids"]!!.jsonObject["call_id"]!!.jsonPrimitive.content)
+            assertEquals("cancelled", thirdEnd["payload"]!!.jsonObject["end_reason"]!!.jsonPrimitive.content)
+        } finally { capture.shutdown() }
+    }
+
+    @Test fun `invite resolution stops pre-call attribution without inventing a pending record`() = runBlocking {
+        assumeTrue("typed ingress required for pre-call push attribution", NATIVE_V2_TYPED_PUSH_SUPPORTED)
+        val client = client("resolved-push"); val capture = AndroidV2Capture(client)
+        try {
+            val sink = typed(client)
+            val pushCallId = java.util.UUID.randomUUID()
+            sink.pushPendingCall(pushCallId)
+            sink.pushObservation(processingStarted())
+            // Normal push flow: the INVITE's socket call id differs from the push call id.
+            val token = V2CaptureToken()
+            sink.started(token, "signaling-call", true, false, true, options)
+            sink.releasePendingPushCall(resolved = true)
+            val events = params(capture.capturedFrames())
+            assertEquals("no record is invented for the pending call_id when the real call takes over",
+                0, events.count { it["name"]!!.jsonPrimitive.content == "call_ended" &&
+                    it["ids"]!!.jsonObject["call_id"]!!.jsonPrimitive.content == pushCallId.toString() })
+            assertEquals("real call record carries the signaling id",
+                "signaling-call", events.last { it["name"]!!.jsonPrimitive.content == "call_started" }
+                    ["ids"]!!.jsonObject["call_id"]!!.jsonPrimitive.content)
+            // Pre-call attribution is over: an SDK-wide observation fans out to the real call.
+            sink.pushObservation(processingResult())
+            val after = pushEvents(params(capture.capturedFrames()), "push_notification").last()
+            assertEquals("signaling-call", after["ids"]!!.jsonObject["call_id"]!!.jsonPrimitive.content)
+        } finally { capture.shutdown() }
+    }
+
+    @Test fun `same-id started supersedes the pending lease and a newer push releases the old one`() = runBlocking {
+        assumeTrue("typed ingress required for pre-call push attribution", NATIVE_V2_TYPED_PUSH_SUPPORTED)
+        val client = client("superseded-push"); val capture = AndroidV2Capture(client)
+        try {
+            val sink = typed(client)
+            // Push-when-active aliasing: the real call begins under the push call id, so the
+            // same-id started() supersedes the pending lease without an extra record.
+            val token = V2CaptureToken()
+            val aliasedPush = java.util.UUID.randomUUID()
+            sink.pushPendingCall(aliasedPush)
+            sink.started(token, aliasedPush.toString(), true, false, true, options)
+            sink.releasePendingPushCall(resolved = true)
+            assertEquals(0, params(capture.capturedFrames())
+                .count { it["name"]!!.jsonPrimitive.content == "call_ended" })
+            // A brand-new push while a pending lease is live releases the previous pending
+            // call as a missed call (it never reached a real Call) and re-attributes to the
+            // new push call id.
+            val firstPush = java.util.UUID.randomUUID()
+            sink.pushPendingCall(firstPush)
+            capture.capturedFrames()
+            sink.pushObservation(processingStarted())
+            val secondPush = java.util.UUID.randomUUID()
+            sink.pushPendingCall(secondPush)
+            val events = params(capture.capturedFrames())
+            val superseded = events.filter { it["name"]!!.jsonPrimitive.content == "call_ended" }
+            assertEquals(1, superseded.size)
+            assertEquals(firstPush.toString(), superseded.single()["ids"]!!.jsonObject["call_id"]!!.jsonPrimitive.content)
+            assertEquals("cancelled", superseded.single()["payload"]!!.jsonObject["end_reason"]!!.jsonPrimitive.content)
+            sink.pushObservation(processingStarted())
+            val latest = pushEvents(params(capture.capturedFrames()), "push_notification").last()
+            assertEquals(secondPush.toString(), latest["ids"]!!.jsonObject["call_id"]!!.jsonPrimitive.content)
+        } finally { capture.shutdown() }
+    }
 }
