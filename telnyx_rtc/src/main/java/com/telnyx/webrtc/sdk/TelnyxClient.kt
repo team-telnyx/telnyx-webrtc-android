@@ -287,6 +287,11 @@ class TelnyxClient private constructor(
     private val isDedicatedDeclinePushClient = startsInDeclinePushMode
     @Volatile
     private var isDeclinePushConnection = startsInDeclinePushMode
+    // Termination classification for a push decline: the callee rejected the call, which
+    // the shared termination vocabulary reports as end_reason `rejected` (see
+    // AndroidV2Capture.missedEndReason). Both values are the mapper's existing inputs;
+    // no new vocabulary is invented here.
+    private val declinePushTermination = CallTerminationReason(cause = "CALL_REJECTED", causeCode = 21)
     private var registrationRetryCounter = 0
     private var connectRetryCounter = 0
     private var gatewayState = "idle"
@@ -708,6 +713,31 @@ class TelnyxClient private constructor(
         terminated: CallTerminationReason? = null) {
         try { callReportV2?.releasePendingPushCall(resolved, terminated) }
         catch (_: Exception) { /* Telemetry cannot fail call handling. */ }
+    }
+
+    /**
+     * Completes the decline-push call record at the SDK boundary: exactly one
+     * call_action(decline) — the same shape as the in-app decline in endCall — followed by
+     * one call_ended classified as a callee rejection, both attributed to the pending push
+     * lease (the push metadata call_id). The background decline service calls this BEFORE
+     * its socket disconnect, so the bounded drain that follows can flush both frames while
+     * the transport is still alive and the backend gets a callee call record. A repeat
+     * completion is a no-op: the pending push state is claimed exactly once, and the
+     * capture-side pending lease release no-ops once it is gone. Telemetry isolation:
+     * never throws and never affects the decline itself.
+     */
+    fun completeDeclinePushCallReporting() {
+        if (!isDeclinePushConnection) return
+        val metaData = synchronized(this) { pushMetaData } ?: return
+        synchronized(this) { pushMetaData = null }
+        recordV2PushObservation(CallReportV2NativePushObservation.CallAction(
+            action = CallReportV2NativePushObservation.CALL_ACTION_DECLINE,
+            source = CallReportV2NativePushObservation.SOURCE_SDK_ENTRY,
+            push = pushCorrelation(metaData.telemetryPushId?.takeIf { it.isNotBlank() })
+                ?: CallReportV2NativePushObservation.Push(
+                    messageKind = CallReportV2NativePushObservation.MESSAGE_KIND_INCOMING_CALL),
+            interactionSource = CallReportV2NativePushObservation.INTERACTION_SDK_API))
+        releasePendingPushCallReporting(resolved = false, terminated = declinePushTermination)
     }
 
     /** The attach attempt one push delivery is superseding, exactly once, at its boundary. */
@@ -2350,19 +2380,11 @@ class TelnyxClient private constructor(
                 observePushProviderFcm()
                 // The decline push is attributed to the push call it declines: the pending
                 // lease carries the push metadata call_id for the call_action and the
-                // terminal call record, exactly like the answer-from-push flow.
+                // terminal call record, exactly like the answer-from-push flow. The
+                // decline's own call_action is emitted by [completeDeclinePushCallReporting]
+                // before the background decline disconnects, so it follows the push
+                // families drained at session bind.
                 reportPendingPushCallId(pushMetadata)
-            }
-            if (NATIVE_V2_TYPED_PUSH_SUPPORTED) {
-                recordV2PushObservation(CallReportV2NativePushObservation.CallAction(
-                    action = CallReportV2NativePushObservation.CALL_ACTION_DECLINE,
-                    source = CallReportV2NativePushObservation.SOURCE_SDK_ENTRY,
-                    push = pushCorrelation(pushMetadata?.telemetryPushId?.takeIf { it.isNotBlank() })
-                        ?: if (txPushMetaData != null) {
-                        CallReportV2NativePushObservation.Push(
-                            messageKind = CallReportV2NativePushObservation.MESSAGE_KIND_INCOMING_CALL)
-                    } else null,
-                    interactionSource = CallReportV2NativePushObservation.INTERACTION_SDK_API))
             }
             emitSocketResponse(SocketResponse.initialised())
             waitingForReg = true

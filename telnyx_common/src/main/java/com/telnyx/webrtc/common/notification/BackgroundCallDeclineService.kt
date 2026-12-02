@@ -256,7 +256,7 @@ class BackgroundCallDeclineService : Service() {
                     if (loginResponse != null) {
                         Timber.d("Login successful for decline operation, disconnecting")
                         // Login successful, now disconnect
-                        finishAndStop(operation, "Background decline operation completed", drainTelemetry = true)
+                        finishAndStop(operation, "Background decline operation completed")
                     }
                 }
             }
@@ -274,12 +274,7 @@ class BackgroundCallDeclineService : Service() {
     /**
      * Disconnects from the socket and stops the service.
      */
-    private fun finishAndStop(
-        operation: DeclineOperation,
-        reason: String,
-        disconnect: Boolean = true,
-        drainTelemetry: Boolean = false
-    ) {
+    private fun finishAndStop(operation: DeclineOperation, reason: String, disconnect: Boolean = true) {
         if (!operation.markCompleting()) {
             Timber.d("Ignoring duplicate finish for background decline startId=${operation.startId}")
             return
@@ -290,9 +285,16 @@ class BackgroundCallDeclineService : Service() {
                 operation.timeoutJob?.cancel()
                 operation.socketStatusJob?.cancel()
 
-                // Rejection/login has already completed. Only cleanup may wait, with a hard
-                // bounded best-effort budget; never wait for a server ACK or call action.
-                if (disconnect && drainTelemetry) operation.telnyxClient?.awaitCallReportV2Drain(1500L)
+                // The decline tap observed on the notification is the SDK decline boundary
+                // for the push call: emit its call_action(decline) and the terminal
+                // call_ended BEFORE the disconnect, then flush the bounded Call Report V2
+                // queue while the transport is still alive. Rejection/login has already
+                // completed; only this local cleanup may wait, with a hard bounded
+                // best-effort budget; never wait for a server ACK.
+                if (disconnect) {
+                    operation.telnyxClient?.completeDeclinePushCallReporting()
+                    operation.telnyxClient?.awaitCallReportV2Drain(1500L)
+                }
 
                 Timber.d("$reason, stopping service for startId=${operation.startId}")
             } catch (e: CancellationException) {

@@ -40,7 +40,7 @@ compile against 0.2.4.
 | `call_notification` | helper surfaces: channels/coverage declaration (`configured`), presentation requested, API result, receiver actions, removal requests | optional helper (`telnyx_common`) | implemented (candidate) |
 | `call_notification` | custom UI stages (presentation, action, dismissal, capabilities) | explicit host hook | hook ready; missing host observations stay unknown |
 | `push_attachment` | attach start (`login attach_call=true`, `attach_call` RPC) and result: `succeeded` at the real signaling-invite claim, `failed` with `invite_timeout` / `server_error` | automatic SDK | implemented (candidate) |
-| `call_action` | `acceptCall` (answer), `endCall` (end), `connectWithDeclinePush` (decline) — SDK API requests, never notification UI gestures | automatic SDK | implemented (candidate) |
+| `call_action` | `acceptCall` (answer), `endCall` (end), `completeDeclinePushCallReporting` (decline) — SDK API requests, never notification UI gestures | automatic SDK | implemented (candidate) |
 | `push_registration` | FCM token states: `token_available` at onNewToken, `token_unavailable` when the integration observes no usable token | optional helper (`telnyx_common`) | implemented (candidate); token values never recorded |
 | `push_registration` | further integration states | explicit host hook | hook ready; no producer invented |
 | `push_diagnostic` | `fcm_messages_deleted` with no push context, no affected IDs, no counts | optional helper (`telnyx_common`) | implemented (candidate) |
@@ -106,6 +106,12 @@ acknowledgement.
   a missed call with exactly one `call_ended` (`answered=false`, classified
   from the observed cause the way the shared termination vocabulary does:
   busy/rejected/no_answer/cancelled; an unobserved cause stays `cancelled`).
+  The background decline path completes the record itself before its disconnect:
+  `completeDeclinePushCallReporting` emits the SDK decline `call_action` (the
+  same shape as the in-app decline in `endCall`) and then releases the pending
+  lease with `call_ended` (`end_reason: rejected`, cause `CALL_REJECTED`), so a
+  decline from the notification produces a callee call record; the bounded
+  drain that follows flushes both frames while the transport is still alive.
 - **No double emission.** Legacy `push_metadata_processed`,
   `push_attach_started` and attach-outcome milestones are emitted only by a
   reporting runtime without the typed decoders; runtimes that own the typed

@@ -686,6 +686,62 @@ every { client.callReportV2ObservedPushProvider } returns
         } finally { capture.shutdown() }
     }
 
+    @Test fun `decline push completes the pending call with one action then a rejected call_ended`() = runBlocking {
+        assumeTrue("typed ingress required for the decline push call record", NATIVE_V2_TYPED_PUSH_SUPPORTED)
+        val clock = SteppingClock(3_000)
+        val client = client("decline-push-completion"); val capture = AndroidV2Capture(client, clock = clock)
+        try {
+            val sink = typed(client)
+            val pushCallId = java.util.UUID.randomUUID()
+            sink.pushPendingCall(pushCallId)
+            capture.capturedFrames()
+            // The helper observed the delivery and the notification Reject tap before the
+            // decline client bound its session; both drain on the pending lease when it
+            // does, so every frame carries the push metadata call_id.
+            sink.pushObservation(CallReportV2NativePushObservation.PushNotification(
+                stage = CallReportV2NativePushObservation.STAGE_RECEIVED,
+                source = CallReportV2NativePushObservation.SOURCE_FCM_CALLBACK,
+                push = pushCorrelation))
+            sink.pushObservation(CallReportV2NativePushObservation.CallNotification(
+                stage = CallReportV2NativePushObservation.STAGE_ACTION,
+                source = CallReportV2NativePushObservation.SOURCE_NOTIFICATION_API,
+                surface = CallReportV2NativePushObservation.SURFACE_ANDROID_CALLSTYLE,
+                action = CallReportV2NativePushObservation.CALL_ACTION_DECLINE,
+                push = pushCorrelation))
+            // The SDK decline boundary (completeDeclinePushCallReporting before the
+            // background decline disconnect): one call_action(decline), then the pending
+            // lease ends with the callee rejection record.
+            sink.pushObservation(CallReportV2NativePushObservation.CallAction(
+                action = CallReportV2NativePushObservation.CALL_ACTION_DECLINE,
+                source = CallReportV2NativePushObservation.SOURCE_SDK_ENTRY,
+                push = pushCorrelation,
+                interactionSource = CallReportV2NativePushObservation.INTERACTION_SDK_API))
+            sink.releasePendingPushCall(resolved = false, terminated = com.telnyx.webrtc.sdk.model.CallTerminationReason(
+                cause = "CALL_REJECTED", causeCode = 21))
+            val events = params(capture.capturedFrames())
+            val declineFlow = events.filter { it["name"]!!.jsonPrimitive.content in
+                listOf("push_notification", "call_notification", "call_action", "call_ended") }
+            assertEquals(listOf("push_notification", "call_notification", "call_action", "call_ended"),
+                declineFlow.map { it["name"]!!.jsonPrimitive.content })
+            declineFlow.forEach {
+                assertEquals(pushCallId.toString(), it["ids"]!!.jsonObject["call_id"]!!.jsonPrimitive.content)
+            }
+            val action = declineFlow.single { it["name"]!!.jsonPrimitive.content == "call_action" }
+            assertEquals("decline", action["payload"]!!.jsonObject["action"]!!.jsonPrimitive.content)
+            assertEquals("sdk_api", action["payload"]!!.jsonObject["interaction_source"]!!.jsonPrimitive.content)
+            val ended = declineFlow.single { it["name"]!!.jsonPrimitive.content == "call_ended" }
+            assertEquals("rejected", ended["payload"]!!.jsonObject["end_reason"]!!.jsonPrimitive.content)
+            assertEquals("CALL_REJECTED", ended["payload"]!!.jsonObject["cause"]!!.jsonPrimitive.content)
+            assertEquals(21.0, ended["payload"]!!.jsonObject["cause_code"]!!.jsonPrimitive.double, 0.0)
+            assertEquals(false, ended["payload"]!!.jsonObject["answered"]!!.jsonPrimitive.boolean)
+            assertEquals("new", ended["payload"]!!.jsonObject["last_state"]!!.jsonPrimitive.content)
+            assertEquals("exactly one decline action", 1,
+                events.count { it["name"]!!.jsonPrimitive.content == "call_action" })
+            assertEquals("exactly one terminal record", 1,
+                events.count { it["name"]!!.jsonPrimitive.content == "call_ended" })
+        } finally { capture.shutdown() }
+    }
+
     @Test fun `invite resolution stops pre-call attribution without inventing a pending record`() = runBlocking {
         assumeTrue("typed ingress required for pre-call push attribution", NATIVE_V2_TYPED_PUSH_SUPPORTED)
         val client = client("resolved-push"); val capture = AndroidV2Capture(client)

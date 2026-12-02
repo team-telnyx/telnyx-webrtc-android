@@ -429,6 +429,72 @@ class TelnyxClientTest : BaseTest() {
     }
 
     @Test
+    fun `decline push completes the call action and rejected record before disconnect`() {
+        assumeTrue("decline push attribution is a typed-runtime expectation",
+            client.isCallReportV2NativePushTypedSupported())
+        val sink = mockk<com.telnyx.webrtc.sdk.observability.CallReportV2Ingress>(relaxed = true)
+        val pendingCalls = mutableListOf<UUID>()
+        val typed = mutableListOf<com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation>()
+        val releaseResolved = mutableListOf<Boolean>()
+        val releaseTerminations = mutableListOf<com.telnyx.webrtc.sdk.model.CallTerminationReason>()
+        every { sink.pushPendingCall(capture(pendingCalls)) } just Runs
+        every { sink.pushObservation(capture(typed), any(), any()) } just Runs
+        every {
+            sink.releasePendingPushCall(capture(releaseResolved), capture(releaseTerminations))
+        } just Runs
+        val declineClient = TelnyxClient.createDeclinePushClient(mockContext)
+        declineClient.callReportV2 = sink
+        val pushCallId = UUID.randomUUID()
+        declineClient.connectWithDeclinePush(
+            TxServerConfiguration.development(),
+            TokenConfig("synthetic-token", null, null, "synthetic-fcm-token", null, null),
+            PushMetaData(callerName = "caller", callerNumber = "+1000",
+                callId = pushCallId.toString(), telemetryPushId = "helper-push-1").toJson())
+        // The helper observations buffered before the decline client bound its session
+        // (delivery receipt, notification Reject tap) drain at session bind onto the
+        // pending push lease, exactly like the real decline flow.
+        declineClient.recordCallReportV2NativePushObservation(
+            com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.PushNotification(
+                stage = com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.STAGE_RECEIVED,
+                source = com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.SOURCE_FCM_CALLBACK,
+                push = com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.Push(
+                    pushId = "helper-push-1")))
+        declineClient.recordCallReportV2NativePushObservation(
+            com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.CallNotification(
+                stage = com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.STAGE_ACTION,
+                source = com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.SOURCE_NOTIFICATION_API,
+                surface = com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.SURFACE_ANDROID_CALLSTYLE,
+                action = com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.CALL_ACTION_DECLINE,
+                push = com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.Push(
+                    pushId = "helper-push-1")))
+        // The decline service boundary BEFORE the disconnect: one decline action, then the
+        // terminal record; a repeat completion is a no-op.
+        declineClient.completeDeclinePushCallReporting()
+        declineClient.completeDeclinePushCallReporting()
+
+        assertEquals(listOf(pushCallId), pendingCalls)
+        val actions = typed.filterIsInstance<com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.CallAction>()
+        assertEquals(1, actions.size, "exactly one decline action")
+        val action = actions.single()
+        assertEquals(com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.CALL_ACTION_DECLINE, action.action)
+        assertEquals(com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.SOURCE_SDK_ENTRY, action.source)
+        assertEquals("helper-push-1", action.push?.pushId)
+        assertEquals(com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.INTERACTION_SDK_API, action.interactionSource)
+        val familyIndexes = typed.mapIndexedNotNull { index, observation ->
+            if (observation is com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.PushNotification ||
+                observation is com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.CallNotification
+            ) index else null
+        }
+        assertTrue(familyIndexes.isNotEmpty() && typed.indexOf(action) > familyIndexes.max(),
+            "the decline action follows the drained push families")
+        assertEquals(1, releaseResolved.size, "exactly one pending release")
+        assertEquals(false, releaseResolved.single())
+        assertEquals("CALL_REJECTED", releaseTerminations.single()?.cause)
+        assertEquals(21, releaseTerminations.single()?.causeCode)
+        declineClient.callReportV2 = null
+    }
+
+    @Test
     fun `telemetry cleanup drain is immediate without a reporter and bounded with one`() = kotlinx.coroutines.test.runTest {
         client.callReportV2 = null
         assertTrue(client.awaitCallReportV2Drain(0))
