@@ -908,8 +908,10 @@ class AndroidV2Capture(private val client: TelnyxClient,
                 if (firstSocketStartedAt == null) firstSocketStartedAt = observedAt
                 socketAt = observedAt; socketAttempts++; socketClosed = false; attemptOpened = false; attemptFailed = false
                 reconnect = connectedOnce
+                val (rtcIp, rtcPort) = parseRtcEndpoint(url)
                 runtime.observe(EventPayload.SocketConnectStarted(SocketConnectStartedPayload(url, url,
-                    region = region, resume_voice_sdk_id = resumeVoiceSdkId?.takeIf { it.isNotBlank() },
+                    region = region, rtc_ip = rtcIp, rtc_port = rtcPort,
+                    resume_voice_sdk_id = resumeVoiceSdkId?.takeIf { it.isNotBlank() },
                     use_canary_server = false,
                     skip_last_voice_sdk_id = false, skip_trailing = false, is_reconnect = reconnect)), timestamp, noActiveCall = true)
             }
@@ -918,8 +920,12 @@ class AndroidV2Capture(private val client: TelnyxClient,
             val timestamp = clock.wallTimestamp(); val observedAt = clock.monotonicMs()
             submit {
                 openedAt = observedAt; connectedOnce = true; socketClosed = false; attemptOpened = true
+                val resolved = parseRtcEndpoint(finalUrl).let { parsed ->
+                    if (parsed.first == null && parsed.second == null) parseRtcEndpoint(url) else parsed
+                }
                 runtime.observe(EventPayload.SocketConnected(SocketConnectedPayload(url, finalUrl,
-                    region = region, resume_voice_sdk_id = resumeVoiceSdkId?.takeIf { it.isNotBlank() },
+                    region = region, rtc_ip = resolved.first, rtc_port = resolved.second,
+                    resume_voice_sdk_id = resumeVoiceSdkId?.takeIf { it.isNotBlank() },
                     use_canary_server = false,
                     skip_last_voice_sdk_id = false, skip_trailing = false,
                     connect_duration_ms = (observedAt - (socketAt ?: observedAt)).toDouble())), timestamp, noActiveCall = true)
@@ -1377,4 +1383,30 @@ class AndroidV2Capture(private val client: TelnyxClient,
         return V2StatsSnapshot(numbers, pairId, reports.firstOrNull { it.type == "transport" }?.members
             ?.get("selectedCandidatePairChanges")?.let { (it as? Number)?.toDouble()?.takeIf { value -> value.isFinite() } })
     }
+}
+
+/**
+ * JS parity (session.ts): the rtc_ip/rtc_port values travel in the socket URL query
+ * (push-recovery connects target the gateway that owns the call), so the socket
+ * connect frames parse them from that query. Absent values stay absent — a normal
+ * direct connect has no rtc_ip/rtc_port parameters and nothing is invented.
+ */
+internal fun parseRtcEndpoint(url: String?): Pair<String?, Double?> {
+    if (url.isNullOrBlank()) return null to null
+    val query = runCatching { java.net.URI(url).rawQuery }.getOrNull() ?: return null to null
+    var rtcIp: String? = null
+    var rtcPort: Double? = null
+    for (pair in query.split('&')) {
+        if (pair.isEmpty()) continue
+        val separator = pair.indexOf('=')
+        val rawKey = if (separator < 0) pair else pair.substring(0, separator)
+        val rawValue = if (separator < 0) "" else pair.substring(separator + 1)
+        val key = runCatching { java.net.URLDecoder.decode(rawKey, Charsets.UTF_8) }.getOrNull() ?: rawKey
+        val value = runCatching { java.net.URLDecoder.decode(rawValue, Charsets.UTF_8) }.getOrNull() ?: rawValue
+        when (key) {
+            "rtc_ip" -> if (value.isNotBlank()) rtcIp = value
+            "rtc_port" -> rtcPort = value.toDoubleOrNull()?.takeIf { it.isFinite() }
+        }
+    }
+    return rtcIp to rtcPort
 }

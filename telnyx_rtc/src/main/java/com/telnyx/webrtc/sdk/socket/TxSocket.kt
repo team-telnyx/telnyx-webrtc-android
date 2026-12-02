@@ -139,6 +139,15 @@ class TxSocket(
                 .scheme("https")
                 .host(host_address)
                 .addQueryParameter("voice_sdk_id", pushmetaData.voiceSdkId ?: "")
+                .apply {
+                    // JS parity (session.ts): push-recovery connects carry the gateway
+                    // endpoint that owns the call in the socket URL query, so the same
+                    // facts can be parsed back into the socket connect telemetry.
+                    pushmetaData.rtcIP?.takeIf { it.isNotBlank() }
+                        ?.let { addQueryParameter("rtc_ip", it) }
+                    pushmetaData.rtcPort
+                        ?.let { addQueryParameter("rtc_port", it.toString()) }
+                }
                 .build()
         } else {
             HttpUrl.Builder()

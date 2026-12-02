@@ -725,6 +725,60 @@ class AndroidV2CaptureTest {
             assertEquals(1, events.count { it["name"]!!.jsonPrimitive.content == "socket_closed" })
         } finally { capture.shutdown() }
     }
+    @Test fun `socket frames carry rtc ip and port parsed from the socket url query`() = runBlocking {
+        val client = client("rtc-endpoint"); val capture = AndroidV2Capture(client)
+        try {
+            val sink = client.callReportV2!!
+            sink.socketStarting("https://rtc.example.test/?voice_sdk_id=vs-1&rtc_ip=10.0.0.5&rtc_port=5678")
+            sink.socketOpened("https://rtc.example.test/?voice_sdk_id=vs-1&rtc_ip=10.0.0.5&rtc_port=5678",
+                finalUrl = "https://rtc.example.test/?voice_sdk_id=vs-1&rtc_ip=10.0.0.5&rtc_port=5678")
+            val events = params(capture.capturedFrames())
+            val started = events.single { it["name"]!!.jsonPrimitive.content == "socket_connect_started" }["payload"]!!.jsonObject
+            assertEquals("10.0.0.5", started["rtc_ip"]!!.jsonPrimitive.content)
+            assertEquals(5678.0, started["rtc_port"]!!.jsonPrimitive.double, 0.0)
+            val connected = events.single { it["name"]!!.jsonPrimitive.content == "socket_connected" }["payload"]!!.jsonObject
+            assertEquals("10.0.0.5", connected["rtc_ip"]!!.jsonPrimitive.content)
+            assertEquals(5678.0, connected["rtc_port"]!!.jsonPrimitive.double, 0.0)
+        } finally { capture.shutdown() }
+    }
+    @Test fun `socket frames without rtc endpoint in the url stay absent`() = runBlocking {
+        val client = client("rtc-endpoint-absent"); val capture = AndroidV2Capture(client)
+        try {
+            val sink = client.callReportV2!!
+            sink.socketStarting("wss://rtc.example.test")
+            sink.socketOpened("wss://rtc.example.test", finalUrl = "wss://rtc.example.test/?voice_sdk_id=vs-1")
+            val events = params(capture.capturedFrames())
+            assertEquals(listOf("socket_connect_started", "socket_connected"),
+                events.filter { it["name"]!!.jsonPrimitive.content.startsWith("socket_connect") }
+                    .map { it["name"]!!.jsonPrimitive.content })
+            events.filter { it["name"]!!.jsonPrimitive.content.startsWith("socket_connect") }.forEach {
+                assertFalse(it["payload"]!!.jsonObject.containsKey("rtc_ip"))
+                assertFalse(it["payload"]!!.jsonObject.containsKey("rtc_port"))
+            }
+        } finally { capture.shutdown() }
+    }
+    @Test fun `socket connected falls back to the dialed url query when the final url drops it`() = runBlocking {
+        val client = client("rtc-endpoint-fallback"); val capture = AndroidV2Capture(client)
+        try {
+            val sink = client.callReportV2!!
+            sink.socketStarting("https://rtc.example.test/?voice_sdk_id=vs-1&rtc_ip=10.0.0.5&rtc_port=5678")
+            sink.socketOpened("https://rtc.example.test/?voice_sdk_id=vs-1&rtc_ip=10.0.0.5&rtc_port=5678",
+                finalUrl = "wss://redirected.example.test")
+            val connected = params(capture.capturedFrames()).single {
+                it["name"]!!.jsonPrimitive.content == "socket_connected"
+            }["payload"]!!.jsonObject
+            assertEquals("10.0.0.5", connected["rtc_ip"]!!.jsonPrimitive.content)
+            assertEquals(5678.0, connected["rtc_port"]!!.jsonPrimitive.double, 0.0)
+        } finally { capture.shutdown() }
+    }
+    @Test fun `rtc endpoint parser reads url encoded values and tolerates malformed urls`() {
+        assertEquals("10.0.0.5" to 5678.0, parseRtcEndpoint("https://h/?rtc_ip=10.0.0.5&rtc_port=5678"))
+        assertEquals("a b" to null, parseRtcEndpoint("https://h/?rtc_ip=a%20b&rtc_port=x"))
+        assertEquals(null to null, parseRtcEndpoint("wss://rtc.example.test"))
+        assertEquals(null to null, parseRtcEndpoint("not a url"))
+        assertEquals("::1" to 443.0, parseRtcEndpoint("https://h/?rtc_ip=%3A%3A1&rtc_port=443"))
+    }
+
     @Test fun `device selection and inventory keep session scope with concurrent calls`() = runBlocking {
         val client = client("devices"); val capture = AndroidV2Capture(client)
         try {
