@@ -348,6 +348,36 @@ class CallTest : BaseTest() {
     }
 
     @Test
+    fun `v2EndCallAction reports decline for an unanswered inbound call only`() {
+        val callId = UUID.randomUUID()
+        val ringingInbound = Call(mockContext, client, socket, "123", audioManager)
+        ringingInbound.callId = callId
+        ringingInbound.inviteResponse = mockk()
+        ringingInbound.updateCallState(CallState.RINGING)
+        assertEquals(
+            com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.CALL_ACTION_DECLINE,
+            client.v2EndCallAction(ringingInbound),
+        )
+
+        val ringingOutbound = Call(mockContext, client, socket, "123", audioManager)
+        ringingOutbound.callId = UUID.randomUUID()
+        ringingOutbound.updateCallState(CallState.RINGING)
+        assertEquals(
+            com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.CALL_ACTION_END,
+            client.v2EndCallAction(ringingOutbound),
+        )
+
+        val answeredInbound = Call(mockContext, client, socket, "123", audioManager)
+        answeredInbound.callId = UUID.randomUUID()
+        answeredInbound.inviteResponse = mockk()
+        answeredInbound.updateCallState(CallState.ACTIVE)
+        assertEquals(
+            com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.CALL_ACTION_END,
+            client.v2EndCallAction(answeredInbound),
+        )
+    }
+
+    @Test
     fun `test mute pressed during call`() {
         val newCall = Call(mockContext, client, socket, "123", audioManager)
         val callId = UUID.randomUUID()

@@ -147,6 +147,9 @@ class AndroidV2Capture(private val client: TelnyxClient,
     private var pendingPushCallId: java.util.UUID? = null
     private var pendingPushLease: V2CallLease? = null
     private var pendingPushBeganAt: Long? = null
+    // Whether an SDK API call_action was already recorded for the pending push call; the
+    // missed-cleanup decline action is skipped when one was.
+    private var pendingPushActionEmitted = false
     // Classification mirrors the shared termination vocabulary (see iOS NativeV2Termination):
     // a missed push call is answered=false, so only remote causes and cancellation map here.
     private val MISSED_BUSY_SIP_CODES = setOf(486, 600)
@@ -425,6 +428,7 @@ class AndroidV2Capture(private val client: TelnyxClient,
                 // ids.call_id from the push metadata instead of fanning out to unrelated
                 // active calls or staying empty.
                 pendingPushLease?.let { lease ->
+                    if (decoded is EventPayload.CallAction) pendingPushActionEmitted = true
                     runtime.observe(decoded, occurredAt, lease)
                     return@submit
                 }
@@ -447,6 +451,7 @@ class AndroidV2Capture(private val client: TelnyxClient,
                 pendingPushCallId = callId
                 pendingPushBeganAt = clock.monotonicMs()
                 pendingPushLease = runtime.beginCall(callId.toString())
+                pendingPushActionEmitted = false
             }
         }
 
@@ -460,6 +465,7 @@ class AndroidV2Capture(private val client: TelnyxClient,
                     pendingPushCallId = null
                     pendingPushLease = null
                     pendingPushBeganAt = null
+                    pendingPushActionEmitted = false
                     return@submit
                 }
                 releasePendingMissed(terminated)
@@ -469,16 +475,31 @@ class AndroidV2Capture(private val client: TelnyxClient,
             }
         }
 
-        /** One call_ended for a push call that never became a real Call; drops, never throws. */
+        /**
+         * One call_action (decline) plus one call_ended for a push call that never became a
+         * real Call; drops, never throws. The decline action is the SDK boundary that ends
+         * the unanswered push call, and it is skipped when an SDK API call_action was
+         * already recorded for the same pending push call.
+         */
         private suspend fun releasePendingMissed(terminated: com.telnyx.webrtc.sdk.model.CallTerminationReason?) {
             val lease = pendingPushLease ?: return
             pendingPushLease = null
+            val actionEmitted = pendingPushActionEmitted
+            pendingPushActionEmitted = false
+            val timestamp = clock.wallTimestamp()
+            if (NATIVE_V2_TYPED_PUSH_SUPPORTED && !actionEmitted) {
+                val actionJson = buildJsonObject {
+                    put("action", CallReportV2NativePushObservation.CALL_ACTION_DECLINE)
+                    put("observation_source", CallReportV2NativePushObservation.SOURCE_SDK_ENTRY)
+                    put("observation_id", newObservationId())
+                }.toString()
+                decodeNativePushV2("call_action", actionJson)?.let { runtime.observe(it, timestamp, lease) }
+            }
             val endedAt = clock.monotonicMs()
             val totals = runCatching { runtime.callTotals(lease) }.getOrNull()
             val zero = com.telnyx.webrtc.mobile.shared.observability.contract.v2.CallTotals(
                 in_packets = 0.0, in_bytes = 0.0, in_lost = 0.0, in_discarded = 0.0, out_packets = 0.0,
                 out_bytes = 0.0, pair_changes = 0.0)
-            val timestamp = clock.wallTimestamp()
             runtime.observe(EventPayload.CallEnded(CallEndedPayload(
                 end_reason = missedEndReason(terminated), cause = terminated?.cause,
                 cause_code = terminated?.causeCode?.toDouble(), sip_code = terminated?.sipCode?.toDouble(),

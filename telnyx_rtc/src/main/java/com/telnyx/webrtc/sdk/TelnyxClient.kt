@@ -1193,6 +1193,22 @@ class TelnyxClient private constructor(
         return configured?.trim()?.takeIf { it.isNotEmpty() }
     }
 
+    /**
+     * The push-family call_action reported when the host ends a call through the SDK API.
+     * Ending an unanswered inbound call is a decline at the SDK boundary (the same path the
+     * terminal reporting classifies as rejected); an answered call or an outbound call is
+     * an end. Marked `internal` (not `private`) so unit tests in the same module can
+     * exercise the mapping without standing up the full endCall signaling machinery.
+     */
+    internal fun v2EndCallAction(call: Call?): String =
+        if (call?.inviteResponse != null &&
+            (call.callStateFlow.value == CallState.NEW || call.callStateFlow.value == CallState.RINGING)
+        ) {
+            CallReportV2NativePushObservation.CALL_ACTION_DECLINE
+        } else {
+            CallReportV2NativePushObservation.CALL_ACTION_END
+        }
+
     private fun pushWhenActiveEnabled(): Boolean =
         credentialSessionConfig?.pushWhenActive == true || tokenSessionConfig?.pushWhenActive == true
 
@@ -1407,8 +1423,9 @@ class TelnyxClient private constructor(
         val endCall = calls[signalingCallId]
         endCall?.apply {
             if (NATIVE_V2_TYPED_PUSH_SUPPORTED) {
+                // JS/iOS parity: the action follows the SDK boundary semantics of v2EndCallAction.
                 recordV2PushObservation(CallReportV2NativePushObservation.CallAction(
-                    action = CallReportV2NativePushObservation.CALL_ACTION_END,
+                    action = v2EndCallAction(this),
                     source = CallReportV2NativePushObservation.SOURCE_SDK_ENTRY,
                     push = pushObservationCorrelation,
                     interactionSource = CallReportV2NativePushObservation.INTERACTION_SDK_API),
@@ -2329,7 +2346,13 @@ class TelnyxClient private constructor(
             val pushMetadata = if (txPushMetaData != null) {
                 Gson().fromJson(txPushMetaData, PushMetaData::class.java)
             } else null
-            if (txPushMetaData != null) observePushProviderFcm()
+            if (txPushMetaData != null) {
+                observePushProviderFcm()
+                // The decline push is attributed to the push call it declines: the pending
+                // lease carries the push metadata call_id for the call_action and the
+                // terminal call record, exactly like the answer-from-push flow.
+                reportPendingPushCallId(pushMetadata)
+            }
             if (NATIVE_V2_TYPED_PUSH_SUPPORTED) {
                 recordV2PushObservation(CallReportV2NativePushObservation.CallAction(
                     action = CallReportV2NativePushObservation.CALL_ACTION_DECLINE,

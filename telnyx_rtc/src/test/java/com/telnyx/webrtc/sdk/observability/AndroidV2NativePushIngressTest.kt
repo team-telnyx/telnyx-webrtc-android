@@ -34,6 +34,8 @@ class AndroidV2NativePushIngressTest {
         val sequence = java.util.concurrent.atomic.AtomicLong()
         every { client.nextCallReportV2Sequence() } answers { sequence.incrementAndGet() }
         every { client.callReportV2InstanceId } returns id
+every { client.callReportV2ObservedPushProvider } returns
+        com.telnyx.webrtc.mobile.shared.observability.contract.v2.SdkOptionsPushProvider.NONE
         every { client.callReportV2 } answers { sink }
         // Real callOriginal paths (e.g. recordCallReportV2NativePushObservation) read the
         // actual backing field, not the mocked getter, so keep both in sync here.
@@ -624,6 +626,14 @@ class AndroidV2NativePushIngressTest {
             assertEquals("new", payload["last_state"]!!.jsonPrimitive.content)
             assertEquals(486.0, payload["sip_code"]!!.jsonPrimitive.double, 0.0)
             assertEquals(800.0, payload["duration_ms"]!!.jsonPrimitive.double, 0.0)
+            // A4: the missed cleanup also reports the SDK decline action for the same
+            // push call, attributed to the pending lease (call_id = push metadata call id).
+            val action = events.filter { it["name"]!!.jsonPrimitive.content == "call_action" }.single()
+            assertEquals(pushCallId.toString(), action["ids"]!!.jsonObject["call_id"]!!.jsonPrimitive.content)
+            assertEquals("decline", action["payload"]!!.jsonObject["action"]!!.jsonPrimitive.content)
+            assertFalse(action["payload"]!!.jsonObject.containsKey("interaction_source"))
+            // The decline action precedes the call record it explains.
+            assertTrue(events.indexOf(action) < events.indexOf(ended.single()))
             // The released identity stops receiving further push observations: a later
             // observation with no active call and no pending lease stays SDK-scoped.
             sink.pushObservation(processingResult())
@@ -647,6 +657,32 @@ class AndroidV2NativePushIngressTest {
                 .filter { it["name"]!!.jsonPrimitive.content == "call_ended" }.last()
             assertEquals(third.toString(), thirdEnd["ids"]!!.jsonObject["call_id"]!!.jsonPrimitive.content)
             assertEquals("cancelled", thirdEnd["payload"]!!.jsonObject["end_reason"]!!.jsonPrimitive.content)
+        } finally { capture.shutdown() }
+    }
+
+    @Test fun `missed cleanup skips the decline action when the sdk api already declined the push call`() = runBlocking {
+        assumeTrue("typed ingress required for the decline-action dedup", NATIVE_V2_TYPED_PUSH_SUPPORTED)
+        val client = client("missed-action-dedup"); val capture = AndroidV2Capture(client)
+        try {
+            val sink = typed(client)
+            val pushCallId = java.util.UUID.randomUUID()
+            sink.pushPendingCall(pushCallId)
+            capture.capturedFrames()
+            // An SDK API call_action (decline) already carried this push call id: the
+            // background decline flow reports its own decline through the pending lease.
+            sink.pushObservation(CallReportV2NativePushObservation.CallAction(
+                action = CallReportV2NativePushObservation.CALL_ACTION_DECLINE,
+                source = CallReportV2NativePushObservation.SOURCE_SDK_ENTRY,
+                push = pushCorrelation,
+                interactionSource = CallReportV2NativePushObservation.INTERACTION_SDK_API))
+            val actions = params(capture.capturedFrames()).filter { it["name"]!!.jsonPrimitive.content == "call_action" }
+            assertEquals(1, actions.size)
+            assertEquals(pushCallId.toString(), actions.single()["ids"]!!.jsonObject["call_id"]!!.jsonPrimitive.content)
+            // The cleanup still ends the pending lease exactly once, without a second action.
+            sink.releasePendingPushCall(resolved = false, terminated = null)
+            val events = params(capture.capturedFrames())
+            assertEquals("no second decline action", 1, events.count { it["name"]!!.jsonPrimitive.content == "call_action" })
+            assertEquals("exactly one terminal record", 1, events.count { it["name"]!!.jsonPrimitive.content == "call_ended" })
         } finally { capture.shutdown() }
     }
 

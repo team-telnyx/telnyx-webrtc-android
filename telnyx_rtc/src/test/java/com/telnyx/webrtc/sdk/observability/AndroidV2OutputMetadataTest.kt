@@ -35,6 +35,8 @@ class AndroidV2OutputMetadataTest {
         val sequence = java.util.concurrent.atomic.AtomicLong()
         every { client.nextCallReportV2Sequence() } answers { sequence.incrementAndGet() }
         every { client.callReportV2InstanceId } returns id
+every { client.callReportV2ObservedPushProvider } returns
+        com.telnyx.webrtc.mobile.shared.observability.contract.v2.SdkOptionsPushProvider.NONE
         every { client.callReportV2 } answers { sink }
         every { client.callReportV2 = any() } answers { sink = firstArg() }
         return client
