@@ -279,6 +279,43 @@ class CallReportV2EnvironmentSelectionTest : BaseTest() {
         }
     }
 
+    @Test fun `queued startup frames carry the retargeted environment label`() = runBlocking {
+        assumeTrue(NATIVE_V2_RETARGET_SUPPORTED)
+        val context = mockk<Context>(relaxed = true)
+        val client = installable(context)
+        try {
+            // The capture is installed at construction, before any signaling configuration
+            // is known: sdk_creation_started and sdk_created are queued with the default
+            // production environment. On DEV signaling the auto-retarget must rewrite the
+            // queued frames in place — never relabel them only for later observations.
+            suspend fun environments(name: String): List<String> = drainCapture(client)
+                .mapNotNull { frame ->
+                    runCatching {
+                        Json.parseToJsonElement(frame).jsonObject["params"]!!.jsonObject
+                    }.getOrNull()
+                }
+                .filter { it["name"]?.jsonPrimitive?.content == name }
+                .map { it["client"]!!.jsonObject["environment"]!!.jsonPrimitive.content }
+            assertEquals("production", environments("sdk_creation_started").single())
+            assertEquals("production", environments("sdk_created").single())
+
+            client.connect(
+                TxServerConfiguration.development(),
+                CredentialConfig("fixture-user", "fixture-secret", null, null, null, null, null)
+            )
+            drainCapture(client)
+            assertEquals("the first queued frame must carry the real DEV environment",
+                "development", environments("sdk_creation_started").single())
+            assertEquals("sdk_created must carry the real DEV environment",
+                "development", environments("sdk_created").single())
+            assertEquals("every queued frame is labelled for the real environment",
+                emptyList<String>(), environments("production"))
+        } finally {
+            unmockkObject(ConnectivityHelper)
+            client.callReportV2?.dispose()
+        }
+    }
+
     @Test fun `environment change with an active call preserves the reporting owner and its lease`() = runBlocking {
         val context = mockk<Context>(relaxed = true)
         val client = installable(context)
