@@ -495,6 +495,46 @@ class TelnyxClientTest : BaseTest() {
     }
 
     @Test
+    fun `decline push without a forwarded push id still sends a protobuf encodable call action`() {
+        assumeTrue("decline push attribution is a typed-runtime expectation",
+            client.isCallReportV2NativePushTypedSupported())
+        val sink = mockk<com.telnyx.webrtc.sdk.observability.CallReportV2Ingress>(relaxed = true)
+        val typed = mutableListOf<com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation>()
+        every { sink.pushObservation(capture(typed), any(), any()) } just Runs
+        val declineClient = TelnyxClient.createDeclinePushClient(mockContext)
+        declineClient.callReportV2 = sink
+        declineClient.connectWithDeclinePush(
+            TxServerConfiguration.development(),
+            TokenConfig("synthetic-token", null, null, "synthetic-fcm-token", null, null),
+            PushMetaData(callerName = "caller", callerNumber = "+1000",
+                callId = UUID.randomUUID().toString()).toJson())
+        declineClient.completeDeclinePushCallReporting()
+
+        val action = typed.filterIsInstance<com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.CallAction>().single()
+        // Device 2026-12-02: a decline call_action without push.push_id failed protobuf encoding
+        // ("call_action.push.push_id is required") and was silently dropped.
+        assertTrue(!action.push?.pushId.isNullOrBlank(), "decline call_action always carries push_id")
+        val decoded = com.telnyx.webrtc.sdk.observability.decodeNativePushV2("call_action",
+            // The capture completes the push context before encoding, exactly as on device.
+            action.withCompletedPush(null).wirePayload { "obs-1" }.toString())
+        assertTrue(decoded != null, "decline call_action decodes through the shared contract")
+        val event = com.telnyx.webrtc.mobile.shared.observability.contract.v2.ClientEvent(
+            com.telnyx.webrtc.mobile.shared.observability.contract.v2.SchemaVersion.V_2_1, 1,
+            "2026-12-02T17:24:38.000Z",
+            com.telnyx.webrtc.mobile.shared.observability.contract.v2.LoginType.SIP_CREDENTIALS,
+            com.telnyx.webrtc.mobile.shared.observability.contract.v2.ClientInfo(
+                com.telnyx.webrtc.mobile.shared.observability.contract.v2.ClientInfoEnvironment.DEVELOPMENT,
+                com.telnyx.webrtc.mobile.shared.observability.contract.v2.ClientInfoSdk.ANDROID, "3.8.2",
+                com.telnyx.webrtc.mobile.shared.observability.contract.v2.ClientInfoOs.ANDROID, "17", "Android-3.8.2"),
+            com.telnyx.webrtc.mobile.shared.observability.contract.v2.KnownIds(
+                UUID.randomUUID().toString(), null, null, UUID.randomUUID().toString(), null, null),
+            decoded!!, 1L)
+        val encoded = com.telnyx.webrtc.mobile.shared.observability.proto.V2ProtobufFrameCodec().encode(event)
+        assertTrue(encoded.toString().startsWith("Ok("), "protobuf encode: $encoded")
+        declineClient.callReportV2 = null
+    }
+
+    @Test
     fun `telemetry cleanup drain is immediate without a reporter and bounded with one`() = kotlinx.coroutines.test.runTest {
         client.callReportV2 = null
         assertTrue(client.awaitCallReportV2Drain(0))

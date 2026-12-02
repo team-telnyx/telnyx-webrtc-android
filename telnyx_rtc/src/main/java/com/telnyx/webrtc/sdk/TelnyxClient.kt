@@ -733,9 +733,12 @@ class TelnyxClient private constructor(
         recordV2PushObservation(CallReportV2NativePushObservation.CallAction(
             action = CallReportV2NativePushObservation.CALL_ACTION_DECLINE,
             source = CallReportV2NativePushObservation.SOURCE_SDK_ENTRY,
-            push = pushCorrelation(metaData.telemetryPushId?.takeIf { it.isNotBlank() })
-                ?: CallReportV2NativePushObservation.Push(
-                    messageKind = CallReportV2NativePushObservation.MESSAGE_KIND_INCOMING_CALL),
+            // The protobuf wire requires call_action.push.push_id: without it the frame is
+            // dropped after its sequence is allocated (a silent gap). Reuse the helper's
+            // push_id when forwarded, else the SDK's own, else mint one for this decline.
+            push = pushCorrelation(metaData.telemetryPushId?.takeIf { it.isNotBlank() }
+                ?: synchronized(this) { pushTelemetryPushId }?.takeIf { it.isNotBlank() }
+                ?: UUID.randomUUID().toString()),
             interactionSource = CallReportV2NativePushObservation.INTERACTION_SDK_API))
         releasePendingPushCallReporting(resolved = false, terminated = declinePushTermination)
     }

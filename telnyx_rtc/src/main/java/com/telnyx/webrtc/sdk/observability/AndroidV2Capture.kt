@@ -371,6 +371,8 @@ class AndroidV2Capture(private val client: TelnyxClient,
                 }
             }
         }
+        private val knownPushContexts = LinkedHashMap<String, CallReportV2NativePushObservation.Push>()
+
         override fun pushObservation(observation: CallReportV2NativePushObservation, token: V2CaptureToken?, occurrenceEpochMs: Long?) {
             if (!NATIVE_V2_TYPED_PUSH_SUPPORTED) {
                 // Occurrence of the capability note itself, before any async hop.
@@ -390,11 +392,24 @@ class AndroidV2Capture(private val client: TelnyxClient,
             // the fact snapshot is immutable and staging state is owned by the serialized worker.
             val occurredAtMs = clock.monotonicMs()
             val occurredAt = occurrenceEpochMs?.let { formatOccurrence(it) } ?: clock.wallTimestamp()
-            val resolved = if (occurrenceEpochMs == null) observation.withFallbackAppState(when (appState) {
+            val stateResolved = if (occurrenceEpochMs == null) observation.withFallbackAppState(when (appState) {
                 AppState.BACKGROUND -> APP_STATE_BACKGROUND
                 AppState.FOREGROUND -> APP_STATE_FOREGROUND
                 else -> null
             }) else observation
+            // One delivery, one complete push context: later observations of the same push_id
+            // reuse the fields its receipt observed (protobuf requires all of them).
+            val resolved = synchronized(knownPushContexts) {
+                val incoming = stateResolved.pushContext
+                val known = incoming?.pushId?.let { knownPushContexts[it] }
+                val completed = stateResolved.withCompletedPush(known)
+                val ctx = completed.pushContext
+                if (ctx?.pushId != null && incoming?.provider != null && incoming.channel != null) {
+                    knownPushContexts[ctx.pushId] = ctx
+                    while (knownPushContexts.size > 32) knownPushContexts.remove(knownPushContexts.keys.first())
+                }
+                completed
+            }
             if (resolved.correlatedProvider == "fcm") client.observePushProviderFcm()
             val family = resolved.wireFamily()
             val snapshot = try {

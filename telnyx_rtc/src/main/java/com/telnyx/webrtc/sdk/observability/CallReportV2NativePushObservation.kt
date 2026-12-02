@@ -138,6 +138,8 @@ sealed class CallReportV2NativePushObservation {
         const val SOURCE_FCM_CALLBACK = "fcm_callback"
 
         /** Message kinds: what the integration believes the push is about. */
+        internal const val PROVIDER_FCM = "fcm"
+        internal const val CHANNEL_FCM_DATA = "fcm_data"
         const val MESSAGE_KIND_INCOMING_CALL = "incoming_call"
         const val MESSAGE_KIND_MISSED_CALL = "missed_call"
         const val MESSAGE_KIND_ANSWERED_ELSEWHERE = "answered_elsewhere"
@@ -217,6 +219,46 @@ sealed class CallReportV2NativePushObservation {
     internal fun withFallbackAppState(value: String?): CallReportV2NativePushObservation = when {
         this is PushNotification && appState == null && value != null -> copy(appState = value)
         else -> this
+    }
+
+    /** The push context this observation carries, if any. */
+    internal val pushContext: Push?
+        get() = when (this) {
+            is PushNotification -> push
+            is CallNotification -> push
+            is PushAttachment -> push
+            is CallAction -> push
+            is PushDiagnostic -> push
+            is PushRegistration -> null
+        }
+
+    /**
+     * The protobuf wire requires push_id, provider, channel and message_kind on every push
+     * context (JSON accepts partial ones). A partial context made the frame fail encoding
+     * after its sequence was allocated: the event was silently lost and the report showed a
+     * gap. Fields this delivery already observed are reused via [known]; the remaining gaps
+     * take the Android delivery facts (FCM data messages). A context without a push_id has no
+     * correlation to complete and is dropped rather than invented.
+     */
+    internal fun withCompletedPush(known: Push?): CallReportV2NativePushObservation {
+        val current = pushContext ?: return this
+        val id = current.pushId?.takeIf { it.isNotBlank() }
+        val completed = if (id == null) null else Push(
+            pushId = id,
+            providerMessageId = current.providerMessageId ?: known?.providerMessageId,
+            provider = current.provider?.takeIf { it.isNotBlank() } ?: known?.provider ?: PROVIDER_FCM,
+            channel = current.channel?.takeIf { it.isNotBlank() } ?: known?.channel ?: CHANNEL_FCM_DATA,
+            messageKind = current.messageKind?.takeIf { it.isNotBlank() } ?: known?.messageKind
+                ?: MESSAGE_KIND_INCOMING_CALL)
+        if (completed == current) return this
+        return when (this) {
+            is PushNotification -> copy(push = completed)
+            is CallNotification -> copy(push = completed)
+            is PushAttachment -> copy(push = completed)
+            is CallAction -> copy(push = completed)
+            is PushDiagnostic -> copy(push = completed)
+            is PushRegistration -> this
+        }
     }
 
     /** The pinned family name for the payload, exactly as the shared contract expects it. */
