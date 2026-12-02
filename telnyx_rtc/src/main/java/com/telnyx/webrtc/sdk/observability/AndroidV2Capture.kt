@@ -34,7 +34,10 @@ class AndroidV2Capture(private val client: TelnyxClient,
                 timeZone = TimeZone.getTimeZone("UTC")
             }.format(Date())
         }
-        const val INGRESS_CAPACITY = 256
+        // JS parity: the reporting ingress is a bounded queue of 1000 that drops the
+        // oldest queued command when full, keeps reporting, and counts the drops.
+        const val INGRESS_CAPACITY = 1000
+        const val MAX_PUSH_ORIGIN_HISTORY = 256
         const val MAX_ACTIVE_CALLS = 128
         const val SAMPLE_INTERVAL_MS = 1000L
         const val MAX_SIGNALING_BYTES = 64 * 1024
@@ -78,6 +81,7 @@ class AndroidV2Capture(private val client: TelnyxClient,
     private val ingress = Channel<suspend () -> Unit>(INGRESS_CAPACITY)
     private val dropped = AtomicLong()
     private val ingressStopped = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val overflowLogged = java.util.concurrent.atomic.AtomicBoolean(false)
     private data class Capture(val lease: V2CallLease, val began: Long, var state: CallState = CallState.NEW,
         var answered: Boolean = false, var samples: Int = 0, var lastSample: Long? = null,
         var terminal: NativeCallState? = null, var answeredAt: Long? = null,
@@ -215,16 +219,20 @@ class AndroidV2Capture(private val client: TelnyxClient,
     }.format(Date(epochMs))
     private fun submit(action: suspend () -> Unit) {
         if (client.callReportV2DisabledByServer.get()) return
+        // Reporting already stopped (disposal or server gate): nothing is enqueued anymore.
+        if (ingressStopped.get()) { dropped.incrementAndGet(); return }
 
-        if (ingress.trySend(action).isFailure) {
-            dropped.incrementAndGet()
-            // A dropped account-change fact must never leave the old account uploading new frames.
-            if (ingressStopped.compareAndSet(false, true)) {
-                com.telnyx.webrtc.sdk.utilities.Logger.w(message = "V2 native ingress overflow; reporting stopped until reconfiguration")
-                detachLifecycle()
-                ingress.cancel()
-                scope.cancel()
-            }
+        if (ingress.trySend(action).isSuccess) {
+            overflowLogged.set(false)
+            return
+        }
+        // Queue full: drop the oldest queued command to make room and keep reporting
+        // (JS ingress semantics). The drop count stays observable on the capture.
+        if (ingress.tryReceive().isSuccess) dropped.incrementAndGet()
+        if (!ingress.trySend(action).isSuccess) dropped.incrementAndGet()
+        if (overflowLogged.compareAndSet(false, true)) {
+            com.telnyx.webrtc.sdk.utilities.Logger.w(
+                message = "Call Report V2 ingress overflow; oldest queued observation dropped; total dropped=$droppedIngress")
         }
     }
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
@@ -484,7 +492,7 @@ class AndroidV2Capture(private val client: TelnyxClient,
             }.format(Date(event.observedAtEpochMs))
             submit {
                 if (!observedPushOrigins.add(event.fact to event.originId)) return@submit
-                if (observedPushOrigins.size > INGRESS_CAPACITY) observedPushOrigins.remove(observedPushOrigins.first())
+                if (observedPushOrigins.size > MAX_PUSH_ORIGIN_HISTORY) observedPushOrigins.remove(observedPushOrigins.first())
                 // Attach failures are final in the current flow (BYE follows); report them as errors,
                 // not milestones. Milestones stay INFO. No other fact uses ERROR today.
                 val level = when (event.fact) {
