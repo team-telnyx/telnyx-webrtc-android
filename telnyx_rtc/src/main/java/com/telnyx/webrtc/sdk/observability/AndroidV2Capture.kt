@@ -1098,6 +1098,10 @@ class AndroidV2Capture(private val client: TelnyxClient,
             }
         }
         override fun suspendTelemetry() = submit { runtime.suspendTelemetry() }
+        override fun resumeTelemetry() = submit { runtime.resumeTelemetry() }
+        override fun suspendTelemetryIf(stillDisconnected: () -> Boolean) = submit {
+            if (stillDisconnected()) runtime.suspendTelemetry()
+        }
         override fun isActive(): Boolean = scope.isActive
         override fun dispose() {
             ingressStopped.set(true)

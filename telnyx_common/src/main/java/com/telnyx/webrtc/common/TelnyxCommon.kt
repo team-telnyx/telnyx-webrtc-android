@@ -105,10 +105,37 @@ class TelnyxCommon private constructor() {
             } catch (_: Exception) { /* Telemetry cannot fail helper flows. */ }
             return
         }
+        if (client != null && client.isCallReportV2NativePushTypedSupported() &&
+            client.canReportCallReportV2WhileDisconnected) {
+            // The owner bound a session before and only its signaling is down (for example
+            // after the app's background disconnect): report now, together with anything
+            // buffered, because a cleanup push is often the last thing this process sees.
+            val batch = takePendingNativePushObservations() + (observation to occurrenceEpochMs)
+            val deliver = {
+                try { client.recordCallReportV2NativePushObservationsWhileDisconnected(batch) }
+                catch (_: Exception) { false }
+            }
+            val onMainThread = runCatching {
+                android.os.Looper.myLooper() == android.os.Looper.getMainLooper()
+            }.getOrDefault(false)
+            if (onMainThread) {
+                Thread({ deliver() }, "call-report-v2-push").start()
+            } else {
+                deliver()
+            }
+            return
+        }
         if (client == null || !client.isSessionBound) {
             bufferPendingNativePushObservation(observation, occurrenceEpochMs)
         }
         legacy?.let { recordPushTelemetry(it) }
+    }
+
+    @Synchronized
+    private fun takePendingNativePushObservations(): List<Pair<com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation, Long?>> {
+        val batch = pendingNativePushObservations.map { it.observation to it.occurrenceEpochMs }
+        pendingNativePushObservations.clear()
+        return batch
     }
 
     @Synchronized

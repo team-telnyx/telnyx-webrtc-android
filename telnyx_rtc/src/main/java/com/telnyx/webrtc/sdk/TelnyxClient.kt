@@ -128,6 +128,54 @@ class TelnyxClient private constructor(
     @Volatile
     var onSessionBound: (() -> Unit)? = null
 
+    /** True once a login session bound: telemetry credentials and environment are known. */
+    @Volatile
+    private var callReportV2SessionBoundOnce = false
+
+    /**
+     * Whether this client can deliver native-push observations while it has no bound
+     * session: it bound a session before (telemetry credentials and environment are
+     * known) and its reporting owner is still installed. The telemetry transport is
+     * independent of signaling, so a missed-call or other cleanup push that arrives
+     * after the app's background disconnect can still be reported before the process
+     * is killed.
+     */
+    val canReportCallReportV2WhileDisconnected: Boolean
+        get() = callReportV2SessionBoundOnce && callReportV2 != null && NATIVE_V2_TYPED_PUSH_SUPPORTED
+
+    /**
+     * Records native-push observations (in order, each with its occurrence time) on a
+     * client without a bound session, briefly resumes the independent telemetry
+     * transport, waits at most [timeoutMs] for them to leave the local queue, then
+     * suspends the transport again unless the signaling socket connected meanwhile.
+     * Blocks the calling thread: call it off the main thread (FCM callbacks qualify).
+     * Returns false, recording nothing, when [canReportCallReportV2WhileDisconnected]
+     * is false. Best effort only: true is not a server acknowledgement.
+     */
+    fun recordCallReportV2NativePushObservationsWhileDisconnected(
+        observations: List<Pair<CallReportV2NativePushObservation, Long?>>,
+        timeoutMs: Long = CALL_REPORT_V2_DISCONNECTED_PUSH_DRAIN_TIMEOUT_MS
+    ): Boolean {
+        val reporter = callReportV2 ?: return false
+        if (!canReportCallReportV2WhileDisconnected) return false
+        observations.forEach { (observation, occurrence) ->
+            recordCallReportV2NativePushObservation(observation, occurrence)
+        }
+        if (isSessionBound) return true
+        try {
+            reporter.resumeTelemetry()
+            kotlinx.coroutines.runBlocking {
+                withTimeoutOrNull(timeoutMs) { reporter.awaitDrain(timeoutMs) }
+            }
+        } catch (_: Exception) {
+            /* Telemetry cannot fail push handling. */
+        } finally {
+            try { reporter.suspendTelemetryIf { !socket.isConnected } }
+            catch (_: Exception) { /* Telemetry cannot fail push handling. */ }
+        }
+        return true
+    }
+
     /** Configure reporting before login/call creation; identical settings preserve the owner. */
     fun configureCallReportV2(config: com.telnyx.webrtc.sdk.observability.CallReportV2Config): Boolean =
         try {
@@ -236,6 +284,7 @@ class TelnyxClient private constructor(
 
         /** Upper bound for awaiting the local Call Report V2 observation queue to drain. */
         internal const val CALL_REPORT_V2_DRAIN_TIMEOUT_MS: Long = 1500
+        internal const val CALL_REPORT_V2_DISCONNECTED_PUSH_DRAIN_TIMEOUT_MS = 4_000L
 
         /** Maximum number of reconnection retries when server closes connection during reconnection */
         const val MAX_RECONNECTION_RETRIES = 3
@@ -3663,6 +3712,7 @@ class TelnyxClient private constructor(
         )
         // Post-commit observation: the session is bound and the reporting owner's
         // environment is known. Contained so telemetry can never affect login.
+        callReportV2SessionBoundOnce = true
         runCatching { onSessionBound?.invoke() }
     }
 
@@ -3715,6 +3765,7 @@ class TelnyxClient private constructor(
 
         // The session is bound on the configured environment; buffered pre-session
         // observations can be delivered. Contained so telemetry can never affect login.
+        callReportV2SessionBoundOnce = true
         runCatching { onSessionBound?.invoke() }
 
         if (reconnecting) {

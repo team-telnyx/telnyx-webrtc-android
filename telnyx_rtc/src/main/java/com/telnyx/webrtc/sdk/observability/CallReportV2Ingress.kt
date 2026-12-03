@@ -161,6 +161,10 @@ internal interface CallReportV2Ingress {
     fun gateway(state: String) {}
     fun timing(token: V2CaptureToken, field: String) {}
     fun suspendTelemetry() {}
+    /** Resumes the independent telemetry transport with the credentials it already holds. */
+    fun resumeTelemetry() {}
+    /** Suspends the telemetry transport only if [stillDisconnected] holds on the serialized worker. */
+    fun suspendTelemetryIf(stillDisconnected: () -> Boolean) {}
     fun dispose() {}
     fun isActive(): Boolean = true
     fun loginType(type: String)

@@ -161,6 +161,47 @@ class TelnyxCommonTest {
     }
 
     @Test
+    fun cleanupPushOnAPreviouslyBoundDisconnectedOwnerIsReportedNowWithTheBufferedOnes() {
+        // Samsung DEV missed call e2ce4679: the incoming and missed-call pushes arrived after
+        // the background disconnect and were buffered until the process was killed.
+        val earlier = com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.PushNotification(
+            com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.STAGE_RECEIVED,
+            com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.SOURCE_FCM_CALLBACK,
+            push = com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.Push(pushId = "push-incoming"))
+        val missed = com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.PushNotification(
+            com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.STAGE_RECEIVED,
+            com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.SOURCE_FCM_CALLBACK,
+            push = com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.Push(
+                pushId = "push-missed", messageKind = "missed_call"))
+        telnyxCommon.recordV2NativePushObservation(earlier, occurrenceEpochMs = 1_000L)
+        assertEquals(1, telnyxCommon.pendingNativePushObservationCount())
+
+        val client = telnyxCommon.getTelnyxClient(context)
+        val owner = io.mockk.spyk(client)
+        every { owner.isCallReportV2NativePushTypedSupported() } returns true
+        every { owner.isSessionBound } returns false
+        every { owner.canReportCallReportV2WhileDisconnected } returns true
+        every { owner.recordCallReportV2NativePushObservationsWhileDisconnected(any(), any()) } returns true
+        val field = TelnyxCommon::class.java.getDeclaredField("_telnyxClient").apply { isAccessible = true }
+        field.set(telnyxCommon, owner)
+
+        telnyxCommon.recordV2NativePushObservation(missed, occurrenceEpochMs = 2_000L)
+
+        io.mockk.verify(exactly = 1) {
+            owner.recordCallReportV2NativePushObservationsWhileDisconnected(
+                listOf(earlier to 1_000L, missed to 2_000L), any())
+        }
+        assertEquals(0, telnyxCommon.pendingNativePushObservationCount())
+    }
+
+    @Test
+    fun aNeverBoundOwnerCannotReportWhileDisconnected() {
+        val client = telnyxCommon.getTelnyxClient(context)
+        org.junit.Assert.assertFalse(client.canReportCallReportV2WhileDisconnected)
+        org.junit.Assert.assertFalse(client.recordCallReportV2NativePushObservationsWhileDisconnected(emptyList()))
+    }
+
+    @Test
     fun bufferedObservationsDrainOnlyOnceTheSessionBindsInOrderWithOriginalTimes() {
         val first = com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.PushNotification(
             com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.STAGE_RECEIVED,
