@@ -156,7 +156,8 @@ class TelnyxClient private constructor(
         observations: List<Pair<CallReportV2NativePushObservation, Long?>>,
         timeoutMs: Long = CALL_REPORT_V2_DISCONNECTED_PUSH_DRAIN_TIMEOUT_MS,
         pushCallId: UUID? = null,
-        endPushCallAsCleanup: Boolean = false
+        endPushCallAsCleanup: Boolean = false,
+        suspendAfter: Boolean = true
     ): Boolean {
         val reporter = callReportV2 ?: return false
         if (!canReportCallReportV2WhileDisconnected) return false
@@ -176,11 +177,17 @@ class TelnyxClient private constructor(
             kotlinx.coroutines.runBlocking {
                 withTimeoutOrNull(timeoutMs) { reporter.awaitDrain(timeoutMs) }
             }
+            // Drained means handed to the socket, not stored: closing right away loses the
+            // frames the proxy has not forwarded yet (Samsung DEV missed call 574c8d99 lost
+            // seq 60-64 to a close 0.7 s after the burst). Linger before suspending.
+            if (suspendAfter) Thread.sleep(CALL_REPORT_V2_DISCONNECTED_PUSH_LINGER_MS)
         } catch (_: Exception) {
             /* Telemetry cannot fail push handling. */
         } finally {
-            try { reporter.suspendTelemetryIf { !socket.isConnected } }
-            catch (_: Exception) { /* Telemetry cannot fail push handling. */ }
+            if (suspendAfter) {
+                try { reporter.suspendTelemetryIf { !socket.isConnected } }
+                catch (_: Exception) { /* Telemetry cannot fail push handling. */ }
+            }
         }
         return true
     }
@@ -294,6 +301,7 @@ class TelnyxClient private constructor(
         /** Upper bound for awaiting the local Call Report V2 observation queue to drain. */
         internal const val CALL_REPORT_V2_DRAIN_TIMEOUT_MS: Long = 1500
         internal const val CALL_REPORT_V2_DISCONNECTED_PUSH_DRAIN_TIMEOUT_MS = 4_000L
+        internal const val CALL_REPORT_V2_DISCONNECTED_PUSH_LINGER_MS = 2_000L
 
         /** Maximum number of reconnection retries when server closes connection during reconnection */
         const val MAX_RECONNECTION_RETRIES = 3

@@ -119,8 +119,11 @@ class TelnyxCommon private constructor() {
                 if (cleanupKind != null) cleanupPushCallId = legacy.callId
                 val callId = cleanupPushCallId
                 val batch = takePendingNativePushObservations() + (observation to occurrenceEpochMs)
+                // The transport stays open: finishCleanupPushCall ends the call, lingers and
+                // suspends once, so the whole cleanup goes out in one telemetry window.
                 submitDisconnectedPushTelemetry {
-                    reporter.recordCallReportV2NativePushObservationsWhileDisconnected(batch, pushCallId = callId)
+                    reporter.recordCallReportV2NativePushObservationsWhileDisconnected(
+                        batch, pushCallId = callId, suspendAfter = false)
                 }
                 return
             }
@@ -140,9 +143,8 @@ class TelnyxCommon private constructor() {
         Thread(runnable, "call-report-v2-push").apply { isDaemon = true }
     }
 
-    private fun submitDisconnectedPushTelemetry(task: () -> Unit) {
-        runCatching { disconnectedPushTelemetry.execute { runCatching(task) } }
-    }
+    private fun submitDisconnectedPushTelemetry(task: () -> Unit): java.util.concurrent.Future<*>? =
+        runCatching { disconnectedPushTelemetry.submit { runCatching(task) } }.getOrNull()
 
     /**
      * The cleanup flow for [callId] is done (receipt and notification removal recorded):
@@ -157,9 +159,17 @@ class TelnyxCommon private constructor() {
         val reporter = client?.takeIf { !it.isSessionBound && it.canReportCallReportV2WhileDisconnected }
             ?: detachedReportingOwner?.takeIf { client?.isSessionBound != true && it.canReportCallReportV2WhileDisconnected }
             ?: return
-        submitDisconnectedPushTelemetry {
+        val delivery = submitDisconnectedPushTelemetry {
             reporter.recordCallReportV2NativePushObservationsWhileDisconnected(
                 emptyList(), pushCallId = pending, endPushCallAsCleanup = true)
+        }
+        // Off the main thread (the FCM callback), keep the callback alive until the cleanup
+        // telemetry is out: a cached app process may be frozen as soon as it returns.
+        val onMainThread = runCatching {
+            android.os.Looper.myLooper() == android.os.Looper.getMainLooper()
+        }.getOrDefault(false)
+        if (!onMainThread) {
+            runCatching { delivery?.get(CLEANUP_PUSH_TELEMETRY_WAIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS) }
         }
     }
 
@@ -282,6 +292,8 @@ class TelnyxCommon private constructor() {
         get() = _handlingPush
 
     companion object {
+        /** Drain (≤4 s) + linger (2 s) + margin; FCM allows ~10 s for a high-priority message. */
+        private const val CLEANUP_PUSH_TELEMETRY_WAIT_MS = 8_000L
         /** Upper bound for pre-session native-push observations; oldest is dropped first. */
         private const val PENDING_NATIVE_PUSH_BUFFER_LIMIT = 64
 

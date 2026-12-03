@@ -172,7 +172,7 @@ class TelnyxCommonTest {
         every { owner.isCallReportV2NativePushTypedSupported() } returns true
         every { owner.isSessionBound } returns false
         every { owner.canReportCallReportV2WhileDisconnected } returns true
-        every { owner.recordCallReportV2NativePushObservationsWhileDisconnected(any(), any(), any(), any()) } returns true
+        every { owner.recordCallReportV2NativePushObservationsWhileDisconnected(any(), any(), any(), any(), any()) } returns true
         TelnyxCommon::class.java.getDeclaredField("_telnyxClient").apply { isAccessible = true }.set(telnyxCommon, owner)
         return owner
     }
@@ -207,8 +207,8 @@ class TelnyxCommonTest {
 
         io.mockk.verifyOrder {
             owner.recordCallReportV2NativePushObservationsWhileDisconnected(
-                listOf(incoming to 1_000L, missed to 2_000L), any(), callId, false)
-            owner.recordCallReportV2NativePushObservationsWhileDisconnected(emptyList(), any(), callId, true)
+                listOf(incoming to 1_000L, missed to 2_000L), any(), callId, false, false)
+            owner.recordCallReportV2NativePushObservationsWhileDisconnected(emptyList(), any(), callId, true, true)
         }
         assertEquals(0, telnyxCommon.pendingNativePushObservationCount())
     }
@@ -220,7 +220,7 @@ class TelnyxCommonTest {
         telnyxCommon.recordV2NativePushObservation(incoming, occurrenceEpochMs = 1_000L)
         telnyxCommon.awaitDisconnectedPushTelemetryForTest()
         io.mockk.verify(exactly = 0) {
-            owner.recordCallReportV2NativePushObservationsWhileDisconnected(any(), any(), any(), any())
+            owner.recordCallReportV2NativePushObservationsWhileDisconnected(any(), any(), any(), any(), any())
         }
         assertEquals(1, telnyxCommon.pendingNativePushObservationCount())
     }
