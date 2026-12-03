@@ -116,6 +116,13 @@ internal interface CallReportV2Ingress {
      */
     fun releasePendingPushCall(resolved: Boolean,
         terminated: com.telnyx.webrtc.sdk.model.CallTerminationReason? = null) {}
+
+    /**
+     * A cleanup push (missed call, answered elsewhere) ended the pending push call on a
+     * device that never logged in for it: finish the lease with exactly one call_ended
+     * (answered=false) and no SDK decline call_action, because nothing declined it here.
+     */
+    fun releasePendingPushCallAsCleanup() {}
     suspend fun awaitDrain(timeoutMs: Long): Boolean = true
     /** Diagnostic access to locally captured frames; empty for mock sinks. */
     suspend fun capturedFrames(): List<String> = emptyList()

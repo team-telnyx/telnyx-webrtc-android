@@ -154,12 +154,21 @@ class TelnyxClient private constructor(
      */
     fun recordCallReportV2NativePushObservationsWhileDisconnected(
         observations: List<Pair<CallReportV2NativePushObservation, Long?>>,
-        timeoutMs: Long = CALL_REPORT_V2_DISCONNECTED_PUSH_DRAIN_TIMEOUT_MS
+        timeoutMs: Long = CALL_REPORT_V2_DISCONNECTED_PUSH_DRAIN_TIMEOUT_MS,
+        pushCallId: UUID? = null,
+        endPushCallAsCleanup: Boolean = false
     ): Boolean {
         val reporter = callReportV2 ?: return false
         if (!canReportCallReportV2WhileDisconnected) return false
+        // [pushCallId]: the push metadata call these observations belong to; they carry
+        // ids.call_id instead of staying SDK-wide. [endPushCallAsCleanup]: a cleanup push
+        // ended that call here, so its record is finished with one call_ended.
+        try { pushCallId?.let { reporter.pushPendingCall(it) } } catch (_: Exception) { }
         observations.forEach { (observation, occurrence) ->
             recordCallReportV2NativePushObservation(observation, occurrence)
+        }
+        if (endPushCallAsCleanup) {
+            try { reporter.releasePendingPushCallAsCleanup() } catch (_: Exception) { }
         }
         if (isSessionBound) return true
         try {

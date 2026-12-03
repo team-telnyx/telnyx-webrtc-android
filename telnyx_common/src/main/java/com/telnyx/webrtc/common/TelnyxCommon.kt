@@ -105,34 +105,67 @@ class TelnyxCommon private constructor() {
             } catch (_: Exception) { /* Telemetry cannot fail helper flows. */ }
             return
         }
-        // The app's Disconnect use case resets the singleton, so a push that arrives in the
-        // background usually finds no client at all: fall back to the last owner that bound
-        // a session, which still holds its telemetry credentials and environment.
-        val reporter = client?.takeIf { it.canReportCallReportV2WhileDisconnected }
-            ?: detachedReportingOwner?.takeIf { client?.isSessionBound != true && it.canReportCallReportV2WhileDisconnected }
-        if (reporter != null && reporter.isCallReportV2NativePushTypedSupported()) {
-            // The owner bound a session before and only its signaling is down (for example
-            // after the app's background disconnect): report now, together with anything
-            // buffered, because a cleanup push is often the last thing this process sees.
-            val batch = takePendingNativePushObservations() + (observation to occurrenceEpochMs)
-            val deliver = {
-                try { reporter.recordCallReportV2NativePushObservationsWhileDisconnected(batch) }
-                catch (_: Exception) { false }
+        // A cleanup push (missed call, answered elsewhere) is usually the last thing this
+        // process sees for the call: the app's background Disconnect reset the singleton and
+        // no login follows. Report it now through the last owner that bound a session (it
+        // still holds its telemetry credentials and environment), together with the buffered
+        // incoming-call observations, under the push call's id. Incoming-call pushes keep the
+        // buffer: the push-triggered login drains them to the new owner.
+        val cleanupKind = legacy?.messageKind
+        if (cleanupKind != null || cleanupPushCallId != null) {
+            val reporter = client?.takeIf { !it.isSessionBound && it.canReportCallReportV2WhileDisconnected }
+                ?: detachedReportingOwner?.takeIf { client?.isSessionBound != true && it.canReportCallReportV2WhileDisconnected }
+            if (reporter != null && reporter.isCallReportV2NativePushTypedSupported()) {
+                if (cleanupKind != null) cleanupPushCallId = legacy.callId
+                val callId = cleanupPushCallId
+                val batch = takePendingNativePushObservations() + (observation to occurrenceEpochMs)
+                submitDisconnectedPushTelemetry {
+                    reporter.recordCallReportV2NativePushObservationsWhileDisconnected(batch, pushCallId = callId)
+                }
+                return
             }
-            val onMainThread = runCatching {
-                android.os.Looper.myLooper() == android.os.Looper.getMainLooper()
-            }.getOrDefault(false)
-            if (onMainThread) {
-                Thread({ deliver() }, "call-report-v2-push").start()
-            } else {
-                deliver()
-            }
-            return
         }
         if (client == null || !client.isSessionBound) {
             bufferPendingNativePushObservation(observation, occurrenceEpochMs)
         }
         legacy?.let { recordPushTelemetry(it) }
+    }
+
+    /** Push call a cleanup push is reporting through a disconnected owner, until finished. */
+    @Volatile
+    private var cleanupPushCallId: java.util.UUID? = null
+
+    /** Serial, off the FCM thread: delivery never delays the notification cleanup. */
+    private val disconnectedPushTelemetry = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "call-report-v2-push").apply { isDaemon = true }
+    }
+
+    private fun submitDisconnectedPushTelemetry(task: () -> Unit) {
+        runCatching { disconnectedPushTelemetry.execute { runCatching(task) } }
+    }
+
+    /**
+     * The cleanup flow for [callId] is done (receipt and notification removal recorded):
+     * finish that push call's record with one call_ended when it is being reported through
+     * a disconnected owner. No-op otherwise; a bound owner ends the call from signaling.
+     */
+    fun finishCleanupPushCall(callId: java.util.UUID?) {
+        val pending = cleanupPushCallId ?: return
+        if (callId != null && callId != pending) return
+        cleanupPushCallId = null
+        val client = _telnyxClient
+        val reporter = client?.takeIf { !it.isSessionBound && it.canReportCallReportV2WhileDisconnected }
+            ?: detachedReportingOwner?.takeIf { client?.isSessionBound != true && it.canReportCallReportV2WhileDisconnected }
+            ?: return
+        submitDisconnectedPushTelemetry {
+            reporter.recordCallReportV2NativePushObservationsWhileDisconnected(
+                emptyList(), pushCallId = pending, endPushCallAsCleanup = true)
+        }
+    }
+
+    /** Test only: waits for queued disconnected-owner deliveries. */
+    internal fun awaitDisconnectedPushTelemetryForTest() {
+        disconnectedPushTelemetry.submit { }.get(5, java.util.concurrent.TimeUnit.SECONDS)
     }
 
     @Synchronized
@@ -212,6 +245,7 @@ class TelnyxCommon private constructor() {
         pendingNativePushObservations.clear()
         droppedNativePushObservationCount = 0
         detachedReportingOwner = null
+        cleanupPushCallId = null
     }
 
     private var _telnyxClient: TelnyxClient? = null

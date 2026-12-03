@@ -106,6 +106,7 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
                 recordPushReceipt(pushId, channel, receipt.callId, receipt.kind, remoteMessage.messageId,
                     receiptEpochMs, receiptMonotonicMs)
                 dismissIncomingCallNotification(pushId, receipt.kind)
+                runCatching { com.telnyx.webrtc.common.TelnyxCommon.getInstance().finishCleanupPushCall(receipt.callId) }
             }
             is PushReceipt.Incoming -> {
                 recordPushReceipt(pushId, channel, receipt.callId, messageKind = null, deliveryId = remoteMessage.messageId,

@@ -160,64 +160,69 @@ class TelnyxCommonTest {
         assertEquals(1, telnyxCommon.pendingNativePushObservationCount())
     }
 
-    @Test
-    fun cleanupPushOnAPreviouslyBoundDisconnectedOwnerIsReportedNowWithTheBufferedOnes() {
-        // Samsung DEV missed call e2ce4679: the incoming and missed-call pushes arrived after
-        // the background disconnect and were buffered until the process was killed.
-        val earlier = com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.PushNotification(
-            com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.STAGE_RECEIVED,
-            com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.SOURCE_FCM_CALLBACK,
-            push = com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.Push(pushId = "push-incoming"))
-        val missed = com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.PushNotification(
+    private fun receipt(pushId: String, kind: String) =
+        com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.PushNotification(
             com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.STAGE_RECEIVED,
             com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.SOURCE_FCM_CALLBACK,
             push = com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.Push(
-                pushId = "push-missed", messageKind = "missed_call"))
-        telnyxCommon.recordV2NativePushObservation(earlier, occurrenceEpochMs = 1_000L)
-        assertEquals(1, telnyxCommon.pendingNativePushObservationCount())
+                pushId = pushId, messageKind = kind))
 
-        val client = telnyxCommon.getTelnyxClient(context)
-        val owner = io.mockk.spyk(client)
+    private fun disconnectedOwner(): com.telnyx.webrtc.sdk.TelnyxClient {
+        val owner = io.mockk.spyk(telnyxCommon.getTelnyxClient(context))
         every { owner.isCallReportV2NativePushTypedSupported() } returns true
         every { owner.isSessionBound } returns false
         every { owner.canReportCallReportV2WhileDisconnected } returns true
-        every { owner.recordCallReportV2NativePushObservationsWhileDisconnected(any(), any()) } returns true
-        val field = TelnyxCommon::class.java.getDeclaredField("_telnyxClient").apply { isAccessible = true }
-        field.set(telnyxCommon, owner)
+        every { owner.recordCallReportV2NativePushObservationsWhileDisconnected(any(), any(), any(), any()) } returns true
+        TelnyxCommon::class.java.getDeclaredField("_telnyxClient").apply { isAccessible = true }.set(telnyxCommon, owner)
+        return owner
+    }
 
-        telnyxCommon.recordV2NativePushObservation(missed, occurrenceEpochMs = 2_000L)
+    @Test
+    fun missedCallPushOnAResetOwnerReportsTheCallWithItsIdAndEndsIt() {
+        // Samsung DEV missed calls e2ce4679 / 35c66bdc: the app's background Disconnect reset
+        // the singleton, so the incoming and missed-call pushes were buffered until the
+        // process died and the callee report had no push families and no call_ended.
+        val callId = java.util.UUID.fromString("dc24984d-eb38-45cb-a8ee-1d35a3759aef")
+        val incoming = receipt("push-incoming", "incoming_call")
+        val missed = receipt("push-missed", "missed_call")
+        val owner = disconnectedOwner()
+        telnyxCommon.resetTelnyxClient()
+        assertNull(telnyxCommon.telnyxClient)
 
-        io.mockk.verify(exactly = 1) {
+        // The incoming-call receipt keeps the buffer (a push-triggered login may follow).
+        telnyxCommon.recordV2NativePushObservation(incoming, occurrenceEpochMs = 1_000L,
+            legacy = com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent(
+                com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Fact.PUSH_RECEIVED, callId,
+                observedAtEpochMs = 1_000L, observedAtMonotonicMs = 1L))
+        assertEquals(1, telnyxCommon.pendingNativePushObservationCount())
+
+        // The missed-call cleanup reports both now, under the push call id, and ends the call.
+        telnyxCommon.recordV2NativePushObservation(missed, occurrenceEpochMs = 2_000L,
+            legacy = com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent(
+                com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Fact.PUSH_RECEIVED, callId,
+                messageKind = com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.MessageKind.MISSED_CALL,
+                observedAtEpochMs = 2_000L, observedAtMonotonicMs = 2L))
+        telnyxCommon.finishCleanupPushCall(callId)
+        telnyxCommon.awaitDisconnectedPushTelemetryForTest()
+
+        io.mockk.verifyOrder {
             owner.recordCallReportV2NativePushObservationsWhileDisconnected(
-                listOf(earlier to 1_000L, missed to 2_000L), any())
+                listOf(incoming to 1_000L, missed to 2_000L), any(), callId, false)
+            owner.recordCallReportV2NativePushObservationsWhileDisconnected(emptyList(), any(), callId, true)
         }
         assertEquals(0, telnyxCommon.pendingNativePushObservationCount())
     }
 
     @Test
-    fun aResetOwnerThatBoundBeforeStillReportsBackgroundPushes() {
-        // Samsung DEV missed call 35c66bdc: the app's Disconnect use case reset the singleton
-        // on onStop, so the later incoming and missed-call pushes found no client.
-        val missed = com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.PushNotification(
-            com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.STAGE_RECEIVED,
-            com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.SOURCE_FCM_CALLBACK,
-            push = com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.Push(
-                pushId = "push-missed", messageKind = "missed_call"))
-        val owner = io.mockk.spyk(telnyxCommon.getTelnyxClient(context))
-        every { owner.isCallReportV2NativePushTypedSupported() } returns true
-        every { owner.isSessionBound } returns false
-        every { owner.canReportCallReportV2WhileDisconnected } returns true
-        every { owner.recordCallReportV2NativePushObservationsWhileDisconnected(any(), any()) } returns true
-        TelnyxCommon::class.java.getDeclaredField("_telnyxClient").apply { isAccessible = true }.set(telnyxCommon, owner)
-
-        telnyxCommon.resetTelnyxClient()
-        assertNull(telnyxCommon.telnyxClient)
-        telnyxCommon.recordV2NativePushObservation(missed, occurrenceEpochMs = 3_000L)
-
-        io.mockk.verify(exactly = 1) {
-            owner.recordCallReportV2NativePushObservationsWhileDisconnected(listOf(missed to 3_000L), any())
+    fun incomingPushOnADisconnectedOwnerStaysBufferedForThePushLogin() {
+        val owner = disconnectedOwner()
+        val incoming = receipt("push-incoming", "incoming_call")
+        telnyxCommon.recordV2NativePushObservation(incoming, occurrenceEpochMs = 1_000L)
+        telnyxCommon.awaitDisconnectedPushTelemetryForTest()
+        io.mockk.verify(exactly = 0) {
+            owner.recordCallReportV2NativePushObservationsWhileDisconnected(any(), any(), any(), any())
         }
-        assertEquals(0, telnyxCommon.pendingNativePushObservationCount())
+        assertEquals(1, telnyxCommon.pendingNativePushObservationCount())
     }
 
     @Test

@@ -490,6 +490,17 @@ class AndroidV2Capture(private val client: TelnyxClient,
             }
         }
 
+        override fun releasePendingPushCallAsCleanup() {
+            submit {
+                pendingPushActionEmitted = true
+                releasePendingMissed(terminated = null)
+                pendingPushCallId = null
+                pendingPushLease = null
+                pendingPushBeganAt = null
+                pendingPushActionEmitted = false
+            }
+        }
+
         /**
          * One call_action (decline) plus one call_ended for a push call that never became a
          * real Call; drops, never throws. The decline action is the SDK boundary that ends
