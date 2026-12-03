@@ -105,14 +105,18 @@ class TelnyxCommon private constructor() {
             } catch (_: Exception) { /* Telemetry cannot fail helper flows. */ }
             return
         }
-        if (client != null && client.isCallReportV2NativePushTypedSupported() &&
-            client.canReportCallReportV2WhileDisconnected) {
+        // The app's Disconnect use case resets the singleton, so a push that arrives in the
+        // background usually finds no client at all: fall back to the last owner that bound
+        // a session, which still holds its telemetry credentials and environment.
+        val reporter = client?.takeIf { it.canReportCallReportV2WhileDisconnected }
+            ?: detachedReportingOwner?.takeIf { client?.isSessionBound != true && it.canReportCallReportV2WhileDisconnected }
+        if (reporter != null && reporter.isCallReportV2NativePushTypedSupported()) {
             // The owner bound a session before and only its signaling is down (for example
             // after the app's background disconnect): report now, together with anything
             // buffered, because a cleanup push is often the last thing this process sees.
             val batch = takePendingNativePushObservations() + (observation to occurrenceEpochMs)
             val deliver = {
-                try { client.recordCallReportV2NativePushObservationsWhileDisconnected(batch) }
+                try { reporter.recordCallReportV2NativePushObservationsWhileDisconnected(batch) }
                 catch (_: Exception) { false }
             }
             val onMainThread = runCatching {
@@ -207,6 +211,7 @@ class TelnyxCommon private constructor() {
     internal fun clearPendingNativePushObservationsForTest() {
         pendingNativePushObservations.clear()
         droppedNativePushObservationCount = 0
+        detachedReportingOwner = null
     }
 
     private var _telnyxClient: TelnyxClient? = null
@@ -394,7 +399,10 @@ class TelnyxCommon private constructor() {
                 // Buffered pre-session observations are delivered when this client binds
                 // a login session on its configured environment (after login confirmed),
                 // never at bare attach — the environment is not known before then.
-                it.onSessionBound = { drainPendingNativePushObservations(it) }
+                it.onSessionBound = {
+                    detachedReportingOwner = null
+                    drainPendingNativePushObservations(it)
+                }
                 while (pendingPushTelemetry.isNotEmpty()) it.recordCallReportV2PushEvent(pendingPushTelemetry.removeFirst())
                 observeConnectionMetrics(it)
             }
@@ -444,8 +452,15 @@ class TelnyxCommon private constructor() {
     internal fun resetTelnyxClient() {
         cancelConnectionMetricsObserver()
         _connectionMetrics.value = null
+        // Keep a disconnected owner that already bound a session for native-push
+        // telemetry only; it is released as soon as a new client binds its session.
+        _telnyxClient?.takeIf { it.canReportCallReportV2WhileDisconnected }?.let { detachedReportingOwner = it }
         _telnyxClient = null
     }
+
+    /** Last owner that bound a session before the singleton was reset; native-push telemetry only. */
+    @Volatile
+    private var detachedReportingOwner: TelnyxClient? = null
 
 
     /**

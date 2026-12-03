@@ -40,8 +40,8 @@ class TelnyxCommonTest {
 
     @After
     fun tearDown() {
-        telnyxCommon.clearPendingNativePushObservationsForTest()
         telnyxCommon.resetTelnyxClient()
+        telnyxCommon.clearPendingNativePushObservationsForTest()
         Dispatchers.resetMain()
     }
 
@@ -190,6 +190,32 @@ class TelnyxCommonTest {
         io.mockk.verify(exactly = 1) {
             owner.recordCallReportV2NativePushObservationsWhileDisconnected(
                 listOf(earlier to 1_000L, missed to 2_000L), any())
+        }
+        assertEquals(0, telnyxCommon.pendingNativePushObservationCount())
+    }
+
+    @Test
+    fun aResetOwnerThatBoundBeforeStillReportsBackgroundPushes() {
+        // Samsung DEV missed call 35c66bdc: the app's Disconnect use case reset the singleton
+        // on onStop, so the later incoming and missed-call pushes found no client.
+        val missed = com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.PushNotification(
+            com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.STAGE_RECEIVED,
+            com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.SOURCE_FCM_CALLBACK,
+            push = com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.Push(
+                pushId = "push-missed", messageKind = "missed_call"))
+        val owner = io.mockk.spyk(telnyxCommon.getTelnyxClient(context))
+        every { owner.isCallReportV2NativePushTypedSupported() } returns true
+        every { owner.isSessionBound } returns false
+        every { owner.canReportCallReportV2WhileDisconnected } returns true
+        every { owner.recordCallReportV2NativePushObservationsWhileDisconnected(any(), any()) } returns true
+        TelnyxCommon::class.java.getDeclaredField("_telnyxClient").apply { isAccessible = true }.set(telnyxCommon, owner)
+
+        telnyxCommon.resetTelnyxClient()
+        assertNull(telnyxCommon.telnyxClient)
+        telnyxCommon.recordV2NativePushObservation(missed, occurrenceEpochMs = 3_000L)
+
+        io.mockk.verify(exactly = 1) {
+            owner.recordCallReportV2NativePushObservationsWhileDisconnected(listOf(missed to 3_000L), any())
         }
         assertEquals(0, telnyxCommon.pendingNativePushObservationCount())
     }
