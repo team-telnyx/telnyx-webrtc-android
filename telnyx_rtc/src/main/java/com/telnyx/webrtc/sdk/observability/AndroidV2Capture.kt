@@ -109,6 +109,8 @@ class AndroidV2Capture(private val client: TelnyxClient,
     private var loginRpcId: String? = null
     private var loginAt: Long? = null
     private var loginSucceededAt: Long? = null
+    /** Params of the latest inbound REGED answer, reported on the next client_ready (JS parity). */
+    private var readyParams: JsonObject? = null
     private var socketAt: Long? = null
     private var openedAt: Long? = null
     private var chainStartedAt: Long? = null
@@ -1027,7 +1029,18 @@ class AndroidV2Capture(private val client: TelnyxClient,
                         loginRpcId = null
                         loginSucceededAt = observedAt
                         runtime.observe(EventPayload.LoginSucceeded(LoginSucceededPayload(loginMethod, reconnect,
-                            (observedAt - (loginAt ?: observedAt)).coerceAtLeast(0).toDouble())), timestamp, noActiveCall = true)
+                            (observedAt - (loginAt ?: observedAt)).coerceAtLeast(0).toDouble(),
+                            // JS parity: the server's whole login result goes under extra.
+                            extra = buildJsonObject {
+                                put("attempt", loginAttempts)
+                                if (result.isNotEmpty()) put("server_result", result)
+                            })), timestamp, noActiveCall = true)
+                    }
+                    // JS parity: client_ready reports the REGED answer's params.
+                    val params = result?.get("params") as? JsonObject
+                    if (!outbound && !raw.containsKey("error") &&
+                        (params?.get("state") as? JsonPrimitive)?.contentOrNull == "REGED") {
+                        readyParams = params
                     }
                     runtime.observe(EventPayload.SignalingMessage(SignalingMessagePayload(
                     if (outbound) SignalingMessagePayloadDirection.SENT else SignalingMessagePayloadDirection.RECEIVED, raw)), timestamp) }
@@ -1077,8 +1090,16 @@ class AndroidV2Capture(private val client: TelnyxClient,
                 readyAttempt = loginAttempts
                 val loginStart = loginChainAt ?: loginAt
                 val elapsed = loginSucceededAt?.let { (it - (loginStart ?: it)).coerceAtLeast(0).toDouble() }
+                val params = readyParams; readyParams = null
+                val readyExtra = params?.let { p ->
+                    buildJsonObject {
+                        (p["call_report_id"] as? JsonPrimitive)?.contentOrNull?.let { put("call_report_id", it) }
+                        (p["state"] as? JsonPrimitive)?.contentOrNull?.let { put("gateway_state", it) }
+                        if (p.isNotEmpty()) put("server_result", p)
+                    }.takeIf { it.isNotEmpty() }
+                }
                 runtime.observe(EventPayload.ClientReady(ClientReadyPayload(reconnect, null, false, null,
-                    calls.values.map { it.lease.callId })), timestamp, noActiveCall = true)
+                    calls.values.map { it.lease.callId }, extra = readyExtra)), timestamp, noActiveCall = true)
                 runtime.observe(EventPayload.SessionTimings(SessionTimingsPayload(reconnect,
                     (observedAt - client.callReportV2CreatedAtMs).toDouble(),
                     chainStartedAt?.let { (observedAt - it).toDouble() } ?: (observedAt - (socketAt ?: observedAt)).toDouble(),

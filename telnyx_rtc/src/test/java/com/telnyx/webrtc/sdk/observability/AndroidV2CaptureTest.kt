@@ -248,6 +248,24 @@ class AndroidV2CaptureTest {
             assertEquals(listOf("active", "held", "hangup"), states.map { it["payload"]!!.jsonObject["state"]!!.jsonPrimitive.content })
         } finally { capture.shutdown() }
     }
+    @Test fun `login_succeeded and client_ready carry the server results like JS`() = runBlocking {
+        val client = client("server-results"); val capture = AndroidV2Capture(client)
+        try {
+            val sink = client.callReportV2!!
+            sink.authenticate("credential", "user", "secret")
+            sink.signalingWriteStarted("""{"method":"telnyx_rtc.login","id":"login-1"}""")
+            sink.signalingFrame("""{"id":"login-1","result":{"message":"logged in","sessid":"s-1"}}""", false)
+            sink.signalingFrame("""{"id":"g-1","result":{"params":{"state":"REGED","call_report_id":"report-42"},"sessid":"s-1"}}""", false)
+            sink.ready()
+            val events = params(capture.capturedFrames())
+            val login = events.single { it["name"]!!.jsonPrimitive.content == "login_succeeded" }["payload"]!!.jsonObject
+            assertEquals("logged in", login["extra"]!!.jsonObject["server_result"]!!.jsonObject["message"]!!.jsonPrimitive.content)
+            val ready = events.single { it["name"]!!.jsonPrimitive.content == "client_ready" }["payload"]!!.jsonObject["extra"]!!.jsonObject
+            assertEquals("report-42", ready["call_report_id"]!!.jsonPrimitive.content)
+            assertEquals("REGED", ready["gateway_state"]!!.jsonPrimitive.content)
+            assertEquals("report-42", ready["server_result"]!!.jsonObject["call_report_id"]!!.jsonPrimitive.content)
+        } finally { capture.shutdown() }
+    }
     @Test fun `authentication success matches current login response independently of readiness`() = runBlocking {
         val client = client("auth-boundary"); val capture = AndroidV2Capture(client)
         try {
