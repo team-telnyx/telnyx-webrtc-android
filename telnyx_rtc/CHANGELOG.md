@@ -1,3 +1,12 @@
+## [3.8.4](https://github.com/team-telnyx/telnyx-webrtc-android/releases/tag/3.8.4) (2026-12-04)
+
+### Enhancement
+- Upgrade the bundled WebRTC library `com.telnyx.webrtc.lib:library` from 1.1.0 to 1.2.0: the 17 `org.jni_zero.*` runtime classes are repackaged into `com.telnyx.webrtc.lib.jni_zero.*` and the native libraries are rebuilt, so the SDK no longer collides with other WebRTC AARs shipping the same classes (e.g. LiveKit's `io.github.webrtc-sdk:android` resolves `Duplicate class` errors when both are on the classpath)
+
+### Bug Fixing
+- Fix a reattached push-when-active call being refused with `CALL DOES NOT EXIST` (-32002) after a Wi-Fi to cellular switch: since #820 a push-when-active call carries two ids (push `call_id` app-facing, INVITE `callID` signaling) and the reattach answer named the app-facing id, which the gateway does not know for that leg — the attach answer now always carries the signaling id (VSUP-378)
+- Turn off full network-level logging in release builds: the OkHttp network interceptor logged the WebSocket handshake and bodies unconditionally; its level is now gated behind `BuildConfig.DEBUG`, matching the application-level interceptor (VSDK-1324)
+
 ## [3.8.3](https://github.com/team-telnyx/telnyx-webrtc-android/releases/tag/3.8.3) (2026-11-27)
 
 ### Bug Fixing
