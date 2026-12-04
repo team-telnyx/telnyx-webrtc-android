@@ -30,6 +30,7 @@ import com.telnyx.webrtc.sdk.utilities.ConnectivityHelper
 import com.telnyx.webrtc.sdk.verto.receive.SocketResponse
 import com.telnyx.webrtc.sdk.verto.receive.ReceivedMessageBody
 import com.telnyx.webrtc.sdk.verto.send.AnonymousLoginParams
+import com.telnyx.webrtc.sdk.verto.send.CallParams
 import com.telnyx.webrtc.sdk.verto.send.LoginParam
 import com.telnyx.webrtc.sdk.verto.send.SendingMessageBody
 import io.mockk.*
@@ -1547,6 +1548,26 @@ class TelnyxClientTest : BaseTest() {
         verify(exactly = 0) { closedSocket.sendReturning(any()) }
         assertTrue(getPrivateField("reconnecting"))
         assertTrue(call.callStateFlow.value is com.telnyx.webrtc.sdk.model.CallState.RECONNECTING)
+    }
+
+    @Test
+    fun `reattach answer carries the signaling call id when the push call id differs`() {
+        val socket = reattachTestSocket(connected = true, sendSucceeds = true)
+        val call = reattachTestCall(socket)
+        val pushAppCallId = UUID.randomUUID()
+        val inviteCallId = UUID.randomUUID()
+        call.callId = pushAppCallId
+        call.signalingCallId = inviteCallId
+        // Register the push/INVITE alias the same way onOfferReceived does for
+        // push-when-active calls (push call_id -> INVITE callID).
+        client.registerCallIdAlias(pushAppCallId, inviteCallId)
+
+        call.acceptReattachCall(pushAppCallId, "1234")
+
+        val sentSlot = slot<SendingMessageBody>()
+        verify(exactly = 1) { socket.sendReturning(capture(sentSlot)) }
+        val sentParams = sentSlot.captured.params as CallParams
+        assertEquals(inviteCallId, sentParams.dialogParams.callId)
     }
 
     @Test
