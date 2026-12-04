@@ -203,6 +203,10 @@ class TelnyxClient private constructor(
     internal var providedTurn: String? = null
     internal var providedStun: String? = null
     private var voiceSDKID: String? = null
+    // Host address (region) that issued the cached voiceSDKID. The cached id may only be
+    // reused while connecting to the same host, otherwise it would resume a proxy session
+    // anchored in the previous region.
+    private var voiceSDKIDHostAddress: String? = null
     private var callReportId: String? = null
 
     private var isSocketDebug = false
@@ -1328,6 +1332,51 @@ class TelnyxClient private constructor(
     }
 
     /**
+     * Stores the server-issued voice_sdk_id together with the host address (region) that
+     * issued it. A stored id is only valid for that region's proxy session.
+     */
+    private fun cacheVoiceSdkId(id: String?) {
+        voiceSDKID = id
+        voiceSDKIDHostAddress = if (id == null) null else providedHostAddress
+        updateDebugDataCollectorUploadConfig()
+    }
+
+    /**
+     * Drops the cached voice_sdk_id when the next connection targets a different host
+     * address than the one that issued it. Any reconnect metadata built from the cached
+     * id is discarded as well so the new socket cannot resume the old region's session.
+     * IDs explicitly supplied in a push payload are handled separately and are not
+     * affected by this check.
+     */
+    private fun discardVoiceSdkIdForDifferentHost(targetHostAddress: String?) {
+        val issuedHost = voiceSDKIDHostAddress
+        if (voiceSDKID == null || issuedHost == null) {
+            return
+        }
+        if (targetHostAddress == null || issuedHost.equals(targetHostAddress, ignoreCase = true)) {
+            return
+        }
+
+        Logger.d(
+            message = "Discarding voice_sdk_id issued for $issuedHost because the " +
+                "connection is moving to $targetHostAddress"
+        )
+        voiceSDKID = null
+        voiceSDKIDHostAddress = null
+        if (pushMetaData.isReconnectMetadata()) {
+            pushMetaData = null
+        }
+        updateDebugDataCollectorUploadConfig()
+    }
+
+    private fun PushMetaData?.isReconnectMetadata(): Boolean {
+        if (this == null) {
+            return false
+        }
+        return callerName.isEmpty() && callerNumber.isEmpty() && callId.isEmpty()
+    }
+
+    /**
      * Reconnect to the Telnyx socket using saved Telnyx Config - either Token or Credential based
      * @see [TxSocket]
      * @see [TelnyxConfig]
@@ -1389,6 +1438,8 @@ class TelnyxClient private constructor(
                     else
                         Config.TELNYX_PROD_HOST_ADDRESS
             }
+
+            discardVoiceSdkIdForDifferentHost(providedHostAddress)
 
             if (voiceSDKID != null) {
                 pushMetaData = PushMetaData(
@@ -1678,9 +1729,11 @@ class TelnyxClient private constructor(
                     return@launchSocketConnect
                 }
 
+                discardVoiceSdkIdForDifferentHost(providedHostAddress)
+
                 if (txPushMetaData != null) {
                     val metadata = Gson().fromJson(txPushMetaData, PushMetaData::class.java)
-                    voiceSDKID = metadata.voiceSdkId
+                    cacheVoiceSdkId(metadata.voiceSdkId)
                 } else if (voiceSDKID != null) {
                     pushMetaData = PushMetaData(
                         callerName = "",
@@ -1785,9 +1838,11 @@ class TelnyxClient private constructor(
                     return@launchSocketConnect
                 }
 
+                discardVoiceSdkIdForDifferentHost(providedHostAddress)
+
                 if (txPushMetaData != null) {
                     val metadata = Gson().fromJson(txPushMetaData, PushMetaData::class.java)
-                    voiceSDKID = metadata.voiceSdkId
+                    cacheVoiceSdkId(metadata.voiceSdkId)
                 } else if (voiceSDKID != null) {
                     pushMetaData = PushMetaData(
                         callerName = "",
@@ -1948,9 +2003,11 @@ class TelnyxClient private constructor(
 
             if (ConnectivityHelper.isNetworkEnabled(context)) {
                 Logger.d(message = "Provided Host Address: $providedHostAddress")
+                discardVoiceSdkIdForDifferentHost(providedHostAddress)
+
                 if (txPushMetaData != null) {
                     val metadata = Gson().fromJson(txPushMetaData, PushMetaData::class.java)
-                    voiceSDKID = metadata.voiceSdkId
+                    cacheVoiceSdkId(metadata.voiceSdkId)
                 } else if (voiceSDKID != null) {
                     pushMetaData = PushMetaData(
                         callerName = "",
@@ -2999,8 +3056,7 @@ class TelnyxClient private constructor(
         val voiceSdkID = jsonObject.getAsJsonPrimitive("voice_sdk_id")?.asString
         if (voiceSdkID != null) {
             Logger.d(message = "Voice SDK ID _ $voiceSdkID")
-            this@TelnyxClient.voiceSDKID = voiceSdkID
-            updateDebugDataCollectorUploadConfig()
+            this@TelnyxClient.cacheVoiceSdkId(voiceSdkID)
         } else {
             Logger.e(message = "No Voice SDK ID")
         }
@@ -3717,8 +3773,7 @@ class TelnyxClient private constructor(
                 val voiceSdkID = jsonObject.getAsJsonPrimitive("voice_sdk_id")?.asString
                 if (voiceSdkID != null) {
                     Logger.d(message = "Voice SDK ID _ $voiceSdkID")
-                    this@TelnyxClient.voiceSDKID = voiceSdkID
-                    updateDebugDataCollectorUploadConfig()
+                    this@TelnyxClient.cacheVoiceSdkId(voiceSdkID)
                 } else {
                     Logger.e(message = "No Voice SDK ID")
                 }
@@ -4004,8 +4059,7 @@ class TelnyxClient private constructor(
             val voiceSdkID = jsonObject.getAsJsonPrimitive("voice_sdk_id")?.asString
             if (voiceSdkID != null) {
                 Logger.d(message = "Voice SDK ID _ $voiceSdkID")
-                this@TelnyxClient.voiceSDKID = voiceSdkID
-                updateDebugDataCollectorUploadConfig()
+                this@TelnyxClient.cacheVoiceSdkId(voiceSdkID)
             } else {
                 Logger.e(message = "No Voice SDK ID")
             }
