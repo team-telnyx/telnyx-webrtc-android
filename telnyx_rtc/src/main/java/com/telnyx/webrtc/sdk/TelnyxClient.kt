@@ -1617,6 +1617,10 @@ class TelnyxClient private constructor(
             processCallFromPush(metadata)
             providedServerConfig.host
         } else {
+            // A fresh explicit connection without a push payload does not own the
+            // previous notification. Automatic recovery uses reconnectToSocket().
+            // Keep the region-scoped routing cache; discard pending-call state and timers.
+            clearPendingPushCall()
             providedServerConfig.host
         }
 
@@ -1690,6 +1694,10 @@ class TelnyxClient private constructor(
             processCallFromPush(metadata, credentialConfig.pushWhenActive)
             providedServerConfig.host
         } else {
+            // A fresh explicit connection without a push payload does not own the
+            // previous notification. Automatic recovery uses reconnectToSocket().
+            // Keep the region-scoped routing cache; discard pending-call state and timers.
+            clearPendingPushCall()
             providedServerConfig.host
         }
 
@@ -1799,6 +1807,10 @@ class TelnyxClient private constructor(
             processCallFromPush(metadata, tokenConfig.pushWhenActive)
             providedServerConfig.host
         } else {
+            // A fresh explicit connection without a push payload does not own the
+            // previous notification. Automatic recovery uses reconnectToSocket().
+            // Keep the region-scoped routing cache; discard pending-call state and timers.
+            clearPendingPushCall()
             providedServerConfig.host
         }
 

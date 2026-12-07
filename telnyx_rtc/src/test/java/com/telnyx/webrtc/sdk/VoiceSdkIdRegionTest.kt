@@ -1,6 +1,7 @@
 package com.telnyx.webrtc.sdk
 
 import android.content.Context
+import android.media.AudioManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -66,6 +67,7 @@ class VoiceSdkIdRegionTest : BaseTest() {
         MockKAnnotations.init(this, true, true, true)
         BuildConfig.IS_TESTING.set(true)
 
+        every { mockContext.getSystemService(Context.AUDIO_SERVICE) } returns mockk<AudioManager>(relaxed = true)
         every { mockContext.getSystemService(Context.CONNECTIVITY_SERVICE) } returns connectivityManager
         every { connectivityManager.activeNetwork } returns activeNetwork
         every { connectivityManager.getNetworkCapabilities(activeNetwork) } returns capabilities
