@@ -185,6 +185,32 @@ class VoiceSdkIdPushRoutingTest(private val useToken: Boolean) {
         assertEquals(true, field("isCallPendingFromPush"))
     }
 
+    @Test
+    fun `region switch keeps explicit push whose call fields are empty`() {
+        connect(Region.US_CENTRAL)
+        ready()
+        val idOnlyPush = PushMetaData(callerName = "", callerNumber = "", callId = "", voiceSdkId = "new-push-id")
+
+        val request = connect(Region.US_WEST, idOnlyPush)
+
+        assertEquals("new-push-id", request.url.queryParameter("voice_sdk_id"))
+        assertEquals(idOnlyPush, field("pushMetaData"))
+        assertEquals(true, field("isCallPendingFromPush"))
+    }
+
+    @Test
+    fun `region switch keeps explicit push that carries only a voice_sdk_id`() {
+        connect(Region.US_CENTRAL)
+        ready()
+        val idOnlyPush = JsonObject().apply { addProperty("voice_sdk_id", "new-push-id") }.toString()
+
+        val request = connect(Region.US_WEST, txPushMetaData = idOnlyPush)
+
+        assertEquals("new-push-id", request.url.queryParameter("voice_sdk_id"))
+        assertNotNull(field("pushMetaData"))
+        assertEquals(true, field("isCallPendingFromPush"))
+    }
+
     private fun connect(
         region: Region,
         push: PushMetaData? = null,

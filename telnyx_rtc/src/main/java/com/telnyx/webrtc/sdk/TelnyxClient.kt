@@ -1369,7 +1369,11 @@ class TelnyxClient private constructor(
             if (!isCurrentConnection()) {
                 return@synchronized null
             }
-            discardedHost = discardVoiceSdkIdForDifferentHostLocked(targetHostAddress)
+            discardedHost = discardVoiceSdkIdForDifferentHostLocked(
+                targetHostAddress,
+                // An explicit push is never reconnect metadata, whatever fields it carries.
+                clearReconnectMetadata = explicitPush == null
+            )
             if (explicitPush != null) {
                 voiceSDKID = explicitPush.voiceSdkId
                 voiceSDKIDHostAddress = if (explicitPush.voiceSdkId == null) null else targetHostAddress
@@ -1399,13 +1403,18 @@ class TelnyxClient private constructor(
 
     /**
      * Drops the cached voice_sdk_id when the connection targets a different host address
-     * than the one that issued it, along with any reconnect metadata built from it, so the
-     * new socket cannot resume the old region's session. IDs explicitly supplied in a push
-     * payload are not reconnect metadata and are kept. Caller must hold `synchronized(this)`.
+     * than the one that issued it, so the new socket cannot resume the old region's session.
+     * With [clearReconnectMetadata], reconnect metadata built from that id is dropped too.
+     * Pass false when the connection supplies its own push payload: that payload is not
+     * reconnect metadata, even if it carries no call or caller fields, and must keep its
+     * route. Caller must hold `synchronized(this)`.
      *
      * @return the host whose id was discarded, or null if nothing was discarded.
      */
-    private fun discardVoiceSdkIdForDifferentHostLocked(targetHostAddress: String?): String? {
+    private fun discardVoiceSdkIdForDifferentHostLocked(
+        targetHostAddress: String?,
+        clearReconnectMetadata: Boolean,
+    ): String? {
         val issuedHost = voiceSDKIDHostAddress
         val sameHost = targetHostAddress == null ||
             issuedHost.equals(targetHostAddress, ignoreCase = true)
@@ -1414,7 +1423,7 @@ class TelnyxClient private constructor(
         }
         voiceSDKID = null
         voiceSDKIDHostAddress = null
-        if (pushMetaData.isReconnectMetadata()) {
+        if (clearReconnectMetadata && pushMetaData.isReconnectMetadata()) {
             pushMetaData = null
         }
         return issuedHost
