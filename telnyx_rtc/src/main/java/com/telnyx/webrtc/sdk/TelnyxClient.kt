@@ -203,6 +203,10 @@ class TelnyxClient private constructor(
     internal var providedTurn: String? = null
     internal var providedStun: String? = null
     private var voiceSDKID: String? = null
+    // Host address (region) that issued the cached voiceSDKID. The cached id may only be
+    // reused while connecting to the same host, otherwise it would resume a proxy session
+    // anchored in the previous region.
+    private var voiceSDKIDHostAddress: String? = null
     private var callReportId: String? = null
 
     private var isSocketDebug = false
@@ -1328,6 +1332,118 @@ class TelnyxClient private constructor(
     }
 
     /**
+     * Stores the server-issued voice_sdk_id together with the host address (region) that
+     * issued it. A stored id is only valid for that region's proxy session.
+     */
+    private fun cacheVoiceSdkId(id: String?) {
+        synchronized(this) {
+            voiceSDKID = id
+            voiceSDKIDHostAddress = if (id == null) null else providedHostAddress
+        }
+        updateDebugDataCollectorUploadConfig()
+    }
+
+    /** Push routing a connection attempt sends, decided by [resolveConnectionRouting]. */
+    private class ConnectionRouting(val pushMetaData: PushMetaData?)
+
+    /**
+     * Decides which push routing a connection attempt sends, atomically with the
+     * pending-push state: drops a voice_sdk_id issued by a different host, then caches
+     * the id from [explicitPush] or publishes reconnect metadata for the cached id.
+     *
+     * Runs under the same `synchronized(this)` monitor as [processCallFromPush],
+     * [clearPendingPushCall] and [claimPendingPushCall]. Every connect path advances the
+     * connection generation before it touches pending-push state, so checking
+     * [isCurrentConnection] here stops a superseded attempt from overwriting or clearing
+     * the routing of the connection that replaced it.
+     *
+     * @return the routing to send, or null when the attempt is no longer current.
+     */
+    private fun resolveConnectionRouting(
+        targetHostAddress: String?,
+        explicitPush: PushMetaData?,
+        isCurrentConnection: () -> Boolean,
+    ): ConnectionRouting? {
+        var discardedHost: String? = null
+        val routing = synchronized(this) {
+            if (!isCurrentConnection()) {
+                return@synchronized null
+            }
+            discardedHost = discardVoiceSdkIdForDifferentHostLocked(
+                targetHostAddress,
+                // An explicit push is never reconnect metadata, whatever fields it carries.
+                clearReconnectMetadata = explicitPush == null
+            )
+            if (explicitPush != null) {
+                voiceSDKID = explicitPush.voiceSdkId
+                voiceSDKIDHostAddress = if (explicitPush.voiceSdkId == null) null else targetHostAddress
+            } else if (voiceSDKID != null) {
+                pushMetaData = PushMetaData(
+                    callerName = "",
+                    callerNumber = "",
+                    callId = "",
+                    voiceSdkId = voiceSDKID
+                )
+            }
+            ConnectionRouting(pushMetaData)
+        } ?: return null
+
+        // Log and notify outside the monitor: a custom logger is app code.
+        discardedHost?.let {
+            Logger.d(
+                message = "Discarding voice_sdk_id issued for $it because the " +
+                    "connection is moving to $targetHostAddress"
+            )
+        }
+        if (discardedHost != null || explicitPush != null) {
+            updateDebugDataCollectorUploadConfig()
+        }
+        return routing
+    }
+
+    /**
+     * Drops the cached voice_sdk_id when the connection targets a different host address
+     * than the one that issued it, so the new socket cannot resume the old region's session.
+     * With [clearReconnectMetadata], reconnect metadata built from that id is dropped too.
+     * Pass false when the connection supplies its own push payload: that payload is not
+     * reconnect metadata, even if it carries no call or caller fields, and must keep its
+     * route. Caller must hold `synchronized(this)`.
+     *
+     * @return the host whose id was discarded, or null if nothing was discarded.
+     */
+    private fun discardVoiceSdkIdForDifferentHostLocked(
+        targetHostAddress: String?,
+        clearReconnectMetadata: Boolean,
+    ): String? {
+        val issuedHost = voiceSDKIDHostAddress
+        val sameHost = targetHostAddress == null ||
+            issuedHost.equals(targetHostAddress, ignoreCase = true)
+        if (voiceSDKID == null || issuedHost == null || sameHost) {
+            return null
+        }
+        voiceSDKID = null
+        voiceSDKIDHostAddress = null
+        if (clearReconnectMetadata && pushMetaData.isReconnectMetadata()) {
+            pushMetaData = null
+        }
+        return issuedHost
+    }
+
+    /**
+     * Reconnect metadata carries only a voice_sdk_id. Gson leaves absent push fields
+     * null despite their non-null Kotlin types, so they are read as nullable here.
+     */
+    private fun PushMetaData?.isReconnectMetadata(): Boolean {
+        if (this == null) {
+            return false
+        }
+        val name: String? = callerName
+        val number: String? = callerNumber
+        val id: String? = callId
+        return name.isNullOrEmpty() && number.isNullOrEmpty() && id.isNullOrEmpty()
+    }
+
+    /**
      * Reconnect to the Telnyx socket using saved Telnyx Config - either Token or Credential based
      * @see [TxSocket]
      * @see [TelnyxConfig]
@@ -1390,13 +1506,12 @@ class TelnyxClient private constructor(
                         Config.TELNYX_PROD_HOST_ADDRESS
             }
 
-            if (voiceSDKID != null) {
-                pushMetaData = PushMetaData(
-                    callerName = "",
-                    callerNumber = "",
-                    callId = "",
-                    voiceSdkId = voiceSDKID
-                )
+            val routing = resolveConnectionRouting(providedHostAddress, explicitPush = null) {
+                isCurrentConnectionGeneration(generation, reconnectSocket)
+            }
+            if (routing == null) {
+                reconnectSocket.destroy()
+                return@launchSocketConnect
             }
 
             // Connect to new socket
@@ -1404,7 +1519,7 @@ class TelnyxClient private constructor(
                 this@TelnyxClient,
                 providedHostAddress,
                 providedPort,
-                pushMetaData,
+                routing.pushMetaData,
                 isCurrentConnection = { isCurrentConnectionGeneration(generation, reconnectSocket) }
             ) socketConnect@ {
                 if (!isCurrentConnectionGeneration(generation, reconnectSocket)) {
@@ -1561,15 +1676,21 @@ class TelnyxClient private constructor(
         invalidateGatewayResponseTimer()
         resetGatewayCounters()
 
+        // Claim the connection before touching pending-push state, so an older
+        // connection attempt can no longer publish routing over what follows.
+        val generation = nextConnectionGeneration()
         providedHostAddress = if (txPushMetaData != null) {
             val metadata = Gson().fromJson(txPushMetaData, PushMetaData::class.java)
             processCallFromPush(metadata)
             providedServerConfig.host
         } else {
+            // A fresh explicit connection without a push payload does not own the
+            // previous notification. Automatic recovery uses reconnectToSocket().
+            // Keep the region-scoped routing cache; discard pending-call state and timers.
+            clearPendingPushCall()
             providedServerConfig.host
         }
 
-        val generation = nextConnectionGeneration()
         socket.destroy()
         val connectSocket = TxSocket(
             host_address = providedHostAddress!!,
@@ -1634,18 +1755,24 @@ class TelnyxClient private constructor(
         setSDKLogLevel(credentialConfig.logLevel, credentialConfig.customLogger)
 
 
-        providedHostAddress = if (txPushMetaData != null) {
-            val metadata = Gson().fromJson(txPushMetaData, PushMetaData::class.java)
-            processCallFromPush(metadata, credentialConfig.pushWhenActive)
+        // Claim the connection before touching pending-push state, so an older
+        // connection attempt can no longer publish routing over what follows.
+        val generation = nextConnectionGeneration()
+        val explicitPush = txPushMetaData?.let { Gson().fromJson(it, PushMetaData::class.java) }
+        providedHostAddress = if (explicitPush != null) {
+            processCallFromPush(explicitPush, credentialConfig.pushWhenActive)
             providedServerConfig.host
         } else {
+            // A fresh explicit connection without a push payload does not own the
+            // previous notification. Automatic recovery uses reconnectToSocket().
+            // Keep the region-scoped routing cache; discard pending-call state and timers.
+            clearPendingPushCall()
             providedServerConfig.host
         }
 
         if (credentialConfig.region != Region.AUTO)
             providedHostAddress = "${credentialConfig.region.value}.$providedHostAddress"
 
-        val generation = nextConnectionGeneration()
         socket.destroy()
         val connectSocket = TxSocket(
             host_address = providedHostAddress!!,
@@ -1678,22 +1805,18 @@ class TelnyxClient private constructor(
                     return@launchSocketConnect
                 }
 
-                if (txPushMetaData != null) {
-                    val metadata = Gson().fromJson(txPushMetaData, PushMetaData::class.java)
-                    voiceSDKID = metadata.voiceSdkId
-                } else if (voiceSDKID != null) {
-                    pushMetaData = PushMetaData(
-                        callerName = "",
-                        callerNumber = "",
-                        callId = "",
-                        voiceSdkId = voiceSDKID
-                    )
+                val routing = resolveConnectionRouting(providedHostAddress, explicitPush) {
+                    isCurrentConnectionGeneration(generation, connectSocket)
+                }
+                if (routing == null) {
+                    connectSocket.destroy()
+                    return@launchSocketConnect
                 }
                 connectSocket.connectWithConnectionGuard(
                     this@TelnyxClient,
                     providedHostAddress,
                     providedPort,
-                    pushMetaData,
+                    routing.pushMetaData,
                     isCurrentConnection = { isCurrentConnectionGeneration(generation, connectSocket) }
                 ) {
                     if (autoLogin && isCurrentConnectionGeneration(generation, connectSocket)) {
@@ -1741,18 +1864,24 @@ class TelnyxClient private constructor(
 
         setSDKLogLevel(tokenConfig.logLevel, tokenConfig.customLogger)
 
-        providedHostAddress = if (txPushMetaData != null) {
-            val metadata = Gson().fromJson(txPushMetaData, PushMetaData::class.java)
-            processCallFromPush(metadata, tokenConfig.pushWhenActive)
+        // Claim the connection before touching pending-push state, so an older
+        // connection attempt can no longer publish routing over what follows.
+        val generation = nextConnectionGeneration()
+        val explicitPush = txPushMetaData?.let { Gson().fromJson(it, PushMetaData::class.java) }
+        providedHostAddress = if (explicitPush != null) {
+            processCallFromPush(explicitPush, tokenConfig.pushWhenActive)
             providedServerConfig.host
         } else {
+            // A fresh explicit connection without a push payload does not own the
+            // previous notification. Automatic recovery uses reconnectToSocket().
+            // Keep the region-scoped routing cache; discard pending-call state and timers.
+            clearPendingPushCall()
             providedServerConfig.host
         }
 
         if (tokenConfig.region != Region.AUTO)
             providedHostAddress = "${tokenConfig.region.value}.$providedHostAddress"
 
-        val generation = nextConnectionGeneration()
         socket.destroy()
         val connectSocket = TxSocket(
             host_address = providedHostAddress!!,
@@ -1785,22 +1914,18 @@ class TelnyxClient private constructor(
                     return@launchSocketConnect
                 }
 
-                if (txPushMetaData != null) {
-                    val metadata = Gson().fromJson(txPushMetaData, PushMetaData::class.java)
-                    voiceSDKID = metadata.voiceSdkId
-                } else if (voiceSDKID != null) {
-                    pushMetaData = PushMetaData(
-                        callerName = "",
-                        callerNumber = "",
-                        callId = "",
-                        voiceSdkId = voiceSDKID
-                    )
+                val routing = resolveConnectionRouting(providedHostAddress, explicitPush) {
+                    isCurrentConnectionGeneration(generation, connectSocket)
+                }
+                if (routing == null) {
+                    connectSocket.destroy()
+                    return@launchSocketConnect
                 }
                 connectSocket.connectWithConnectionGuard(
                     this@TelnyxClient,
                     providedHostAddress,
                     providedPort,
-                    pushMetaData,
+                    routing.pushMetaData,
                     isCurrentConnection = { isCurrentConnectionGeneration(generation, connectSocket) }
                 ) {
                     if (autoLogin && isCurrentConnectionGeneration(generation, connectSocket)) {
@@ -1926,15 +2051,16 @@ class TelnyxClient private constructor(
             invalidateGatewayResponseTimer()
             resetGatewayCounters()
 
-            providedHostAddress = if (txPushMetaData != null) {
-                val metadata = Gson().fromJson(txPushMetaData, PushMetaData::class.java)
-                pushMetaData = metadata
+            // Claim the connection before touching push state (see connect()).
+            val generation = nextConnectionGeneration()
+            val explicitPush = txPushMetaData?.let { Gson().fromJson(it, PushMetaData::class.java) }
+            providedHostAddress = if (explicitPush != null) {
+                synchronized(this) { pushMetaData = explicitPush }
                 providedServerConfig.host
             } else {
                 providedServerConfig.host
             }
 
-            val generation = nextConnectionGeneration()
             socket.destroy()
             val connectSocket = TxSocket(
                 host_address = providedHostAddress!!,
@@ -1948,23 +2074,19 @@ class TelnyxClient private constructor(
 
             if (ConnectivityHelper.isNetworkEnabled(context)) {
                 Logger.d(message = "Provided Host Address: $providedHostAddress")
-                if (txPushMetaData != null) {
-                    val metadata = Gson().fromJson(txPushMetaData, PushMetaData::class.java)
-                    voiceSDKID = metadata.voiceSdkId
-                } else if (voiceSDKID != null) {
-                    pushMetaData = PushMetaData(
-                        callerName = "",
-                        callerNumber = "",
-                        callId = "",
-                        voiceSdkId = voiceSDKID
-                    )
+                val routing = resolveConnectionRouting(providedHostAddress, explicitPush) {
+                    isCurrentConnectionGeneration(generation, connectSocket)
+                }
+                if (routing == null) {
+                    connectSocket.destroy()
+                    return
                 }
                 launchSocketConnect {
                     connectSocket.connectWithConnectionGuard(
                         this@TelnyxClient,
                         providedHostAddress,
                         providedPort,
-                        pushMetaData,
+                        routing.pushMetaData,
                         isCurrentConnection = { isCurrentConnectionGeneration(generation, connectSocket) }
                     ) socketConnect@ {
                         if (!isCurrentConnectionGeneration(generation, connectSocket)) {
@@ -2999,8 +3121,7 @@ class TelnyxClient private constructor(
         val voiceSdkID = jsonObject.getAsJsonPrimitive("voice_sdk_id")?.asString
         if (voiceSdkID != null) {
             Logger.d(message = "Voice SDK ID _ $voiceSdkID")
-            this@TelnyxClient.voiceSDKID = voiceSdkID
-            updateDebugDataCollectorUploadConfig()
+            this@TelnyxClient.cacheVoiceSdkId(voiceSdkID)
         } else {
             Logger.e(message = "No Voice SDK ID")
         }
@@ -3717,8 +3838,7 @@ class TelnyxClient private constructor(
                 val voiceSdkID = jsonObject.getAsJsonPrimitive("voice_sdk_id")?.asString
                 if (voiceSdkID != null) {
                     Logger.d(message = "Voice SDK ID _ $voiceSdkID")
-                    this@TelnyxClient.voiceSDKID = voiceSdkID
-                    updateDebugDataCollectorUploadConfig()
+                    this@TelnyxClient.cacheVoiceSdkId(voiceSdkID)
                 } else {
                     Logger.e(message = "No Voice SDK ID")
                 }
@@ -4004,8 +4124,7 @@ class TelnyxClient private constructor(
             val voiceSdkID = jsonObject.getAsJsonPrimitive("voice_sdk_id")?.asString
             if (voiceSdkID != null) {
                 Logger.d(message = "Voice SDK ID _ $voiceSdkID")
-                this@TelnyxClient.voiceSDKID = voiceSdkID
-                updateDebugDataCollectorUploadConfig()
+                this@TelnyxClient.cacheVoiceSdkId(voiceSdkID)
             } else {
                 Logger.e(message = "No Voice SDK ID")
             }
