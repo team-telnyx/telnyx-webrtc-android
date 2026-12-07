@@ -6,6 +6,7 @@ import androidx.arch.core.executor.testing.InstantTaskExecutorRule
 import com.google.gson.JsonObject
 import com.telnyx.webrtc.sdk.model.PushMetaData
 import com.telnyx.webrtc.sdk.model.Region
+import com.telnyx.webrtc.sdk.socket.TxSocket
 import com.telnyx.webrtc.sdk.telnyx_rtc.BuildConfig
 import com.telnyx.webrtc.sdk.utilities.ConnectivityHelper
 import io.mockk.*
@@ -137,7 +138,23 @@ class VoiceSdkIdPushRoutingTest(private val useToken: Boolean) {
                 txPushMetaData = push?.toJson()
             )
         }
-        return assertNotNull(requests.poll(10, TimeUnit.SECONDS), "Expected socket request")
+        val request = assertNotNull(requests.poll(10, TimeUnit.SECONDS), "Expected socket request")
+        awaitWebSocketAssigned()
+        return request
+    }
+
+    /**
+     * The mocked newWebSocket records the request before TxSocket assigns its
+     * result to the lateinit `webSocket` on the IO thread. Wait for that
+     * assignment so a following ready() -> attachCall() -> send() cannot race it.
+     */
+    private fun awaitWebSocketAssigned() {
+        val webSocketField = TxSocket::class.java.getDeclaredField("webSocket").apply { isAccessible = true }
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+        while (webSocketField.get(client.socket) == null) {
+            check(System.nanoTime() < deadline) { "TxSocket.webSocket was never assigned" }
+            Thread.sleep(5)
+        }
     }
 
     private fun ready() {
