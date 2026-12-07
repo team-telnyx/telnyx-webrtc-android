@@ -17,17 +17,16 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.WebSocket
 import org.junit.After
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.junit.runners.Parameterized
-import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
-import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 
 /** Exercises real TxSocket URL construction without opening a network connection. */
@@ -38,7 +37,6 @@ class VoiceSdkIdPushRoutingTest(private val useToken: Boolean) {
     val instantExecutor = InstantTaskExecutorRule()
 
     private lateinit var client: TelnyxClient
-    private val requests = LinkedBlockingQueue<Request>()
     private var wasTesting = false
     private val credential = CredentialConfig("test-user", "test-password", "Caller", "1000", null, null, null)
     private val token = TokenConfig("test-token", "Caller", "1000", null, null, null)
@@ -54,9 +52,12 @@ class VoiceSdkIdPushRoutingTest(private val useToken: Boolean) {
         val context = mockk<Context>(relaxed = true)
         every { context.getSystemService(Context.AUDIO_SERVICE) } returns mockk<AudioManager>(relaxed = true)
         mockkConstructor(OkHttpClient::class)
+        // The constructor mock is JVM-wide, so sockets leaked by earlier test classes
+        // can hit it too. Each mocked WebSocket remembers its own request, and
+        // connect() reads it back from this client's TxSocket only.
         every { anyConstructed<OkHttpClient>().newWebSocket(any(), any()) } answers {
-            requests.add(firstArg())
-            mockk(relaxed = true)
+            val request = firstArg<Request>()
+            mockk<WebSocket>(relaxed = true) { every { request() } returns request }
         }
         client = TelnyxClient(context)
     }
@@ -138,21 +139,20 @@ class VoiceSdkIdPushRoutingTest(private val useToken: Boolean) {
                 txPushMetaData = push?.toJson()
             )
         }
-        val request = assertNotNull(requests.poll(10, TimeUnit.SECONDS), "Expected socket request")
-        awaitWebSocketAssigned()
-        return request
+        return awaitSocketRequest(client.socket)
     }
 
     /**
-     * The mocked newWebSocket records the request before TxSocket assigns its
-     * result to the lateinit `webSocket` on the IO thread. Wait for that
-     * assignment so a following ready() -> attachCall() -> send() cannot race it.
+     * Waits until [socket] has opened its (mocked) WebSocket and returns the request it
+     * used. TxSocket assigns its lateinit `webSocket` on the IO thread, so waiting here
+     * also keeps a following ready() -> attachCall() -> send() from racing that assignment.
      */
-    private fun awaitWebSocketAssigned() {
+    private fun awaitSocketRequest(socket: TxSocket): Request {
         val webSocketField = TxSocket::class.java.getDeclaredField("webSocket").apply { isAccessible = true }
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
-        while (webSocketField.get(client.socket) == null) {
-            check(System.nanoTime() < deadline) { "TxSocket.webSocket was never assigned" }
+        while (true) {
+            (webSocketField.get(socket) as WebSocket?)?.let { return it.request() }
+            check(System.nanoTime() < deadline) { "TxSocket never opened a WebSocket" }
             Thread.sleep(5)
         }
     }
