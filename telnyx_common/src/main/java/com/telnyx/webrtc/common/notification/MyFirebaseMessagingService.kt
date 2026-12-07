@@ -80,6 +80,9 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
 
     private var callNotificationService: CallNotificationService? = null
 
+    /** Maps incoming-call pushes to their push_id so cleanup pushes can reference them. */
+    private val incomingPushIdStore: IncomingPushIdStore by lazy { IncomingPushIdStore.from(this) }
+
     /**
      * Called when message is received.
      *
@@ -103,12 +106,14 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
         when (val receipt = PushReceiptParser.parse(remoteMessage.data)) {
             is PushReceipt.Cleanup -> {
                 Timber.d("Call notification cleanup message received: ${receipt.kind.name.lowercase(Locale.ROOT)}")
+                val incomingPushId = receipt.callId?.let { incomingPushIdStore.lookup(it, receiptEpochMs) }
                 recordPushReceipt(pushId, channel, receipt.callId, receipt.kind, remoteMessage.messageId,
-                    receiptEpochMs, receiptMonotonicMs)
-                dismissIncomingCallNotification(pushId, receipt.kind)
+                    receiptEpochMs, receiptMonotonicMs, incomingPushId)
+                dismissIncomingCallNotification(pushId, receipt.kind, incomingPushId)
                 runCatching { com.telnyx.webrtc.common.TelnyxCommon.getInstance().finishCleanupPushCall(receipt.callId) }
             }
             is PushReceipt.Incoming -> {
+                receipt.callId?.let { incomingPushIdStore.remember(it, pushId, receiptEpochMs) }
                 recordPushReceipt(pushId, channel, receipt.callId, messageKind = null, deliveryId = remoteMessage.messageId,
                     receiptEpochMs = receiptEpochMs, receiptMonotonicMs = receiptMonotonicMs)
                 // Initialize CallNotificationService if needed
@@ -126,14 +131,15 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
 
     private fun recordPushReceipt(pushId: String, channel: String, callId: UUID?,
         messageKind: CallReportV2PushEvent.MessageKind?,
-        deliveryId: String?, receiptEpochMs: Long, receiptMonotonicMs: Long) {
+        deliveryId: String?, receiptEpochMs: Long, receiptMonotonicMs: Long,
+        incomingPushId: String? = null) {
         callId ?: return
         runCatching {
             com.telnyx.webrtc.common.TelnyxCommon.getInstance().recordV2NativePushObservation(
                 NativePushHelperObservations.receipt(pushId, channel,
                     messageKind?.name?.lowercase(Locale.ROOT)
                         ?: com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation.MESSAGE_KIND_INCOMING_CALL,
-                    deliveryId),
+                    deliveryId, incomingPushId),
                 occurrenceEpochMs = receiptEpochMs,
                 legacy = CallReportV2PushEvent(
                     CallReportV2PushEvent.Fact.PUSH_RECEIVED, callId,
@@ -176,11 +182,13 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
      * This is the request only; the prompting cleanup kind is reported, never re-read
      * as a call outcome.
      */
-    private fun dismissIncomingCallNotification(pushId: String, kind: CallReportV2PushEvent.MessageKind) {
+    private fun dismissIncomingCallNotification(pushId: String, kind: CallReportV2PushEvent.MessageKind,
+        incomingPushId: String?) {
         val removalEpochMs = System.currentTimeMillis()
         runCatching {
             com.telnyx.webrtc.common.TelnyxCommon.getInstance().recordV2NativePushObservation(
-                NativePushHelperObservations.cleanupRemoval(pushId, kind.name.lowercase(Locale.ROOT)),
+                NativePushHelperObservations.cleanupRemoval(pushId, kind.name.lowercase(Locale.ROOT),
+                    incomingPushId),
                 occurrenceEpochMs = removalEpochMs)
         }.onFailure { Timber.e(it, "Failed to record notification removal telemetry") }
 

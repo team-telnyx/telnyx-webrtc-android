@@ -1,6 +1,28 @@
 package com.telnyx.webrtc.common.notification
 
+import com.google.gson.Gson
+import com.google.gson.JsonObject
 import com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation
+
+/**
+ * Extra key that links a cleanup delivery's observations back to the incoming_call
+ * push that first presented the call, so missed/answered-elsewhere deliveries can be
+ * correlated with the incoming push by id instead of by payload.
+ */
+internal const val EXTRA_KEY_INCOMING_PUSH_ID = "incoming_push_id"
+
+/**
+ * Builds (or merges into) the `extra` object carrying the incoming push correlation.
+ * Existing extra keys are preserved; a malformed or absent extra starts a new object.
+ */
+internal fun extraWithIncomingPushId(existing: String?, incomingPushId: String?): String? {
+    incomingPushId ?: return existing
+    val extra = existing?.let { parsed ->
+        runCatching { Gson().fromJson(parsed, JsonObject::class.java) }.getOrNull()
+    } ?: JsonObject()
+    extra.addProperty(EXTRA_KEY_INCOMING_PUSH_ID, incomingPushId)
+    return extra.toString()
+}
 
 /**
  * SDK-owned typed native-push facts observed by this helper. Every value here comes
@@ -28,7 +50,7 @@ internal object NativePushHelperObservations {
 
     /** A genuine FCM callback handed the payload over; stage received is only ever reported here. */
     fun receipt(pushId: String, channel: String, messageKind: String?,
-        providerMessageId: String?): CallReportV2NativePushObservation.PushNotification =
+        providerMessageId: String?, incomingPushId: String? = null): CallReportV2NativePushObservation.PushNotification =
         CallReportV2NativePushObservation.PushNotification(
             stage = CallReportV2NativePushObservation.STAGE_RECEIVED,
             source = CallReportV2NativePushObservation.SOURCE_FCM_CALLBACK,
@@ -37,17 +59,20 @@ internal object NativePushHelperObservations {
                 providerMessageId = providerMessageId,
                 provider = "fcm",
                 channel = channel,
-                messageKind = messageKind))
+                messageKind = messageKind),
+            extraJson = extraWithIncomingPushId(null, incomingPushId))
 
     /** The cleanup flow asked the platform to remove the incoming call notification. */
-    fun cleanupRemoval(pushId: String, messageKind: String): CallReportV2NativePushObservation.CallNotification =
+    fun cleanupRemoval(pushId: String, messageKind: String,
+        incomingPushId: String? = null): CallReportV2NativePushObservation.CallNotification =
         CallReportV2NativePushObservation.CallNotification(
             stage = CallReportV2NativePushObservation.STAGE_REMOVAL_REQUESTED,
             source = CallReportV2NativePushObservation.SOURCE_NOTIFICATION_API,
             push = CallReportV2NativePushObservation.Push(
                 pushId = pushId,
                 messageKind = messageKind),
-            reason = messageKind)
+            reason = messageKind,
+            extraJson = extraWithIncomingPushId(null, incomingPushId))
 
     /** A real FCM token was observed as available; the token value is never recorded. */
     fun tokenAvailable(): CallReportV2NativePushObservation.PushRegistration =
