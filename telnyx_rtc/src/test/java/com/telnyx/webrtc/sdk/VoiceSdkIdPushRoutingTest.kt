@@ -6,15 +6,19 @@ import androidx.arch.core.executor.testing.InstantTaskExecutorRule
 import com.google.gson.JsonObject
 import com.telnyx.webrtc.sdk.model.PushMetaData
 import com.telnyx.webrtc.sdk.model.Region
+import com.telnyx.webrtc.sdk.model.TxServerConfiguration
 import com.telnyx.webrtc.sdk.socket.TxSocket
 import com.telnyx.webrtc.sdk.telnyx_rtc.BuildConfig
 import com.telnyx.webrtc.sdk.utilities.ConnectivityHelper
 import io.mockk.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.WebSocket
@@ -24,9 +28,12 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.junit.runners.Parameterized
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 
 /** Exercises real TxSocket URL construction without opening a network connection. */
@@ -127,19 +134,86 @@ class VoiceSdkIdPushRoutingTest(private val useToken: Boolean) {
         assertEquals(true, field("isCallPendingFromPush"))
     }
 
-    private fun connect(region: Region, push: PushMetaData? = null): Request {
+    @Test
+    fun `superseded connection cannot overwrite push routing stored by a newer connect`() {
+        connect(Region.US_CENTRAL)
+        ready()
+
+        // The older connection parks in host resolution on its socket-connect coroutine.
+        val releaseOlderConnect = CountDownLatch(1)
+        coEvery { ConnectivityHelper.resolveReachableHost(any(), any(), any()) } coAnswers {
+            releaseOlderConnect.await(10, TimeUnit.SECONDS)
+            firstArg()
+        }
+        startConnect(Region.US_CENTRAL, fallbackOnRegionFailure = true)
+        val olderConnectJob = assertNotNull(field("socketConnectJob") as Job?)
+
+        // connect(push) reads providedServerConfig.host right after it stores the push
+        // payload. Let the older connection finish its routing at exactly that point.
+        val hookArmed = AtomicBoolean(true)
+        val serverConfig = spyk(TxServerConfiguration())
+        every { serverConfig.host } answers {
+            if (hookArmed.getAndSet(false)) {
+                releaseOlderConnect.countDown()
+                runBlocking { withTimeoutOrNull(10_000) { olderConnectJob.join() } }
+            }
+            callOriginal()
+        }
+        val newPush = push("new-push-id")
+
+        val request = connect(Region.US_CENTRAL, newPush, serverConfig = serverConfig)
+
+        assertFalse(hookArmed.get(), "connect(push) never read the server host")
+        assertEquals("new-push-id", request.url.queryParameter("voice_sdk_id"))
+        assertEquals(newPush, field("pushMetaData"))
+        assertEquals(true, field("isCallPendingFromPush"))
+    }
+
+    @Test
+    fun `region switch with push missing caller fields routes to the push id`() {
+        connect(Region.US_CENTRAL)
+        ready()
+        // Gson leaves absent fields null even though PushMetaData declares them non-null.
+        val pushWithoutCaller = JsonObject().apply {
+            addProperty("call_id", "b6801c89-0451-4aa6-afd7-24b317da66a3")
+            addProperty("voice_sdk_id", "new-push-id")
+        }.toString()
+
+        val request = connect(Region.US_WEST, txPushMetaData = pushWithoutCaller)
+
+        assertEquals("new-push-id", request.url.queryParameter("voice_sdk_id"))
+        assertEquals(true, field("isCallPendingFromPush"))
+    }
+
+    private fun connect(
+        region: Region,
+        push: PushMetaData? = null,
+        txPushMetaData: String? = push?.toJson(),
+        serverConfig: TxServerConfiguration = TxServerConfiguration(),
+    ): Request {
+        startConnect(region, txPushMetaData, serverConfig)
+        return awaitSocketRequest(client.socket)
+    }
+
+    private fun startConnect(
+        region: Region,
+        txPushMetaData: String? = null,
+        serverConfig: TxServerConfiguration = TxServerConfiguration(),
+        fallbackOnRegionFailure: Boolean = false,
+    ) {
         if (useToken) {
             client.connect(
-                tokenConfig = token.copy(region = region, fallbackOnRegionFailure = false),
-                txPushMetaData = push?.toJson()
+                providedServerConfig = serverConfig,
+                tokenConfig = token.copy(region = region, fallbackOnRegionFailure = fallbackOnRegionFailure),
+                txPushMetaData = txPushMetaData
             )
         } else {
             client.connect(
-                credentialConfig = credential.copy(region = region, fallbackOnRegionFailure = false),
-                txPushMetaData = push?.toJson()
+                providedServerConfig = serverConfig,
+                credentialConfig = credential.copy(region = region, fallbackOnRegionFailure = fallbackOnRegionFailure),
+                txPushMetaData = txPushMetaData
             )
         }
-        return awaitSocketRequest(client.socket)
     }
 
     /**
