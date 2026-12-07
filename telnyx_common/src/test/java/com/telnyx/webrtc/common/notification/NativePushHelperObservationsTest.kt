@@ -2,10 +2,12 @@
 
 package com.telnyx.webrtc.common.notification
 
+import com.google.gson.JsonObject
 import com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -156,6 +158,61 @@ class NativePushHelperObservationsTest {
             CallNotificationReceiver.ACTION_ID_END_ONGOING)
         assertEquals("end", end.action)
         assertEquals("end_ongoing", end.actionId)
+    }
+
+    @Test fun `cleanup observations carry the incoming push id extra when known`() {
+        val receipt = NativePushHelperObservations.receipt(
+            "push-cleanup-2", MyFirebaseMessagingService.CHANNEL_FCM_DATA,
+            CallReportV2NativePushObservation.MESSAGE_KIND_MISSED_CALL, "message-id-2", "incoming-7")
+        val receiptExtra = requireNotNull(receipt.extraJson)
+        assertEquals("incoming-7",
+            com.google.gson.JsonParser.parseString(receiptExtra).asJsonObject
+                .get(EXTRA_KEY_INCOMING_PUSH_ID).asString)
+
+        val removal = NativePushHelperObservations.cleanupRemoval(
+            "push-cleanup-3", CallReportV2NativePushObservation.MESSAGE_KIND_ANSWERED_ELSEWHERE, "incoming-8")
+        val removalExtra = requireNotNull(removal.extraJson)
+        assertEquals("incoming-8",
+            com.google.gson.JsonParser.parseString(removalExtra).asJsonObject
+                .get(EXTRA_KEY_INCOMING_PUSH_ID).asString)
+
+        // Without a mapping the key is omitted entirely, never synthesized.
+        val bareReceipt = NativePushHelperObservations.receipt(
+            "push-cleanup-4", MyFirebaseMessagingService.CHANNEL_FCM_DATA,
+            CallReportV2NativePushObservation.MESSAGE_KIND_MISSED_CALL, null)
+        assertNull(bareReceipt.extraJson)
+        val bareRemoval = NativePushHelperObservations.cleanupRemoval(
+            "push-cleanup-5", CallReportV2NativePushObservation.MESSAGE_KIND_MISSED_CALL)
+        assertNull(bareRemoval.extraJson)
+    }
+
+    @Test fun `incoming pushes are unaffected and extra merging preserves existing keys`() {
+        // An incoming_call receipt carries no incoming_push_id extra of its own.
+        val incoming = NativePushHelperObservations.receipt(
+            "push-incoming-1", MyFirebaseMessagingService.CHANNEL_FCM_NOTIFICATION,
+            CallReportV2NativePushObservation.MESSAGE_KIND_INCOMING_CALL, "message-id-3")
+        assertNull(incoming.extraJson)
+
+        // Merging keeps pre-existing extra keys.
+        val merged = requireNotNull(
+            extraWithIncomingPushId("""{"custom_kind":"replayed"}""", "incoming-9"))
+        val extra = com.google.gson.JsonParser.parseString(merged).asJsonObject
+        assertEquals("replayed", extra.get("custom_kind").asString)
+        assertEquals("incoming-9", extra.get(EXTRA_KEY_INCOMING_PUSH_ID).asString)
+
+        // Absent or malformed existing extra never breaks the correlation.
+        assertEquals("""{"incoming_push_id":"incoming-10"}""",
+            extraWithIncomingPushId(null, "incoming-10"))
+        assertEquals("incoming-10",
+            com.google.gson.JsonParser.parseString(
+                requireNotNull(extraWithIncomingPushId("not-json", "incoming-10"))
+            ).asJsonObject.get(EXTRA_KEY_INCOMING_PUSH_ID).asString)
+
+        // No incoming push id to add: the original extra is untouched.
+        assertTrue(extraWithIncomingPushId("""{"custom_kind":"replayed"}""", null).let { json ->
+            com.google.gson.JsonParser.parseString(json).asJsonObject
+                .has(EXTRA_KEY_INCOMING_PUSH_ID).not()
+        })
     }
 
     @Test fun `coverage declares what the helper instruments and leaves dismissal unset`() {
