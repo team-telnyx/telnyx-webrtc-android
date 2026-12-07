@@ -1,3 +1,17 @@
+## [3.8.4](https://github.com/team-telnyx/telnyx-webrtc-android/releases/tag/3.8.4) (2026-12-04)
+
+### Enhancement
+- Upgrade the bundled WebRTC library from 1.1.0 to 1.2.0: the 17 `org.jni_zero.*` runtime classes are repackaged into `com.telnyx.webrtc.lib.jni_zero.*` and the native libraries are rebuilt, so the SDK no longer collides with other WebRTC AARs shipping the same classes (e.g. LiveKit's `io.github.webrtc-sdk:android` resolves `Duplicate class` errors when both are on the classpath). The dependency is now published via JitPack (`com.github.team-telnyx:telnyx-android-webrtc-library:1.2.0`)
+
+### Bug Fixing
+- Fix a reattached push-when-active call being refused with `CALL DOES NOT EXIST` (-32002) after a Wi-Fi to cellular switch: since #820 a push-when-active call carries two ids (push `call_id` app-facing, INVITE `callID` signaling) and the reattach answer named the app-facing id, which the gateway does not know for that leg — the attach answer now always carries the signaling id (VSUP-378)
+- Turn off full network-level logging in release builds: the OkHttp network interceptor logged the WebSocket handshake and bodies unconditionally; its level is now gated behind `BuildConfig.DEBUG`, matching the application-level interceptor (VSDK-1324)
+
+## [3.8.3](https://github.com/team-telnyx/telnyx-webrtc-android/releases/tag/3.8.3) (2026-11-27)
+
+### Bug Fixing
+- Fix calls remaining active but silent after a Wi-Fi loss and reconnection: a stale `gateway_down` close arriving moments after a re-attach could close the new socket while the `reconnecting` flag had already been cleared, cancelling the pending SDP answer and leaving the call ACTIVE with no audio; the reconnecting snapshot is now taken consistently inside the disconnect path, reconnection handling survives the race window, and abandoned recovery is signalled to the caller instead of leaving a silent active call
+
 ## [3.8.2](https://github.com/team-telnyx/telnyx-webrtc-android/releases/tag/3.8.2) (2026-11-24)
 
 ### Bug Fixing

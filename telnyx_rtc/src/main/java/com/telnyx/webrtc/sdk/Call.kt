@@ -255,6 +255,20 @@ data class Call(
      * @see [Call]
      */
     internal fun acceptReattachCall(callId: UUID, destinationNumber: String) {
+        // The attach answer must carry the signaling (INVITE callID), not the app-facing
+        // ID: for push-when-active calls the two differ (#820) and the gateway rejects
+        // an attach answer named with the push call_id with CALL DOES NOT EXIST (-32002).
+        val signalingCallId = client.signalingCallId(callId)
+        if (!socket.isConnected) {
+            // The socket this attach arrived on was closed before the answer could be sent
+            // (e.g. gateway_down right after the attach). Reconnection retry logic owns the
+            // recovery from here; do not touch the call state.
+            Logger.w(
+                message = "Call [$callId] - Reattach answer not sent: socket already closed. " +
+                    "Leaving recovery to reconnection logic."
+            )
+            return
+        }
         val uuid: String = UUID.randomUUID().toString()
         val sessionDescriptionString =
             peerConnection?.getLocalDescription()?.description
@@ -269,15 +283,22 @@ data class Call(
                     sdp = sessionDescriptionString,
                     dialogParams = CallDialogParams(
                         attach = true,
-                        callId = callId,
+                        callId = signalingCallId,
                         destinationNumber = destinationNumber
                     ),
                     mobileSdkName = client.sdkIdentity.name,
                     mobileSdkVersion = client.sdkIdentity.version,
                 )
             )
-            socket.send(answerBodyMessage)
-            updateCallState(CallState.ACTIVE)
+            if (socket.sendReturning(answerBodyMessage)) {
+                updateCallState(CallState.ACTIVE)
+                client.onReattachAnswerSent()
+            } else {
+                Logger.w(
+                    message = "Call [$callId] - Reattach answer could not be sent. " +
+                        "Leaving recovery to reconnection logic."
+                )
+            }
         }
     }
 

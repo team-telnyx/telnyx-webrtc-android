@@ -14,8 +14,8 @@ android {
     namespace 'com.telnyx.webrtc.sdk.telnyx_rtc'
 }
 
-def getVersionName = { ->
-    return "3.8.2"
+def getVersionName = {
+    return "3.8.4"
 }
 
 def getArtifactId = { ->
@@ -177,7 +177,7 @@ dependencies {
     implementation deps.appcompat
     implementation deps.material
 
-    implementation "com.telnyx.webrtc.lib:library:1.1.0"
+    implementation "com.github.team-telnyx:telnyx-android-webrtc-library:1.2.0"
 
     implementation deps.gson
 
