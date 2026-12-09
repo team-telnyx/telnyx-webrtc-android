@@ -43,7 +43,7 @@ class BackgroundCallDeclineService : Service() {
     companion object {
         const val EXTRA_TX_PUSH_METADATA = "tx_push_metadata"
         private const val CONNECTION_TIMEOUT_MS = 10000L // 10 seconds timeout
-    private const val CALL_REPORT_V2_DRAIN_TIMEOUT_MS = 1500L
+    private const val CALL_REPORT_V2_FLUSH_TIMEOUT_MS = 4000L
 
         /**
          * Starts the background call decline service.
@@ -291,10 +291,13 @@ class BackgroundCallDeclineService : Service() {
                 // call_ended BEFORE the disconnect, then flush the bounded Call Report V2
                 // queue while the transport is still alive. Rejection/login has already
                 // completed; only this local cleanup may wait, with a hard bounded
-                // best-effort budget; never wait for a server ACK.
+                // best-effort budget; never wait for a server ACK. The flush is the same
+                // contract as TelnyxClient.awaitCallReportV2Flush: drain (≤1.5 s, the
+                // shared runtime's own cap) plus the 2 s proxy-forwarding linger before
+                // the socket closes.
                 if (disconnect) {
                     operation.telnyxClient?.completeDeclinePushCallReporting()
-                    operation.telnyxClient?.awaitCallReportV2Drain(CALL_REPORT_V2_DRAIN_TIMEOUT_MS)
+                    operation.telnyxClient?.awaitCallReportV2Flush(CALL_REPORT_V2_FLUSH_TIMEOUT_MS)
                 }
 
                 Timber.d("$reason, stopping service for startId=${operation.startId}")

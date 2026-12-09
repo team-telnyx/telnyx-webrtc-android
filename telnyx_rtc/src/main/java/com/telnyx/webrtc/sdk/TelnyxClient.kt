@@ -184,13 +184,15 @@ class TelnyxClient private constructor(
     ) {
         try {
             reporter.resumeTelemetry()
+            // Same flush contract as [awaitCallReportV2Flush]: drain the local queue, then
+            // linger so the proxy forwards the handed frames before the transport closes
+            // (Samsung DEV missed call 574c8d99 lost seq 60-64 to a close 0.7 s after the
+            // burst). Linger happens regardless of the drain outcome so partially handed
+            // frames still get forwarded.
             kotlinx.coroutines.runBlocking {
-                withTimeoutOrNull(timeoutMs) { reporter.awaitDrain(timeoutMs) }
+                callReportV2DrainThenLinger(reporter, timeoutMs,
+                    if (suspendAfter) CALL_REPORT_V2_DISCONNECTED_PUSH_LINGER_MS else 0L)
             }
-            // Drained means handed to the socket, not stored: closing right away loses the
-            // frames the proxy has not forwarded yet (Samsung DEV missed call 574c8d99 lost
-            // seq 60-64 to a close 0.7 s after the burst). Linger before suspending.
-            if (suspendAfter) Thread.sleep(CALL_REPORT_V2_DISCONNECTED_PUSH_LINGER_MS)
         } catch (_: Exception) {
             /* Telemetry cannot fail push handling. */
         } finally {
@@ -199,6 +201,23 @@ class TelnyxClient private constructor(
                 catch (_: Exception) { /* Telemetry cannot fail push handling. */ }
             }
         }
+    }
+
+    /**
+     * The shared Call Report V2 flush contract: a bounded drain of the local pending queue
+     * (records handed to the telemetry socket), then a linger so the proxy forwards the
+     * handed frames before the transport is closed. The linger runs regardless of the drain
+     * outcome so partially handed frames still get forwarded. Best effort only: true is NOT
+     * a server acknowledgement.
+     */
+    private suspend fun callReportV2DrainThenLinger(
+        reporter: com.telnyx.webrtc.sdk.observability.CallReportV2Ingress,
+        drainBudgetMs: Long,
+        lingerMs: Long
+    ): Boolean {
+        val drained = withTimeoutOrNull(drainBudgetMs) { reporter.awaitDrain(drainBudgetMs) } ?: false
+        if (lingerMs > 0) delay(lingerMs)
+        return drained
     }
 
     /** Configure reporting before login/call creation; identical settings preserve the owner. */
@@ -318,6 +337,9 @@ class TelnyxClient private constructor(
         internal const val CALL_REPORT_V2_DRAIN_TIMEOUT_MS: Long = 1500
         internal const val CALL_REPORT_V2_DISCONNECTED_PUSH_DRAIN_TIMEOUT_MS = 4_000L
         internal const val CALL_REPORT_V2_DISCONNECTED_PUSH_LINGER_MS = 2_000L
+
+        /** Upper bound for awaiting a full Call Report V2 flush (drain + linger). */
+        internal const val CALL_REPORT_V2_FLUSH_TIMEOUT_MS: Long = 4_000L
 
         /** Maximum number of reconnection retries when server closes connection during reconnection */
         const val MAX_RECONNECTION_RETRIES = 3
@@ -729,6 +751,39 @@ class TelnyxClient private constructor(
         val boundedTimeout = timeoutMs.coerceIn(0L, CALL_REPORT_V2_DRAIN_TIMEOUT_MS)
         return try {
             withTimeoutOrNull(boundedTimeout) { reporter.awaitDrain(boundedTimeout) } ?: false
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) { false }
+    }
+
+    /**
+     * Waits at most [timeoutMs] (hard cap [CALL_REPORT_V2_FLUSH_TIMEOUT_MS]) for every locally
+     * recorded Call Report V2 frame to leave this process: first a bounded drain of the pending
+     * queue (records handed to the telemetry socket), then a linger so the proxy forwards the
+     * handed frames before the transport is closed or the network is blocked again.
+     *
+     * This is a drain plus linger, not an acknowledged flush: the shared reporting runtime
+     * (telnyx-shared-module 0.2.8) exposes no acknowledgement or in-flight count —
+     * `runtime.snapshot()` carries only pending/dropped/queued-byte counters and the
+     * transport-ws protocol has no per-frame acks — so a returned true means the records left
+     * the local queue and lingered, never that the server received them.
+     *
+     * Returns promptly (true, nothing to wait for) when reporting is disabled, capture-only,
+     * disabled by the server, or no reporting owner is attached. Best effort only; never
+     * intended to block a call's critical path: run it off the main thread (app-scoped
+     * cleanup after the call action completed, e.g. before a call foreground service stops).
+     */
+    suspend fun awaitCallReportV2Flush(timeoutMs: Long = CALL_REPORT_V2_FLUSH_TIMEOUT_MS): Boolean {
+        val reporter = callReportV2
+        if (reporter == null || callReportV2DisabledByServer.get() || !reporter.sendsToServer()) {
+            return true
+        }
+        val boundedTimeout = timeoutMs.coerceIn(0L, CALL_REPORT_V2_FLUSH_TIMEOUT_MS)
+        return try {
+            // The drain bound leaves room for the linger inside the overall cap; the shared
+            // runtime caps the drain internally at 1500ms either way.
+            val drainBudget = (boundedTimeout - CALL_REPORT_V2_DISCONNECTED_PUSH_LINGER_MS).coerceAtLeast(0L)
+            callReportV2DrainThenLinger(reporter, drainBudget, CALL_REPORT_V2_DISCONNECTED_PUSH_LINGER_MS)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) { false }

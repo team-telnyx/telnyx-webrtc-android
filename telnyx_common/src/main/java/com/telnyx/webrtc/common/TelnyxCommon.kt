@@ -7,6 +7,7 @@ import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.telnyx.webrtc.common.BuildConfig
 import com.telnyx.webrtc.common.service.CallForegroundService
+import com.telnyx.webrtc.common.notification.CallNotificationService
 import com.telnyx.webrtc.sdk.Call
 import com.telnyx.webrtc.sdk.SdkIdentity
 import com.telnyx.webrtc.sdk.TelnyxClient
@@ -16,14 +17,19 @@ import com.telnyx.webrtc.sdk.model.SocketConnectionMetrics
 import com.telnyx.webrtc.sdk.model.SocketConnectionQuality
 import com.telnyx.webrtc.sdk.stats.CallQualityMetrics
 import com.telnyx.webrtc.sdk.stats.ICECandidate
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import timber.log.Timber
 import java.util.*
 
@@ -284,6 +290,15 @@ class TelnyxCommon private constructor() {
     val currentCall
         get() = _currentCall
 
+    /**
+     * Dispatcher for the deferred call-service stop: the flush outlives the call object and
+     * must never run on the main thread or block hang-up UX. Injectable for deterministic tests.
+     */
+    @Volatile
+    internal var callServiceFlushDispatcher: CoroutineDispatcher = Dispatchers.Default
+    /** The single in-flight deferred stop; all access is serialized on [TelnyxCommon] itself. */
+    private var pendingCallServiceStop: Job? = null
+
     private val _heldCalls = MutableStateFlow<List<Call>>(emptyList())
     val heldCalls: StateFlow<List<Call>>
         get() = _heldCalls
@@ -317,6 +332,14 @@ class TelnyxCommon private constructor() {
         private const val PENDING_PUSH_TELEMETRY_BUFFER_LIMIT = 32
         /** Upper bound for pre-session native-push observations; oldest is dropped first. */
         private const val PENDING_NATIVE_PUSH_BUFFER_LIMIT = 64
+
+        /** Hard cap for the deferred call-service stop: settle + Call Report V2 flush. */
+        internal const val CALL_REPORT_V2_FGS_FLUSH_MAX_MS = 4_000L
+        /**
+         * Lets the terminal records enqueue before the flush: the peer's final stats capture
+         * runs within 250 ms of the hang-up, so the `call_ended`/summary records exist by then.
+         */
+        internal const val CALL_REPORT_V2_FGS_FLUSH_SETTLE_MS = 500L
 
         @Volatile
         private var instance: TelnyxCommon? = null
@@ -353,20 +376,24 @@ class TelnyxCommon private constructor() {
      * Updates the internal `_currentCall` reference, starts/stops the call service,
      * and sets up/clears call quality updates accordingly.
      *
+     * `_currentCall` writes are serialized with the deferred call-service stop guard so a
+     * stop that is waiting for the Call Report V2 flush can never fire after a new call
+     * became current.
+     *
      * @param context The application context.
      * @param call The new current call, or null if there is no active call.
      */
     internal fun setCurrentCall(context: Context, call: Call?) {
         call?.let { newCall ->
             telnyxClient?.getActiveCalls()?.get(newCall.callId)?.let {
-                _currentCall = it
+                synchronized(this) { _currentCall = it }
                 // Start the CallForegroundService - if one is not already running
                 startCallService(context, it)
                 // Setup call quality updates for the new current call
                 setupCallQualityUpdates(it)
             }
         } ?: run {
-            _currentCall = null
+            synchronized(this) { _currentCall = null }
             // if we have no active call, stop the CallForegroundService
             stopCallService(context)
             // Clear call quality updates as there is no current call
@@ -405,21 +432,26 @@ class TelnyxCommon private constructor() {
      * Starts the `CallForegroundService` if it's not already running.
      * Uses call details to provide information for the service notification.
      *
+     * When the service is already running (for example a deferred stop is waiting for the
+     * Call Report V2 flush), the ongoing-call notification is refreshed so a stale
+     * "call ended" state cannot linger while a new call is active.
+     *
      * @param viewContext The context, preferably from a View or Activity.
      * @param call The call for which the service is being started.
      */
     private fun startCallService(viewContext: Context, call: Call?) {
-        // Check if the service is already running
-        if (CallForegroundService.isServiceRunning(viewContext)) {
-            Timber.d("CallForegroundService is already running, not starting again")
-            return
-        }
-
         val pushMetaData = PushMetaData(
             callerName = call?.inviteResponse?.callerIdName ?: "Active Call",
             callerNumber =  call?.inviteResponse?.callerIdNumber ?: "",
             callId =  call?.callId.toString(),
         )
+
+        // Check if the service is already running
+        if (CallForegroundService.isServiceRunning(viewContext)) {
+            Timber.d("CallForegroundService is already running, refreshing its ongoing call notification")
+            CallNotificationService.notifyOngoingCall(viewContext, pushMetaData)
+            return
+        }
 
         try {
             // Start the foreground service
@@ -431,16 +463,64 @@ class TelnyxCommon private constructor() {
     }
 
     /**
-     * Stops the `CallForegroundService` if it is running.
+     * Stops the `CallForegroundService` after a call ends.
+     *
+     * The stop is deferred until the Call Report V2 records for the ended call are flushed
+     * (t057): a background app's network is blocked ~5 s after it leaves the foreground, so
+     * stopping the foreground service immediately would queue the final records
+     * (`call_ended`, last metrics, call summary) until the next push or foreground.
+     * The hang-up UX is unchanged: the ongoing notification is switched to a silent
+     * "call ended" state immediately and only the service lifetime is extended.
+     *
+     * The wait runs on an app-scoped coroutine with a hard cap
+     * ([CALL_REPORT_V2_FGS_FLUSH_MAX_MS]); it never blocks the caller. Guards:
+     * - a new call that became current during the wait keeps the service (the guard runs
+     *   under the same lock that serializes `_currentCall`);
+     * - repeated stop requests are coalesced into one wait and one stop.
      *
      * @param context The application context.
      */
     internal fun stopCallService(context: Context) {
+        val appContext = context.applicationContext
         try {
-            context.let {
-                if (CallForegroundService.isServiceRunning(it)) {
-                    CallForegroundService.stopService(it)
-                    Timber.d("Stopped CallForegroundService after call ended by remote party")
+            if (!CallForegroundService.isServiceRunning(appContext)) return
+            synchronized(this) {
+                // Coalesce: one pending stop is enough; it ends with at most one stop.
+                if (pendingCallServiceStop?.isActive == true) return
+                // The visible "call ended" state changes immediately: replace the ongoing
+                // call notification with a silent ending one for the (bounded) flush window.
+                CallNotificationService.notifyCallEnding(appContext)
+                val client = _telnyxClient
+                val flushScope = CoroutineScope(SupervisorJob() + callServiceFlushDispatcher)
+                pendingCallServiceStop = flushScope.launch {
+                    try {
+                        withTimeoutOrNull(CALL_REPORT_V2_FGS_FLUSH_MAX_MS) {
+                            // Let the terminal records enqueue first: the peer's final
+                            // stats capture runs within 250 ms of the hang-up.
+                            delay(CALL_REPORT_V2_FGS_FLUSH_SETTLE_MS)
+                            client?.awaitCallReportV2Flush(
+                                CALL_REPORT_V2_FGS_FLUSH_MAX_MS - CALL_REPORT_V2_FGS_FLUSH_SETTLE_MS)
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (e: Exception) {
+                        Timber.e(e, "Call Report V2 flush before call service stop failed")
+                    } finally {
+                        synchronized(this@TelnyxCommon) {
+                            pendingCallServiceStop = null
+                            // A new call that became current during the wait, or another call
+                            // that is still active on the client, keeps the service.
+                            if (_currentCall == null && _telnyxClient?.getActiveCalls().isNullOrEmpty()) {
+                                try {
+                                    CallForegroundService.stopService(appContext)
+                                    Timber.d("Stopped CallForegroundService after the Call Report V2 flush")
+                                } catch (e: IllegalStateException) {
+                                    Timber.e(e, "Failed to stop CallForegroundService: ${e.message}")
+                                }
+                            }
+                        }
+                        flushScope.cancel()
+                    }
                 }
             }
         } catch (e: IllegalStateException) {

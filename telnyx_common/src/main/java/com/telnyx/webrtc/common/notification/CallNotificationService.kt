@@ -59,6 +59,126 @@ class CallNotificationService @RequiresApi(Build.VERSION_CODES.O) constructor(
         }
 
         /**
+         * Replaces the foreground service's ongoing-call notification with a silent
+         * "call ended" one for the bounded window in which the service stays up so the
+         * Call Report V2 records can flush (t057). The channel is importance-low and the
+         * notification is silent: no new prompt, no sound, no vibration.
+         */
+        internal fun notifyCallEnding(context: Context) {
+            runCatching {
+                NotificationManagerCompat.from(context).notify(NOTIFICATION_ID,
+                    createCallEndingNotification(context))
+            }.onFailure { Timber.e(it, "Failed to update the call notification to the ending state") }
+        }
+
+        /**
+         * Posts the ongoing-call notification directly. Used when the service is already
+         * running and a new call became current: the stale "call ended" state left by a
+         * deferred stop is replaced immediately.
+         */
+        internal fun notifyOngoingCall(context: Context, txPushMetaData: PushMetaData) {
+            runCatching {
+                NotificationManagerCompat.from(context).notify(NOTIFICATION_ID,
+                    createOngoingCallNotificationFor(context, txPushMetaData,
+                        CallNotificationReceiver::class.java))
+            }.onFailure { Timber.e(it, "Failed to refresh the ongoing call notification") }
+        }
+
+        /** Silent "call ended" replacement used while the deferred stop flushes Call Report V2. */
+        internal fun createCallEndingNotification(context: Context): Notification =
+            NotificationCompat.Builder(context, CHANNEL_ONGOING_ID)
+                .setSmallIcon(R.drawable.ic_stat_contact_phone)
+                .setContentTitle("Call ended")
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setSilent(true)
+                .build()
+
+        /**
+         * Builds the ongoing-call notification without an instance. The full-screen intent
+         * falls back to the launcher activity when the host activity class is unknown; the
+         * hang-up broadcast targets the receiver the helper was constructed with.
+         */
+        internal fun createOngoingCallNotificationFor(context: Context, txPushMetaData: PushMetaData,
+            notificationReceiverClass: Class<*>): Notification {
+            // Get the target activity class
+            val targetActivityClass = try {
+                val activityClassName = activityClassNameFor(context)
+                if (activityClassName.isNotEmpty()) Class.forName(activityClassName) else null
+            } catch (e: ClassNotFoundException) {
+                Timber.e(e, "Failed to get target activity class")
+                null
+            }
+
+            // Intent for full screen activity
+            val fullScreenIntent = if (targetActivityClass != null) {
+                Intent(context, targetActivityClass).apply {
+                    flags = Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                }
+            } else {
+                // Fallback to a generic launcher intent if we can't get the specific activity
+                Intent().apply {
+                    action = Intent.ACTION_MAIN
+                    addCategory(Intent.CATEGORY_LAUNCHER)
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+                }
+            }
+
+            val fullScreenPendingIntent = PendingIntent.getActivity(
+                context, 0, fullScreenIntent, PendingIntent.FLAG_MUTABLE
+            )
+
+            // End call intent
+            val endCallIntent = Intent(context, CallNotificationReceiver::class.java)
+            endCallIntent.putExtra(NOTIFICATION_ACTION, NotificationState.CANCEL.ordinal)
+            endCallIntent.putExtra(NOTIFICATION_SURFACE,
+                CallReportV2NativePushObservation.SURFACE_ANDROID_CALLSTYLE)
+            endCallIntent.putExtra(
+                MyFirebaseMessagingService.TX_PUSH_METADATA,
+                txPushMetaData.toJson()
+            )
+            val endCallPendingIntent = PendingIntent.getBroadcast(
+                context,
+                MyFirebaseMessagingService.END_CALL_REQUEST_CODE,
+                endCallIntent,
+                PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+
+            // Create caller person
+            val caller = Person.Builder()
+                .setName(txPushMetaData.callerName)
+                .setImportant(true)
+                .build()
+
+            // Build notification
+            return NotificationCompat.Builder(context, CHANNEL_ONGOING_ID)
+                .setSmallIcon(R.drawable.ic_stat_contact_phone)
+                .setFullScreenIntent(fullScreenPendingIntent, false)
+                .setOngoing(true)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                .setStyle(
+                    NotificationCompat.CallStyle.forOngoingCall(
+                        caller,
+                        endCallPendingIntent
+                    )
+                )
+                .build()
+        }
+
+        /** The host activity class name from the LegacyCallNotificationService metadata, or "". */
+        private fun activityClassNameFor(context: Context): String =
+            try {
+                context.packageManager.getServiceInfo(
+                    ComponentName(context, LegacyCallNotificationService::class.java),
+                    PackageManager.GET_META_DATA
+                ).metaData?.getString("activity_class_name") ?: ""
+            } catch (e: PackageManager.NameNotFoundException) {
+                Timber.e(e, "Failed to get target activity class")
+                ""
+            }
+
+        /**
          * One presentation observation at the real notify() boundary. The occurrence time
          * the caller observed is carried through unchanged so a buffered observation keeps
          * the time it happened, never the time it was flushed.
@@ -340,86 +460,8 @@ class CallNotificationService @RequiresApi(Build.VERSION_CODES.O) constructor(
      * This is used by the CallForegroundService to show a persistent notification
      * during active calls when the app is minimized
      */
-    fun createOngoingCallNotification(txPushMetaData: PushMetaData): Notification {
-        // Get the target activity class
-        val activityClassName = getActivityClassName()
-        val targetActivityClass = try {
-            if (activityClassName.isNotEmpty()) {
-                Class.forName(activityClassName)
-            } else {
-                null
-            }
-        } catch (e: ClassNotFoundException) {
-            Timber.e(e, "Failed to get target activity class")
-            null
-        }
+    fun createOngoingCallNotification(txPushMetaData: PushMetaData): Notification =
+        createOngoingCallNotificationFor(context, txPushMetaData, notificationReceiverClass)
 
-        // Intent for full screen activity
-        val fullScreenIntent = if (targetActivityClass != null) {
-            Intent(context, targetActivityClass).apply {
-                flags = Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
-            }
-        } else {
-            // Fallback to a generic launcher intent if we can't get the specific activity
-            Intent().apply {
-                action = Intent.ACTION_MAIN
-                addCategory(Intent.CATEGORY_LAUNCHER)
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
-            }
-        }
-
-        val fullScreenPendingIntent = PendingIntent.getActivity(
-            context, 0, fullScreenIntent, PendingIntent.FLAG_MUTABLE
-        )
-
-        // End call intent
-        val endCallIntent = Intent(context, notificationReceiverClass)
-        endCallIntent.putExtra(NOTIFICATION_ACTION, NotificationState.CANCEL.ordinal)
-        endCallIntent.putExtra(NOTIFICATION_SURFACE,
-            CallReportV2NativePushObservation.SURFACE_ANDROID_CALLSTYLE)
-        endCallIntent.putExtra(
-            MyFirebaseMessagingService.TX_PUSH_METADATA,
-            txPushMetaData.toJson()
-        )
-        val endCallPendingIntent = PendingIntent.getBroadcast(
-            context,
-            MyFirebaseMessagingService.END_CALL_REQUEST_CODE,
-            endCallIntent,
-            PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-
-        // Create caller person
-        val caller = Person.Builder()
-            .setName(txPushMetaData.callerName)
-            .setImportant(true)
-            .build()
-
-        // Build notification
-        return NotificationCompat.Builder(context, CHANNEL_ONGOING_ID)
-            .setSmallIcon(R.drawable.ic_stat_contact_phone)
-            .setFullScreenIntent(fullScreenPendingIntent, false)
-            .setOngoing(true)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
-            .setStyle(
-                NotificationCompat.CallStyle.forOngoingCall(
-                    caller,
-                    endCallPendingIntent
-                )
-            )
-            .build()
-    }
-
-    private fun getActivityClassName(): String {
-        return try {
-            val ai = context.packageManager.getServiceInfo(
-                ComponentName(context, LegacyCallNotificationService::class.java),
-                PackageManager.GET_META_DATA
-            )
-            ai.metaData?.getString("activity_class_name") ?: ""
-        } catch (e: PackageManager.NameNotFoundException) {
-            Timber.e(e, "Failed to get activity class name")
-            ""
-        }
-    }
+    private fun getActivityClassName(): String = activityClassNameFor(context)
 }
