@@ -40,6 +40,7 @@ import io.mockk.impl.annotations.MockK
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.setMain
+import org.junit.After
 import org.junit.Before
 import org.junit.Assume.assumeTrue
 import org.junit.Rule
@@ -86,6 +87,9 @@ class TelnyxClientTest : BaseTest() {
     @Spy
     lateinit var client: TelnyxClient
 
+    // setUp() connects its own client; tests that replace `client` would otherwise leak it.
+    private lateinit var setUpClient: TelnyxClient
+
     @Spy
     lateinit var audioManager: AudioManager
 
@@ -106,7 +110,17 @@ class TelnyxClientTest : BaseTest() {
         every { mockContext.getSystemService(AppCompatActivity.AUDIO_SERVICE) } returns audioManager
 
         client = TelnyxClient(mockContext)
+        setUpClient = client
         client.connect(txPushMetaData = null)
+    }
+
+    @After
+    fun tearDown() {
+        // A live client keeps its reconnect job running on Dispatchers.Default after the
+        // test ends. When it fires during a later class that constructor-mocks TxSocket,
+        // MockK throws, the exception is unhandled, and kotlinx-coroutines-test reports it
+        // against the next runTest (UncaughtExceptionsBeforeTest). Disconnect cancels it.
+        listOf(setUpClient, client).distinct().forEach { it.disconnect() }
     }
 
     private fun networkCallbackSetup() {
