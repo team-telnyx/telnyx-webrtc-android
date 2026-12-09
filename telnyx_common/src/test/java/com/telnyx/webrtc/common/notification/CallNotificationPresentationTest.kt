@@ -25,10 +25,8 @@ class CallNotificationPresentationTest {
     fun `presentation observation is buffered with the supplied occurrence time`() {
         val occurredAtEpochMs = 1_700_000_999_123L
 
-        CallNotificationService.recordPresentationObservation(
-            stage = CallReportV2NativePushObservation.STAGE_PRESENTATION_REQUESTED,
+        CallNotificationService.recordPresentationRequested(
             surface = CallReportV2NativePushObservation.SURFACE_ANDROID_CALLSTYLE,
-            outcome = null, reason = null, durationMs = null,
             pushId = "push-pres-1",
             messageKind = CallReportV2NativePushObservation.MESSAGE_KIND_INCOMING_CALL,
             occurredAtEpochMs = occurredAtEpochMs)

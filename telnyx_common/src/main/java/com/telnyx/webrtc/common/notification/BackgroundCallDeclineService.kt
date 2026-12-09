@@ -43,6 +43,7 @@ class BackgroundCallDeclineService : Service() {
     companion object {
         const val EXTRA_TX_PUSH_METADATA = "tx_push_metadata"
         private const val CONNECTION_TIMEOUT_MS = 10000L // 10 seconds timeout
+    private const val CALL_REPORT_V2_DRAIN_TIMEOUT_MS = 1500L
 
         /**
          * Starts the background call decline service.
@@ -293,7 +294,7 @@ class BackgroundCallDeclineService : Service() {
                 // best-effort budget; never wait for a server ACK.
                 if (disconnect) {
                     operation.telnyxClient?.completeDeclinePushCallReporting()
-                    operation.telnyxClient?.awaitCallReportV2Drain(1500L)
+                    operation.telnyxClient?.awaitCallReportV2Drain(CALL_REPORT_V2_DRAIN_TIMEOUT_MS)
                 }
 
                 Timber.d("$reason, stopping service for startId=${operation.startId}")

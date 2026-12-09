@@ -62,7 +62,6 @@ class TxSocketLoginDispatchTest : BaseTest() {
     private val webSocket = mockk<WebSocket>(relaxed = true)
     private val sentFrames = mutableListOf<String>()
     private var staleError2: java.util.concurrent.atomic.AtomicReference<Throwable>? = null
-    private val okHttpClient = mockk<OkHttpClient>(relaxed = true)
 
     @Before
     fun setUp() {
@@ -134,7 +133,7 @@ class TxSocketLoginDispatchTest : BaseTest() {
         awaitWebSocketListener()
     }
 
-    private fun dispatchFrame(socket: TxSocket, frame: String) {
+    private fun dispatchFrame(frame: String) {
         websocketSlot.captured.onMessage(webSocket, frame)
     }
 
@@ -154,7 +153,7 @@ class TxSocketLoginDispatchTest : BaseTest() {
         setField(client, "credentialSessionConfig", credentialConfig())
         val sessidBefore = client.sessid
         val rpcId = connectAndLogin(socket, client)
-        dispatchFrame(socket, loginResponse(rpcId, "sess-current"))
+        dispatchFrame(loginResponse(rpcId, "sess-current"))
 
         assertEquals("dispatched login response must bind the server-confirmed session",
             "sess-current", client.sessid)
@@ -175,7 +174,7 @@ class TxSocketLoginDispatchTest : BaseTest() {
         client.callReportV2 = ingress
         val sessidBefore = client.sessid
         val rpcId = connectAndLogin(socket, client)
-        dispatchFrame(socket, loginResponse("rpc-other", "sess-attacker"))
+        dispatchFrame(loginResponse("rpc-other", "sess-attacker"))
 
         assertEquals("a non-correlated response must not bind a session",
             sessidBefore, client.sessid)
@@ -191,7 +190,7 @@ class TxSocketLoginDispatchTest : BaseTest() {
         client.callReportV2 = ingress
         val sessidBefore = client.sessid
         val rpcId = connectAndLogin(socket, client)
-        dispatchFrame(socket, """{"id":"$rpcId","result":{"message":"logged in","sessid":true}}""")
+        dispatchFrame("""{"id":"$rpcId","result":{"message":"logged in","sessid":true}}""")
 
         assertEquals("a boolean sessid must not bind a session", sessidBefore, client.sessid)
         verify(exactly = 0) { ingress.signaling(any(), any(), any()) }
@@ -209,7 +208,7 @@ class TxSocketLoginDispatchTest : BaseTest() {
         // A newer auth attempt supersedes the first: the login just sent is now the
         // only acceptable correlated response.
         connectAndLogin(socket, client)
-        dispatchFrame(socket, loginResponse("rpc-first", "sess-old"))
+        dispatchFrame(loginResponse("rpc-first", "sess-old"))
 
         assertEquals("the superseded response must not bind", sessidBefore, client.sessid)
         verify(exactly = 0) { ingress.signaling(any(), any(), any()) }
@@ -229,7 +228,7 @@ class TxSocketLoginDispatchTest : BaseTest() {
             (readField(client, "reconnectTimeOutJob") as? kotlinx.coroutines.Job)?.isActive == true)
 
         val rpcId = connectAndLogin(socket, client)
-        dispatchFrame(socket, loginResponse(rpcId, "sess-current"))
+        dispatchFrame(loginResponse(rpcId, "sess-current"))
 
         assertFalse("dispatched confirmation must cancel the reconnection timer",
             (readField(client, "reconnectTimeOutJob") as? kotlinx.coroutines.Job)?.isActive == true)
@@ -256,7 +255,7 @@ class TxSocketLoginDispatchTest : BaseTest() {
         socket.isLoggedIn = true
         val sessidBefore = client.sessid
         val rpcId = connectAndLogin(socket, client)
-        dispatchFrame(socket, loginResponse(rpcId, "sess-renewed"))
+        dispatchFrame(loginResponse(rpcId, "sess-renewed"))
         staleErrorRef2().get()?.let { throw AssertionError("dispatch failed", it) }
 
         assertEquals("renewed session binds via correlated dispatch", "sess-renewed", client.sessid)
@@ -279,7 +278,7 @@ class TxSocketLoginDispatchTest : BaseTest() {
         // a NEW auth is published via a real same-socket re-login (credentialLogin),
         // then the STALE result (the first login's id) arrives
         connectAndLogin(socket, client)
-        dispatchFrame(socket, loginResponse(firstRpcId, "sess-attacker"))
+        dispatchFrame(loginResponse(firstRpcId, "sess-attacker"))
 
         assertEquals("wrong-id result must not bind", sessidBefore, client.sessid)
         verify(exactly = 0) { ingress.signaling(any(), any(), any()) }

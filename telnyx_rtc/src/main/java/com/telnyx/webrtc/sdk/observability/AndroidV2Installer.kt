@@ -18,29 +18,38 @@ object AndroidV2Installer {
             val current = synchronized(installations) { installations[client] }
             val revision = (current?.revision ?: 0L) + 1L
             val owner = client.callReportV2
-            val installed = current
-            if (installed == null || installed.sink?.get() !== owner || owner?.isActive() != true) {
+            val installed = current ?: run {
                 rebuild(client, current, config, constructing, revision)
                 return
             }
-            if (installed.config.enabled != config.enabled || installed.config.captureOnly != config.captureOnly) {
-                // Delivery-authority changes are an explicit lifecycle: dispose and rebuild.
-                // Disabling must stay honored; a later enable reports future observations only.
+            // Rebuild when the reporting owner is gone or delivery authority changed — an
+            // explicit lifecycle: dispose and rebuild. Disabling must stay honored; a later
+            // enable reports future observations only.
+            val ownerMissing = installed.sink?.get() !== owner || owner?.isActive() != true
+            val authorityChanged = installed.config.enabled != config.enabled ||
+                installed.config.captureOnly != config.captureOnly
+            if (ownerMissing || authorityChanged) {
                 rebuild(client, current, config, constructing, revision)
                 return
             }
-            retargetThrow(installed, config)?.let { throw it }
-            if (!envOrMirrorChanged(installed, config) && !installed.pendingRetarget) {
-                synchronized(installations) { installations[client] = installed.copy(revision = revision) }
-                return
-            }
-            val capturedRevision = revision
-            synchronized(installations) { installations[client] = installed.copy(revision = revision, pendingRetarget = true) }
-            owner.retarget(config,
-                guard = { revisionIs(client, capturedRevision) },
-                onApplied = { appliedRetarget(client, config, capturedRevision) },
-                onRejected = { failedRetarget(client, it, explicit) })
+            retargetOrKeep(installed, owner, client, config, revision, explicit)
         }
+    }
+
+    /** Keep the identical owner when nothing changed; otherwise queue one ordered retarget. */
+    private fun retargetOrKeep(installed: Installation, owner: CallReportV2Ingress?, client: TelnyxClient,
+        config: CallReportV2Config, revision: Long, explicit: Boolean) {
+        retargetThrow(installed, config)?.let { throw it }
+        if (!envOrMirrorChanged(installed, config) && !installed.pendingRetarget) {
+            synchronized(installations) { installations[client] = installed.copy(revision = revision) }
+            return
+        }
+        val capturedRevision = revision
+        synchronized(installations) { installations[client] = installed.copy(revision = revision, pendingRetarget = true) }
+        owner?.retarget(config,
+            guard = { revisionIs(client, capturedRevision) },
+            onApplied = { appliedRetarget(client, config, capturedRevision) },
+            onRejected = { failedRetarget(client, it, explicit) })
     }
 
     private fun rebuild(client: TelnyxClient, current: Installation?, config: CallReportV2Config,

@@ -1478,12 +1478,17 @@ internal class Peer(
     private fun reportV2PeerMedia(transceiver: RtpTransceiver? = null) {
         val token = v2CaptureToken ?: return
         val sink = client.callReportV2 ?: return
-        if (!sink.collectsStats()) return
-        synchronized(v2PeerSnapshotLock) {
-            if (!isDisposed.get()) peerConnection?.let { connection ->
-                com.telnyx.webrtc.sdk.observability.V2PeerMediaReader.snapshot(connection, localAudioTrack, transceiver)?.let {
-                    sink.peerMedia(token, it)
-                }
+        if (sink.collectsStats()) synchronized(v2PeerSnapshotLock) {
+            snapshotV2PeerMedia(token, sink, transceiver)
+        }
+    }
+
+    private fun snapshotV2PeerMedia(token: com.telnyx.webrtc.sdk.observability.V2CaptureToken,
+        sink: com.telnyx.webrtc.sdk.observability.CallReportV2Ingress, transceiver: RtpTransceiver?) {
+        if (isDisposed.get()) return
+        peerConnection?.let { connection ->
+            com.telnyx.webrtc.sdk.observability.V2PeerMediaReader.snapshot(connection, localAudioTrack, transceiver)?.let {
+                sink.peerMedia(token, it)
             }
         }
     }

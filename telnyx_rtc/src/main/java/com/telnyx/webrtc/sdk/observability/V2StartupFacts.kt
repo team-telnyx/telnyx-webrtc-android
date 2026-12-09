@@ -92,11 +92,13 @@ internal object V2StartupFactsReader {
      * treated as unavailable and omitted.
      */
     internal fun readVersionCode(packageInfo: PackageInfo, apiLevel: Int): Long? {
-        val measured: Long = if (apiLevel >= 28) packageInfo.longVersionCode
+        val measured: Long = if (apiLevel >= LONG_VERSION_CODE_API) packageInfo.longVersionCode
         else @Suppress("DEPRECATION") packageInfo.versionCode.toLong()
         return measured.takeIf { it >= 0 }
     }
 }
+
+private const val LONG_VERSION_CODE_API = 28
 
 /** Blank and the platform's UNKNOWN placeholder are not real facts. */
 internal fun String?.takeReal(): String? = this?.takeIf { it.isNotBlank() && it != Build.UNKNOWN }

@@ -43,18 +43,13 @@ every { client.callReportV2ObservedPushProvider } returns
     private suspend fun drain(capture: AndroidV2Capture): List<String> = capture.capturedFrames()
 
     private fun replacementOwner(): CallReportV2Ingress = object : CallReportV2Ingress {
-        override fun started(token: V2CaptureToken, callId: String, inbound: Boolean, reattach: Boolean, trickle: Boolean, options: V2CaptureOptions) {}
-        override fun state(token: V2CaptureToken, state: com.telnyx.webrtc.sdk.model.CallState) {}
-        override fun stats(token: V2CaptureToken, report: com.telnyx.webrtc.lib.RTCStatsReport) {}
-        override fun loginType(type: String) {}
-        override fun signaling(generation: Long, voiceSdkId: String?, sessionId: String?) {}
-        override fun peerClosing(token: V2CaptureToken, report: com.telnyx.webrtc.lib.RTCStatsReport?) {}
+        override fun started(token: V2CaptureToken, callId: String, inbound: Boolean, reattach: Boolean, trickle: Boolean, options: V2CaptureOptions) = Unit
+        override fun state(token: V2CaptureToken, state: com.telnyx.webrtc.sdk.model.CallState) = Unit
+        override fun stats(token: V2CaptureToken, report: com.telnyx.webrtc.lib.RTCStatsReport) = Unit
+        override fun loginType(type: String) = Unit
+        override fun signaling(generation: Long, voiceSdkId: String?, sessionId: String?) = Unit
+        override fun peerClosing(token: V2CaptureToken, report: com.telnyx.webrtc.lib.RTCStatsReport?) = Unit
     }
-
-    private fun frameEnvironment(frame: String): String? = runCatching {
-        Json.parseToJsonElement(frame).jsonObject["params"]!!
-            .jsonObject["client"]!!.jsonObject["environment"]!!.jsonPrimitive.content
-    }.getOrNull()
 
     @Test fun `retarget request applies through shared runtime before credentials`() = runBlocking {
         assumeTrue(NATIVE_V2_RETARGET_SUPPORTED)

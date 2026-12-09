@@ -56,6 +56,17 @@ class AndroidV2Capture(private val client: TelnyxClient,
         const val MAX_CANDIDATES_PER_CALL = 512
         val BUSY_SIP_CODES = setOf(486, 600)
         val NO_ANSWER_SIP_CODES = setOf(480, 408)
+        // Missed-push call cause classification (shared termination vocabulary parity).
+        const val CAUSE_CODE_USER_BUSY = 17
+        const val CAUSE_CODE_CALL_REJECTED = 21
+        const val SIP_CODE_CALL_REJECTED = 603
+        const val CAUSE_CODE_NO_USER_RESPONSE = 18
+        const val CAUSE_CODE_NO_ANSWER = 19
+        const val CAUSE_CODE_ORIGINATOR_CANCEL = 487
+        const val CAUSE_CODE_NORMAL_CLEARING = 16
+        const val MISSED_FAILED_SIP_CODE_MIN = 400
+        // One delivery, one complete push context: the retained known contexts stay bounded.
+        const val MAX_KNOWN_PUSH_CONTEXTS = 32
         // t029: hard cap on playout observations per call (lifetime, retained across peer
         // replacement) so alternating observations can never emit every tick indefinitely.
         const val PLAYOUT_OBSERVATION_CAP = 6
@@ -152,31 +163,14 @@ class AndroidV2Capture(private val client: TelnyxClient,
     // Whether an SDK API call_action was already recorded for the pending push call; the
     // missed-cleanup decline action is skipped when one was.
     private var pendingPushActionEmitted = false
+
     // Classification mirrors the shared termination vocabulary (see iOS NativeV2Termination):
     // a missed push call is answered=false, so only remote causes and cancellation map here.
-    private val MISSED_BUSY_SIP_CODES = setOf(486, 600)
-    private val MISSED_NO_ANSWER_SIP_CODES = setOf(480, 408)
-    private fun missedEndReason(terminated: com.telnyx.webrtc.sdk.model.CallTerminationReason?): CallEndReason =
-        when {
-            terminated?.cause?.uppercase(Locale.ROOT) == "USER_BUSY" || terminated?.causeCode == 17 ||
-                terminated?.sipCode in MISSED_BUSY_SIP_CODES -> CallEndReason.BUSY
-            terminated?.cause?.uppercase(Locale.ROOT) == "CALL_REJECTED" || terminated?.causeCode == 21 ||
-                terminated?.sipCode == 603 -> CallEndReason.REJECTED
-            terminated?.cause?.uppercase(Locale.ROOT) in listOf("NO_USER_RESPONSE", "NO_ANSWER") ||
-                terminated?.causeCode in listOf(18, 19) || terminated?.sipCode in MISSED_NO_ANSWER_SIP_CODES ->
-                CallEndReason.NO_ANSWER
-            terminated?.cause?.uppercase(Locale.ROOT) == "ORIGINATOR_CANCEL" || terminated?.causeCode == 487 ||
-                terminated?.sipCode == 487 -> CallEndReason.REMOTE_HANGUP
-            terminated?.cause?.uppercase(Locale.ROOT) == "NORMAL_CLEARING" || terminated?.causeCode == 16 ->
-                CallEndReason.REMOTE_HANGUP
-            (terminated?.sipCode ?: 0) >= 400 -> CallEndReason.FAILED
-            else -> CallEndReason.CANCELLED
-        }
     private val worker = scope.launch {
         for (command in ingress) {
             try {
                 command()
-            } catch (cancellation: CancellationException) {
+            } catch (_: CancellationException) {
                 coroutineContext.ensureActive()
                 dropped.incrementAndGet()
             } catch (_: Exception) {
@@ -184,60 +178,28 @@ class AndroidV2Capture(private val client: TelnyxClient,
             }
         }
     }
-    private fun newObservationId(): String = java.util.UUID.randomUUID().toString()
-
     /** Pairs one started stage with its own result from captured occurrence monotonic values. */
-    private fun measuredStageDuration(observation: CallReportV2NativePushObservation, occurredAtMs: Long): Double? =
-        when (observation) {
-            is CallReportV2NativePushObservation.PushNotification -> when (observation.stage) {
-                CallReportV2NativePushObservation.STAGE_PROCESSING_STARTED -> {
-                    val pushId = observation.push?.pushId
-                    pushProcessingBeganAt = if (pushId != null) Pair(pushId, occurredAtMs) else null
-                    null
-                }
-                CallReportV2NativePushObservation.STAGE_PROCESSING_RESULT -> {
-                    val pushId = observation.push?.pushId
-                    val began = pushProcessingBeganAt
-                        ?.takeIf { pushId != null && it.first == pushId }?.second
-                    pushProcessingBeganAt = null
-                    began?.let { (occurredAtMs - it).coerceAtLeast(0).toDouble() }
-                }
-                else -> null
-            }
-            is CallReportV2NativePushObservation.PushAttachment -> when (observation.stage) {
-                CallReportV2NativePushObservation.ATTACHMENT_STARTED -> observation.attemptId?.let { attemptId ->
-                    attachBeganAt[attemptId] = occurredAtMs
-                    if (attachBeganAt.size > MAX_PENDING_ATTACH_BEGINS) attachBeganAt.remove(attachBeganAt.keys.first())
-                    null
-                }
-                CallReportV2NativePushObservation.ATTACHMENT_RESULT ->
-                    observation.attemptId?.let { attemptId -> attachBeganAt.remove(attemptId) }
-                        ?.let { (occurredAtMs - it).coerceAtLeast(0).toDouble() }
-                else -> null
-            }
-            else -> null
-        }
+
+
 
     /** Host-supplied genuine callback time, rendered with the canonical telemetry format. */
-    private fun formatOccurrence(epochMs: Long): String = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
-        timeZone = TimeZone.getTimeZone("UTC")
-    }.format(Date(epochMs))
     private fun submit(action: suspend () -> Unit) {
-        if (client.callReportV2DisabledByServer.get()) return
-        // Reporting already stopped (disposal or server gate): nothing is enqueued anymore.
-        if (ingressStopped.get()) { dropped.incrementAndGet(); return }
-
-        if (ingress.trySend(action).isSuccess) {
+        if (client.callReportV2DisabledByServer.get()) {
+            // Disabled: nothing is enqueued anymore.
+        } else if (ingressStopped.get()) {
+            // Reporting already stopped (disposal or server gate): nothing is enqueued anymore.
+            dropped.incrementAndGet()
+        } else if (ingress.trySend(action).isSuccess) {
             overflowLogged.set(false)
-            return
-        }
-        // Queue full: drop the oldest queued command to make room and keep reporting
-        // (JS ingress semantics). The drop count stays observable on the capture.
-        if (ingress.tryReceive().isSuccess) dropped.incrementAndGet()
-        if (!ingress.trySend(action).isSuccess) dropped.incrementAndGet()
-        if (overflowLogged.compareAndSet(false, true)) {
-            com.telnyx.webrtc.sdk.utilities.Logger.w(
-                message = "Call Report V2 ingress overflow; oldest queued observation dropped; total dropped=$droppedIngress")
+        } else {
+            // Queue full: drop the oldest queued command to make room and keep reporting
+            // (JS ingress semantics). The drop count stays observable on the capture.
+            if (ingress.tryReceive().isSuccess) dropped.incrementAndGet()
+            if (!ingress.trySend(action).isSuccess) dropped.incrementAndGet()
+            if (overflowLogged.compareAndSet(false, true)) {
+                com.telnyx.webrtc.sdk.utilities.Logger.w(
+                    message = "Call Report V2 ingress overflow; oldest queued command dropped; total dropped=$droppedIngress")
+            }
         }
     }
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
@@ -254,480 +216,29 @@ class AndroidV2Capture(private val client: TelnyxClient,
     }
     /** True while this capture is still the active reporting owner for its client. */
     private fun stillCurrentOwner(): Boolean = client.callReportV2 === sink
-    private val sink: CallReportV2Ingress = object : CallReportV2Ingress {
-        override fun error(error: com.telnyx.webrtc.sdk.model.TelnyxError, token: V2CaptureToken?) {
-            val timestamp = clock.wallTimestamp()
-            submit {
-                val call = token?.let { calls[it] }
-                // A stale peer must not fall back to the currently active call or SDK scope.
-                if (token != null && call == null) return@submit
-                val info = ErrorInfo(error.name, error.message, error.code.toString())
-                val coded = CodedErrorInfo(error.name, error.message, error.code.toString())
-                val payload = when (TelnyxErrorCode.values().firstOrNull { it.code == error.code }) {
-                    TelnyxErrorCode.MEDIA_MICROPHONE_PERMISSION_DENIED,
-                    TelnyxErrorCode.MEDIA_DEVICE_NOT_FOUND,
-                    TelnyxErrorCode.MEDIA_GET_USER_MEDIA_FAILED,
-                    TelnyxErrorCode.UNABLE_READ_AUDIO_INPUT_ON_DEVICE_CHANGE -> ErrorPayload.Media(coded, error.fatal)
-                    TelnyxErrorCode.SDP_CREATE_OFFER_FAILED,
-                    TelnyxErrorCode.SDP_CREATE_ANSWER_FAILED,
-                    TelnyxErrorCode.SDP_SET_LOCAL_DESCRIPTION_FAILED,
-                    TelnyxErrorCode.SDP_SET_REMOTE_DESCRIPTION_FAILED,
-                    TelnyxErrorCode.SDP_SEND_FAILED,
-                    TelnyxErrorCode.HOLD_FAILED,
-                    TelnyxErrorCode.INVALID_CALL_PARAMETERS,
-                    TelnyxErrorCode.BYE_SEND_FAILED,
-                    TelnyxErrorCode.SUBSCRIBE_FAILED,
-                    TelnyxErrorCode.PEER_CLOSED_DURING_INIT,
-                    TelnyxErrorCode.ICE_RESTART_FAILED,
-                    TelnyxErrorCode.SESSION_NOT_REATTACHED -> ErrorPayload.Call(coded, error.fatal)
-                    TelnyxErrorCode.GATEWAY_FAILED -> ErrorPayload.Gateway(info, error.fatal)
-                    TelnyxErrorCode.LOGIN_FAILED,
-                    TelnyxErrorCode.INVALID_CREDENTIALS,
-                    TelnyxErrorCode.AUTHENTICATION_REQUIRED -> ErrorPayload.Login(info, error.fatal)
-                    TelnyxErrorCode.WEBSOCKET_CONNECTION_FAILED,
-                    TelnyxErrorCode.WEBSOCKET_ERROR,
-                    TelnyxErrorCode.RECONNECTION_EXHAUSTED,
-                    TelnyxErrorCode.NETWORK_OFFLINE -> ErrorPayload.Socket(info, error.fatal)
-                    TelnyxErrorCode.UNEXPECTED_ERROR, null -> ErrorPayload.Sdk(info, error.fatal)
-                }
-                runtime.observe(EventPayload.Error(payload), timestamp, call?.lease, noActiveCall = token == null)
-            }
-        }
-        override fun warning(warning: com.telnyx.webrtc.sdk.model.TelnyxWarning, token: V2CaptureToken?,
-            measurement: V2WarningMeasurement?) {
-            val timestamp = clock.wallTimestamp()
-            submit {
-                val call = token?.let { calls[it] }
-                if (token != null && call == null) return@submit
-                if (call != null) {
-                    runtime.observe(EventPayload.CallWarning(CallWarningPayload(warning.code.toDouble(), warning.name,
-                        metric = measurement?.metric, value = measurement?.value, threshold = measurement?.threshold)), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
-                } else {
-                    // V2 has call_warning, not sdk_warning. Session warnings stay SDK-scoped logs.
-                    runtime.observe(EventPayload.Logs(LogEntry(LogEntryLevel.WARN,
-                        LogCategory.CONNECTION, warning.message,
-                        buildJsonObject { put("code", warning.code); put("name", warning.name) })), timestamp, noActiveCall = true)
-                }
-            }
-        }
-        override suspend fun awaitDrain(timeoutMs: Long): Boolean {
-            var synchronizedIngress = false
-            return awaitV2TelemetryDrain(timeoutMs) {
-                if (!synchronizedIngress) {
-                    val barrier = CompletableDeferred<Unit>()
-                    ingress.send { barrier.complete(Unit) }
-                    barrier.await()
-                    synchronizedIngress = true
-                }
-                runtime.snapshot().pendingCount
-            }
-        }
-        override suspend fun capturedFrames(): List<String> = this@AndroidV2Capture.capturedFrames()
+    /** Call/media/push/stats ingress implementations, owned by the reporting sink. */
+    private object CallIngressOps {
 
-        override fun retarget(requested: CallReportV2Config, guard: () -> Boolean, onApplied: () -> Unit, onRejected: (Throwable) -> Unit) {
-            retargetRejection(requested)?.let {
-                onRejected(it)
-                return
-            }
-            val delivered = ingress.trySend {
-                if (!stillCurrentOwner()) return@trySend
-                if (!guard()) {
-                    onRejected(IllegalStateException(
-                        "Call Report V2 retarget request superseded by a newer configuration"))
-                    return@trySend
-                }
-                runRetarget(requested, onApplied, onRejected)
-            }
-            if (delivered.isFailure) {
-                onRejected(IllegalStateException("Call Report V2 ingress is full; retarget request rejected"))
-            }
-        }
 
-        private fun retargetRejection(requested: CallReportV2Config): Throwable? = when {
-            requested.enabled != effectiveConfig.enabled || requested.captureOnly != effectiveConfig.captureOnly ||
-                requested.mirrorConsole != effectiveConfig.mirrorConsole -> IllegalArgumentException(
-                "Call Report V2 retargeting only supports environment or endpoint changes; " +
-                    "the requested configuration also changes reporting mode")
-            !NATIVE_V2_RETARGET_SUPPORTED -> UnsupportedOperationException(
-                "retargetBeforeFirstCredential is unavailable in this observability runtime; " +
-                    "environment or endpoint changes require a reporting runtime with retarget capability")
-            client.callReportV2DisabledByServer.get() -> IllegalStateException(
-                "telemetry was disabled by the server; retarget refused")
-            else -> null
-        }
 
-        private suspend fun runRetarget(requested: CallReportV2Config, onApplied: () -> Unit, onRejected: (Throwable) -> Unit) {
-            val outcome = runCatching { retargetV2Runtime(runtime, requested) }
-            when {
-                outcome.isSuccess -> if (stillCurrentOwner()) {
-                    effectiveConfig = requested
-                    onApplied()
-                }
-                outcome.exceptionOrNull() is CancellationException -> {
-                    coroutineContext.ensureActive()
-                    onRejected(outcome.exceptionOrNull() ?: return)
-                }
-                else -> {
-                    val failure = outcome.exceptionOrNull() ?: return
-                    onRejected(failure)
-                }
-            }
-        }
-        private val knownPushContexts = LinkedHashMap<String, CallReportV2NativePushObservation.Push>()
 
-        override fun pushObservation(observation: CallReportV2NativePushObservation, token: V2CaptureToken?, occurrenceEpochMs: Long?) {
-            if (!NATIVE_V2_TYPED_PUSH_SUPPORTED) {
-                // Occurrence of the capability note itself, before any async hop.
-                val unavailableAt = clock.wallTimestamp()
-                submit {
-                    if (typedNativePushUnavailableReported) return@submit
-                    typedNativePushUnavailableReported = true
-                    runtime.observe(EventPayload.Logs(LogEntry(LogEntryLevel.INFO, LogCategory.GENERAL,
-                        "native_push_typed_unavailable", buildJsonObject {
-                            put("source", "android_sdk")
-                            put("message", "typed native push telemetry is unavailable in this observability runtime")
-                        })), unavailableAt, noActiveCall = true)
-                }
-                return
-            }
-            // Occurrence identity is captured on the reporting boundary, before any async hop:
-            // the fact snapshot is immutable and staging state is owned by the serialized worker.
-            val occurredAtMs = clock.monotonicMs()
-            val occurredAt = occurrenceEpochMs?.let { formatOccurrence(it) } ?: clock.wallTimestamp()
-            val stateResolved = if (occurrenceEpochMs == null) observation.withFallbackAppState(when (appState) {
-                AppState.BACKGROUND -> APP_STATE_BACKGROUND
-                AppState.FOREGROUND -> APP_STATE_FOREGROUND
-                else -> null
-            }) else observation
-            // One delivery, one complete push context: later observations of the same push_id
-            // reuse the fields its receipt observed (protobuf requires all of them).
-            val resolved = synchronized(knownPushContexts) {
-                val incoming = stateResolved.pushContext
-                val known = incoming?.pushId?.let { knownPushContexts[it] }
-                val completed = stateResolved.withCompletedPush(known)
-                val ctx = completed.pushContext
-                if (ctx?.pushId != null && incoming?.provider != null && incoming.channel != null) {
-                    knownPushContexts[ctx.pushId] = ctx
-                    while (knownPushContexts.size > 32) knownPushContexts.remove(knownPushContexts.keys.first())
-                }
-                completed
-            }
-            if (resolved.correlatedProvider == "fcm") client.observePushProviderFcm()
-            val family = resolved.wireFamily()
-            val snapshot = try {
-                resolved.wirePayload { newObservationId() }
-            } catch (_: kotlinx.serialization.SerializationException) {
-                return
-            }
-            submit {
-                val call = token?.let { calls[it] }
-                // A stale owner or lease drops; it never falls back to another call.
-                if (token != null && call == null) return@submit
-                // Durations pair only SDK-captured boundaries (wall + monotonic taken together).
-                // A host-reported observation with a backdated genuine callback time has no known
-                // callback monotonic, so no duration is computed from report arrival; an explicit
-                // duration the host supplied is preserved as-is.
-                val measured = if (occurrenceEpochMs == null) measuredStageDuration(resolved, occurredAtMs) else null
-                val payloadJson = if (measured != null && !snapshot.containsKey("duration_ms")) {
-                    buildJsonObject {
-                        snapshot.forEach { (key, value) -> put(key, value) }
-                        put("duration_ms", measured)
-                    }.toString()
-                } else snapshot.toString()
-                // Decoded once; every per-call copy below reuses this exact payload and identity.
-                val decoded = decodeNativePushV2(family, payloadJson) ?: return@submit
-                if (call != null) {
-                    runtime.observe(decoded, occurredAt, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
-                    return@submit
-                }
-                // Pre-call push families belong to the push call the SDK is processing: the
-                // pending lease carries the push metadata call_id, so the envelope carries
-                // ids.call_id from the push metadata instead of fanning out to unrelated
-                // active calls or staying empty.
-                pendingPushLease?.let { lease ->
-                    if (decoded is EventPayload.CallAction) pendingPushActionEmitted = true
-                    runtime.observe(decoded, occurredAt, lease)
-                    return@submit
-                }
-                val activeCalls = calls.values.toList()
-                if (activeCalls.isEmpty()) {
-                    runtime.observe(decoded, occurredAt, noActiveCall = true)
-                    return@submit
-                }
-                activeCalls.forEach { active ->
-                    runtime.observe(decoded, occurredAt, active.lease, telnyxLegId = active.legId, telnyxSessionId = active.providerSessionId)
-                }
-            }
-        }
-        override fun pushPendingCall(callId: java.util.UUID) {
-            submit {
-                if (pendingPushCallId == callId) return@submit
-                // A newer push replaces the previous pending call: the previous pending lease
-                // is finished as a missed call (it never reached a real Call), exactly once.
-                releasePendingMissed(terminated = null)
-                pendingPushCallId = callId
-                pendingPushBeganAt = clock.monotonicMs()
-                pendingPushLease = runtime.beginCall(callId.toString())
-                pendingPushActionEmitted = false
-            }
-        }
 
-        override fun releasePendingPushCall(resolved: Boolean,
-            terminated: com.telnyx.webrtc.sdk.model.CallTerminationReason?) {
-            submit {
-                if (resolved) {
-                    // The real signaling call took over: keep the lease lifecycle untouched
-                    // (a same-id started() already superseded it; a different id stays until
-                    // the runtime releases it) and stop attributing pre-call push families.
-                    pendingPushCallId = null
-                    pendingPushLease = null
-                    pendingPushBeganAt = null
-                    pendingPushActionEmitted = false
-                    return@submit
-                }
-                releasePendingMissed(terminated)
-                pendingPushCallId = null
-                pendingPushLease = null
-                pendingPushBeganAt = null
-            }
-        }
 
-        override fun releasePendingPushCallAsCleanup() {
-            submit {
-                pendingPushActionEmitted = true
-                releasePendingMissed(terminated = null)
-                pendingPushCallId = null
-                pendingPushLease = null
-                pendingPushBeganAt = null
-                pendingPushActionEmitted = false
-            }
-        }
 
-        /**
-         * One call_action (decline) plus one call_ended for a push call that never became a
-         * real Call; drops, never throws. The decline action is the SDK boundary that ends
-         * the unanswered push call, and it is skipped when an SDK API call_action was
-         * already recorded for the same pending push call.
-         */
-        private suspend fun releasePendingMissed(terminated: com.telnyx.webrtc.sdk.model.CallTerminationReason?) {
-            val lease = pendingPushLease ?: return
-            pendingPushLease = null
-            val actionEmitted = pendingPushActionEmitted
-            pendingPushActionEmitted = false
-            val timestamp = clock.wallTimestamp()
-            // A push-only call that never became a real Call never emitted call_started, so
-            // the backend has no direction. Emit the inbound start on this lease exactly
-            // once, before the decline action and the end record. A lease adopted by a real
-            // Call already carries call_started from started(), so it never reaches here.
-            emitPendingPushStart(timestamp, lease)
-            if (NATIVE_V2_TYPED_PUSH_SUPPORTED && !actionEmitted) {
-                val actionJson = buildJsonObject {
-                    put("action", CallReportV2NativePushObservation.CALL_ACTION_DECLINE)
-                    put("observation_source", CallReportV2NativePushObservation.SOURCE_SDK_ENTRY)
-                    put("observation_id", newObservationId())
-                }.toString()
-                decodeNativePushV2("call_action", actionJson)?.let { runtime.observe(it, timestamp, lease) }
-            }
-            val endedAt = clock.monotonicMs()
-            val totals = runCatching { runtime.callTotals(lease) }.getOrNull()
-            val zero = com.telnyx.webrtc.mobile.shared.observability.contract.v2.CallTotals(
-                in_packets = 0.0, in_bytes = 0.0, in_lost = 0.0, in_discarded = 0.0, out_packets = 0.0,
-                out_bytes = 0.0, pair_changes = 0.0)
-            runtime.observe(EventPayload.CallEnded(CallEndedPayload(
-                end_reason = missedEndReason(terminated), cause = terminated?.cause,
-                cause_code = terminated?.causeCode?.toDouble(), sip_code = terminated?.sipCode?.toDouble(),
-                sip_reason = terminated?.sipReason, last_state = CallState.NEW, answered = false,
-                duration_ms = (endedAt - (pendingPushBeganAt ?: endedAt)).coerceAtLeast(0).toDouble(),
-                metrics_samples = 0.0, totals = totals?.toCallTotals() ?: zero)), timestamp, lease)
-        }
 
-        /** Mirrors the real-call call_started options for a push-only call: inbound, no app options. */
-        private suspend fun emitPendingPushStart(timestamp: String, lease: V2CallLease) {
-            runtime.observe(EventPayload.CallStarted(CallStartedPayload(CallOptions(
-                direction = CallOptionsDirection.INBOUND,
-                caller_number = null, caller_name = null, destination_number = null,
-                audio = BooleanOrConstraints.Enabled(true), video = BooleanOrConstraints.Enabled(false),
-                trickle_ice = false, force_relay_candidate = null, prefetch_ice_candidates = null,
-                keep_connection_alive_on_socket_close = null, custom_ice_servers = false,
-                ice_servers_count = 0.0, use_stereo = null, use_sdp_as_bandwidth = null,
-                remote_element_provided = null, local_element_provided = null, mic_id_provided = false,
-                speaker_id_provided = null, camera_id_provided = null, is_reattach = false,
-                preferred_codecs = null, custom_header_names = null),
-                buildJsonObject {}, sdk_options = v2CallSdkOptions())), timestamp, lease)
-            runtime.observe(EventPayload.CallState(CallStatePayload(CallState.NEW)), timestamp, lease)
-        }
 
-        override fun pushEvent(event: CallReportV2PushEvent) {
-            val timestamp = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
-                timeZone = TimeZone.getTimeZone("UTC")
-            }.format(Date(event.observedAtEpochMs))
-            submit {
-                if (!observedPushOrigins.add(event.fact to event.originId)) return@submit
-                if (observedPushOrigins.size > MAX_PUSH_ORIGIN_HISTORY) observedPushOrigins.remove(observedPushOrigins.first())
-                // Attach failures are final in the current flow (BYE follows); report them as errors,
-                // not milestones. Milestones stay INFO. No other fact uses ERROR today.
-                val level = when (event.fact) {
-                    CallReportV2PushEvent.Fact.PUSH_ATTACH_FAILED -> LogEntryLevel.ERROR
-                    else -> LogEntryLevel.INFO
-                }
-                runtime.observe(EventPayload.Logs(LogEntry(level, LogCategory.CONNECTION,
-                    event.fact.name.lowercase(Locale.ROOT), buildJsonObject {
-                        put("fact", event.fact.name.lowercase(Locale.ROOT)); put("fact_version", 1)
-                        put("source", "android_native"); put("call_id", event.callId.toString())
-                        put("origin_id", event.originId.toString()); put("observed_at_epoch_ms", event.observedAtEpochMs)
-                        put("observed_at_monotonic_ms", event.observedAtMonotonicMs)
-                        put("clock_domain", "android_elapsed_realtime")
-                        event.action?.let { put("action", it.name.lowercase(Locale.ROOT)) }
-                        event.messageKind?.let { put("message_kind", it.name.lowercase(Locale.ROOT)) }
-                        event.reason?.let { put("reason", it.name.lowercase(Locale.ROOT)) }
-                    })), timestamp, noActiveCall = true)
-            }
-        }
-        override fun nativeFact(fact: V2NativeFact, token: V2CaptureToken?) {
-            val (name, value) = when (fact) {
-                is V2NativeFact.MicrophoneMuteSet -> "microphone_mute_set" to fact.muted.toString()
-                is V2NativeFact.SpeakerphoneRequested -> "speakerphone_requested" to fact.enabled.toString()
-                is V2NativeFact.AudioOutputRequested -> "audio_output_requested" to fact.device.name
-                V2NativeFact.PushMetadataProcessed -> "push_metadata_processed" to "received_by_sdk"
-                is V2NativeFact.MicrophonePermission -> "microphone_permission_observed" to fact.granted.toString()
-                is V2NativeFact.MicrophoneSystemMute -> "microphone_system_mute_observed" to fact.muted.toString()
-            }
-            val timestamp = clock.wallTimestamp()
-            submit {
-                val call = token?.let { calls[it] }
-                if (token != null && call == null) return@submit
-                if (fact is V2NativeFact.MicrophoneMuteSet && call != null) {
-                    runtime.observe(EventPayload.CallMediaChanged(CallMediaChangedPayload(listOf(MediaChange.INPUT_DEVICE),
-                        extra = buildJsonObject { put("microphone_muted_by_sdk", fact.muted) })), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
-                }
-                // Native-only facts use canonical logs with structured details, not invented V2 events.
-                runtime.observe(EventPayload.Logs(LogEntry(LogEntryLevel.INFO, LogCategory.MEDIA,
-                    name, buildJsonObject {
-                        put("value", value); put("source", "android_sdk")
-                        if (fact is V2NativeFact.MicrophonePermission || fact is V2NativeFact.MicrophoneSystemMute) {
-                            put("fact", name); put("fact_version", 1); put("scope", "app")
-                            put("source", "android_os")
-                        }
-                        if (fact is V2NativeFact.MicrophonePermission) put("granted", fact.granted)
-                        if (fact is V2NativeFact.MicrophoneSystemMute) put("muted", fact.muted)
-                    })),
-                    timestamp, call?.lease, noActiveCall = token == null)
-            }
-        }
-        override fun creationFinished(durationMs: Long) {
-            val timestamp = clock.wallTimestamp()
-            submit { runtime.observe(EventPayload.SdkCreated(SdkCreatedPayload(durationMs.coerceAtLeast(0).toDouble(),
-                listOf(client.callReportV2InstanceId),
-                extra = startupExtra())), timestamp, noActiveCall = true) }
-        }
-        override fun creationFailed(errorName: String) {
-            val timestamp = clock.wallTimestamp()
-            submit {
-                try { runtime.observe(EventPayload.SdkCreationFailed(SdkCreationFailedPayload(
-                    CodedErrorInfo(errorName.take(MAX_PROVIDER_ID_LENGTH), "Native SDK initialization failed", "SDK_INITIALIZATION_FAILED"))), timestamp, noActiveCall = true) }
-                finally { try { runtime.shutdown() } finally { scope.cancel() } }
-            }
-            ingressStopped.set(true)
-            if (client.callReportV2 === this) client.callReportV2 = null
-            detachLifecycle()
-            ingress.close()
-        }
-        override fun devices(devices: List<V2AudioDevice>) {
-            val timestamp = clock.wallTimestamp()
-            submit {
-                val next = devices.distinctBy { it.id }.take(MAX_DEVICE_COUNT)
-                fun listed(device: V2AudioDevice) = ListedDevice(device.id, device.label,
-                    if (device.input) DeviceKind.AUDIOINPUT else DeviceKind.AUDIOOUTPUT)
-                val before = deviceInventory.orEmpty().associateBy { it.id }
-                val after = next.associateBy { it.id }
-                if (before == after && deviceInventory != null) return@submit
-                runtime.observe(EventPayload.DeviceListChanged(DeviceListChangedPayload(next.map(::listed),
-                    next.filter { it.id !in before }.map(::listed), deviceInventory.orEmpty().filter { it.id !in after }.map(::listed))),
-                    timestamp, noActiveCall = true)
-                deviceInventory = next
-                // t029: an inventory change re-measures both device-kind counts for every live
-                // call even when the selected output did not change. A previously unknown
-                // inventory (call count null) becomes measured here; the counts are the same
-                // OS inventory for all of this client's calls, never a per-call guess.
-                val measuredInput = next.count { it.input }.toDouble()
-                val measuredOutput = next.count { !it.input }.toDouble()
-                calls.values.forEach { call ->
-                    call.measuredInputDeviceCount = measuredInput
-                    call.measuredOutputDeviceCount = measuredOutput
-                }
-            }
-        }
-        /** t027: measured count or null when the device observer has never delivered an inventory. */
-        private fun deviceCount(match: (V2AudioDevice) -> Boolean): Double? =
-            deviceInventory?.count(match)?.toDouble()
-        override fun outputDevice(device: V2AudioDevice) {
-            val timestamp = clock.wallTimestamp()
-            submit {
-                if (outputDevice == device) return@submit
-                outputDevice = device
-                val measuredOutputCount = deviceCount { !it.input }
-                calls.values.forEach { call -> call.measuredOutputDeviceCount = measuredOutputCount ?: call.measuredOutputDeviceCount }
-                runtime.observe(EventPayload.OutputDeviceChanged(DeviceChangedPayload(DeviceInfo(device.id, device.label),
-                    device_count = measuredOutputCount)), timestamp, noActiveCall = true)
-                // AudioManager communication output is shared by this client's concurrent calls.
-                calls.values.forEach { call -> runtime.observe(EventPayload.CallMediaChanged(CallMediaChangedPayload(
-                    listOf(MediaChange.OUTPUT_DEVICE), output_device_label = device.label,
-                    output_device_count = measuredOutputCount)), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId) }
-            }
-        }
-        override fun socketFailed(message: String, willRetry: Boolean) {
-            val timestamp = clock.wallTimestamp()
-            submit {
-                if (attemptOpened || attemptFailed) return@submit
-                attemptFailed = true
-                runtime.observe(EventPayload.SocketFailed(SocketFailedPayload(
-                CodedErrorInfo("SocketError", message.take(MAX_DETAIL_LENGTH), "WEBSOCKET_CONNECTION_FAILED"), attempt = socketAttempts,
-                will_retry = willRetry)), timestamp, noActiveCall = true) }
-        }
-        override fun gatewayCheckStarted(id: String) {
-            val timestamp = clock.wallTimestamp(); val began = clock.monotonicMs()
-            submit {
-                if (id in gatewayChecks || gatewayChecks.size >= MAX_GATEWAY_CHECKS) return@submit
-                val check = GatewayCheck(++gatewayCheckCount, began); gatewayChecks[id] = check
-                runtime.observe(EventPayload.GatewayCheckStarted(GatewayCheckStartedPayload(check.number)), timestamp, noActiveCall = true)
-                scope.launch {
-                    delay(GATEWAY_CHECK_TIMEOUT_MS)
-                    submit expire@ {
-                        val expired = gatewayChecks.remove(id) ?: return@expire
-                        runtime.observe(EventPayload.GatewayCheckFailed(GatewayCheckFailedPayload(expired.number,
-                            ErrorInfo("GatewayCheckError", "Gateway check timed out"), client.socketFailureWillRetry())),
-                            clock.wallTimestamp(), noActiveCall = true)
-                    }
-                }
-            }
-        }
-        override fun gatewayCheckResult(id: String, state: String) {
-            val timestamp = clock.wallTimestamp(); val observedAt = clock.monotonicMs()
-            submit {
-                val check = gatewayChecks.remove(id) ?: return@submit
-                val mapped = GatewayState.values().firstOrNull { it.name == state } ?: GatewayState.UNKNOWN
-                runtime.observe(EventPayload.GatewayCheckSucceeded(GatewayCheckSucceededPayload(check.number, mapped, state,
-                    (observedAt - check.began).coerceAtLeast(0).toDouble())), timestamp, noActiveCall = true)
-            }
-        }
-        override fun gatewayCheckFailed(id: String, message: String, willRetry: Boolean) {
-            val timestamp = clock.wallTimestamp()
-            submit {
-                val check = gatewayChecks.remove(id) ?: return@submit
-                runtime.observe(EventPayload.GatewayCheckFailed(GatewayCheckFailedPayload(check.number,
-                    ErrorInfo("GatewayCheckError", message.take(MAX_DETAIL_LENGTH)), willRetry)), timestamp, noActiveCall = true)
-            }
-        }
-        override fun providerIds(token: V2CaptureToken, legId: String?, sessionId: String?) = submit {
-            calls[token]?.let { call ->
-                if (!legId.isNullOrBlank()) call.legId = legId.take(MAX_PROVIDER_ID_LENGTH)
-                if (!sessionId.isNullOrBlank()) call.providerSessionId = sessionId.take(MAX_PROVIDER_ID_LENGTH)
-            }
-        }
-        override fun termination(token: V2CaptureToken, local: Boolean) = submit {
-            calls[token]?.let { if (it.localEnd == null) it.localEnd = local }
-        }
-        override fun candidate(token: V2CaptureToken, sdp: String, remote: Boolean, ufrag: String?, signaled: Boolean?,
+
+
+
+
+
+
+
+
+
+
+
+    fun AndroidV2Capture.candidateImpl(token: V2CaptureToken, sdp: String, remote: Boolean, ufrag: String?, signaled: Boolean?,
             serverUrl: String?, adapterType: PeerConnection.AdapterType?) {
             if (sdp.length > MAX_CANDIDATE_LENGTH) return
             val timestamp = clock.wallTimestamp()
@@ -737,8 +248,10 @@ class AndroidV2Capture(private val client: TelnyxClient,
                 updateIceGeneration(call, observedUfrag, remote)
                 emitCandidate(call, sdp, remote, timestamp, signaled, observedAt, serverUrl, adapterType)
             } }
-        }
-        override fun description(token: V2CaptureToken, sdp: String, remote: Boolean) {
+    }
+
+
+    fun AndroidV2Capture.descriptionImpl(token: V2CaptureToken, sdp: String, remote: Boolean) {
             if (sdp.length > MAX_SIGNALING_BYTES) return
             // Parse before enqueueing: do not retain SDP/credentials in the command queue.
             val ufrag = sdp.lineSequence().firstOrNull { it.startsWith("a=ice-ufrag:") }?.removePrefix("a=ice-ufrag:")?.trim()?.take(MAX_DETAIL_LENGTH)
@@ -751,8 +264,10 @@ class AndroidV2Capture(private val client: TelnyxClient,
                 if (remote) call.remoteDescriptionAt = observedAt
                 candidates.forEach { emitCandidate(call, it, remote, timestamp, observedAt = observedAt) }
             }
-        }
-        override fun inputTrack(token: V2CaptureToken, enabled: Boolean, ended: Boolean, muted: Boolean?) {
+    }
+
+
+    fun AndroidV2Capture.inputTrackImpl(token: V2CaptureToken, enabled: Boolean, ended: Boolean, muted: Boolean?) {
             val timestamp = clock.wallTimestamp()
             submit {
                 val call = calls[token] ?: return@submit
@@ -765,8 +280,10 @@ class AndroidV2Capture(private val client: TelnyxClient,
                 runtime.observe(EventPayload.CallMediaChanged(CallMediaChangedPayload(listOf(MediaChange.INPUT_DEVICE), input_device = input,
                     input_device_count = measuredInputCount)), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
             }
-        }
-        override fun peerConfiguration(token: V2CaptureToken, configuration: V2PeerConfiguration) {
+    }
+
+
+    fun AndroidV2Capture.peerConfigurationImpl(token: V2CaptureToken, configuration: V2PeerConfiguration) {
             val timestamp = clock.wallTimestamp()
             submit {
                 val call = calls[token] ?: return@submit
@@ -780,8 +297,10 @@ class AndroidV2Capture(private val client: TelnyxClient,
                     })
                 })), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
             }
-        }
-        override fun peerMedia(token: V2CaptureToken, media: V2PeerMedia) {
+    }
+
+
+    fun AndroidV2Capture.peerMediaImpl(token: V2CaptureToken, media: V2PeerMedia) {
             val timestamp = clock.wallTimestamp()
             submit {
                 val call = calls[token] ?: return@submit
@@ -803,8 +322,10 @@ class AndroidV2Capture(private val client: TelnyxClient,
                     sending = merged.sending, input_device = merged.input, extra = extra)), timestamp, call.lease,
                     telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
             }
-        }
-        override fun peerState(token: V2CaptureToken, kind: String, state: String) {
+    }
+
+
+    fun AndroidV2Capture.peerStateImpl(token: V2CaptureToken, kind: String, state: String) {
             val timestamp = clock.wallTimestamp()
             val observedAt = clock.monotonicMs()
             submit {
@@ -815,18 +336,10 @@ class AndroidV2Capture(private val client: TelnyxClient,
                     put("changed", buildJsonArray { add(if (kind == "remote_track") "remote_track" else "peer_state") })
                 })), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
             }
-        }
-        override fun network(type: String, online: Boolean) {
-            val timestamp = clock.wallTimestamp()
-            submit {
-                val mapped = NetworkChangedPayloadNetworkType.values().firstOrNull { it.name == type } ?: NetworkChangedPayloadNetworkType.UNKNOWN
-                val current = mapped to online
-                if (current == previousNetwork) return@submit
-                runtime.observe(EventPayload.NetworkChanged(NetworkChangedPayload(previousNetwork == null, mapped, online)), timestamp, noActiveCall = true)
-                previousNetwork = current
-            }
-        }
-        override fun started(token: V2CaptureToken, callId: String, inbound: Boolean, reattach: Boolean, trickle: Boolean, options: V2CaptureOptions) {
+    }
+
+
+    fun AndroidV2Capture.startedImpl(token: V2CaptureToken, callId: String, inbound: Boolean, reattach: Boolean, trickle: Boolean, options: V2CaptureOptions) {
             val timestamp = clock.wallTimestamp()
             val began = clock.monotonicMs()
             submit {
@@ -874,46 +387,60 @@ class AndroidV2Capture(private val client: TelnyxClient,
                     put("ice_servers_configured_count", options.configuredIceServerCount.toDouble())
                 })), timestamp, capture.lease)
             }
-        }
-        override fun state(token: V2CaptureToken, state: NativeCallState) {
+    }
+
+
+    fun AndroidV2Capture.stateImpl(token: V2CaptureToken, state: NativeCallState) {
             val timestamp = clock.wallTimestamp()
             val observedAt = clock.monotonicMs()
             submit {
                 val call = calls[token] ?: return@submit
-                if (state is NativeCallState.DONE || state is NativeCallState.ERROR || state is NativeCallState.DROPPED) {
-                    if (call.terminal != null) return@submit
-                    call.terminal = state
-                    runtime.observe(EventPayload.CallState(CallStatePayload(CallState.HANGUP, call.state)), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
-                    // Teardown owns terminal capture, after the last observed stats snapshot.
-                    return@submit
-                }
+                if (observeTerminalState(call, state, timestamp)) return@submit
                 // Terminal teardown may race a delayed nonterminal callback.
                 if (call.terminal != null) return@submit
-                val mapped = when (state) {
-                    NativeCallState.ACTIVE -> CallState.ACTIVE
-                    NativeCallState.HELD -> CallState.HELD
-                    NativeCallState.RINGING -> CallState.RINGING
-                    is NativeCallState.RECONNECTING, NativeCallState.RENEGOTIATING -> CallState.RECOVERING
-                    else -> CallState.REQUESTING
-                }
+                val mapped = mapCallState(state)
                 if (mapped == call.state) return@submit
                 runtime.observe(EventPayload.CallState(CallStatePayload(mapped, call.state)), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
                 call.state = mapped
-                if (mapped == CallState.ACTIVE) {
-                    call.answered = true
-                    if (call.answeredAt == null) call.answeredAt = observedAt
-                    call.timings.putIfAbsent("call_active_ms", (observedAt - call.began).toDouble())
-                    maybeEmitTimings(call, timestamp)
-                }
+                if (mapped == CallState.ACTIVE) callAnsweredNow(call, observedAt, timestamp)
             }
+    }
+
+    private fun isTerminalCallState(state: NativeCallState): Boolean =
+        state is NativeCallState.DONE || state is NativeCallState.ERROR || state is NativeCallState.DROPPED
+
+    private suspend fun AndroidV2Capture.observeTerminalState(call: Capture, state: NativeCallState, timestamp: String): Boolean {
+        if (!isTerminalCallState(state)) return false
+        return observeTerminal(call, state, timestamp)
+    }
+
+    // Teardown owns terminal capture, after the last observed stats snapshot.
+    private suspend fun AndroidV2Capture.observeTerminal(call: Capture, state: NativeCallState, timestamp: String): Boolean {
+        if (call.terminal == null) {
+            call.terminal = state
+            runtime.observe(EventPayload.CallState(CallStatePayload(CallState.HANGUP, call.state)), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
         }
-        override fun collectsStats(): Boolean = !client.callReportV2DisabledByServer.get() && scope.isActive && !ingressStopped.get()
-        override fun hasActiveCall(): Boolean = calls.isNotEmpty() || pendingPushLease != null
-        override fun sendsToServerForLogin(): Boolean = config.enabled && !config.captureOnly && collectsStats()
-        override fun sendsToServer(): Boolean = config.enabled && !config.captureOnly && !anonymousUpload &&
-            collectsStats()
-        override fun stats(token: V2CaptureToken, report: RTCStatsReport) {
-            if (!collectsStats()) return
+        return true
+    }
+
+    private fun mapCallState(state: NativeCallState): CallState = when (state) {
+        NativeCallState.ACTIVE -> CallState.ACTIVE
+        NativeCallState.HELD -> CallState.HELD
+        NativeCallState.RINGING -> CallState.RINGING
+        is NativeCallState.RECONNECTING, NativeCallState.RENEGOTIATING -> CallState.RECOVERING
+        else -> CallState.REQUESTING
+    }
+
+    private suspend fun AndroidV2Capture.callAnsweredNow(call: Capture, observedAt: Long, timestamp: String) {
+        call.answered = true
+        if (call.answeredAt == null) call.answeredAt = observedAt
+        call.timings.putIfAbsent("call_active_ms", (observedAt - call.began).toDouble())
+        maybeEmitTimings(call, timestamp)
+    }
+
+
+    fun AndroidV2Capture.statsImpl(token: V2CaptureToken, report: RTCStatsReport) {
+            if (!sink.collectsStats()) return
             val sampled = clock.monotonicMs()
             val timestamp = clock.wallTimestamp()
             val snapshot = extract(report)
@@ -939,38 +466,525 @@ class AndroidV2Capture(private val client: TelnyxClient,
                 if (runtime.sampleStatsRecordedAt(call.lease, snapshot, (previous?.let { sampled - it } ?: SAMPLE_INTERVAL_MS).toDouble(), timestamp)) call.samples++
                 call.lastSample = sampled
             }
+    }
+
+
+    fun AndroidV2Capture.iceConnectionStateImpl(token: V2CaptureToken, state: String) {
+            val timestamp = clock.wallTimestamp()
+            val parsed = CallMediaChangedPayloadIceState.values().firstOrNull { it.name.equals(state, ignoreCase = true) } ?: return
+            submit {
+                val call = calls[token] ?: return@submit
+                runtime.observe(EventPayload.CallMediaChanged(CallMediaChangedPayload(
+                    changed = listOf(MediaChange.ICE_STATE), ice_state = parsed)), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
+            }
+    }
+
+
+    fun AndroidV2Capture.timingImpl(token: V2CaptureToken, field: String) {
+            val timestamp = clock.wallTimestamp(); val observedAt = clock.monotonicMs()
+            submit {
+                val call = calls[token] ?: return@submit
+                call.timings.putIfAbsent(field, (observedAt - call.began).toDouble())
+                maybeEmitTimings(call, timestamp)
+            }
+    }
+
+
+    fun AndroidV2Capture.peerClosingImpl(token: V2CaptureToken, report: RTCStatsReport?) {
+            val closedAt = clock.monotonicMs()
+            val timestamp = clock.wallTimestamp()
+            val finalSnapshot = report?.let { extract(it) }
+            submit {
+            val call = calls[token] ?: return@submit
+            if (peerReplacedWhileLive(call)) return@submit
+            calls.remove(token)
+            recordFinalSnapshot(call, finalSnapshot, closedAt, timestamp)
+            val totals = runtime.callTotals(call.lease) ?: return@submit
+            val termination = (call.terminal as? NativeCallState.DONE)?.reason
+            emitTimings(call, timestamp, complete = false)
+            val payload = CallEndedPayload(endReasonFor(call, termination), cause = termination?.cause,
+                cause_code = termination?.causeCode?.toDouble(), sip_code = termination?.sipCode?.toDouble(), sip_reason = termination?.sipReason, last_state = call.state,
+                answered = call.answered, duration_ms = (closedAt - call.began).toDouble(),
+                talk_ms = call.answeredAt?.let { (closedAt - it).toDouble() }, metrics_samples = call.samples.toDouble(), totals = totals.toCallTotals(),
+                extra = buildJsonObject { put("final_stats_source", if (finalSnapshot != null) "before_peer_disposal" else "last_observed_snapshot_timeout") })
+            runtime.observe(EventPayload.CallEnded(payload), timestamp, lease = call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
         }
-        override fun authenticate(type: String, identity: String?, secret: String?) {
+    }
+
+    private suspend fun AndroidV2Capture.peerReplacedWhileLive(call: Capture): Boolean {
+        if (call.terminal != null) return false
+        runtime.peerReplaced(call.lease)
+        call.iceGeneration++; call.remoteIceGeneration++
+        call.localUfrag = null; call.remoteUfrag = null; call.candidates.clear()
+        call.gatheringStartedAt = null; call.remoteDescriptionAt = null
+        call.media = null; call.mediaPairId = null; call.peerMedia = null
+        call.playoutObservation = null
+        return true
+    }
+
+    private suspend fun AndroidV2Capture.recordFinalSnapshot(call: Capture, finalSnapshot: V2StatsSnapshot?,
+        closedAt: Long, timestamp: String) {
+        if (finalSnapshot == null) return
+        if (runtime.sampleStatsRecordedAt(call.lease, finalSnapshot,
+            (call.lastSample?.let { closedAt - it } ?: SAMPLE_INTERVAL_MS).coerceAtLeast(1).toDouble(), timestamp)) call.samples++
+    }
+
+    private fun endReasonFor(call: Capture, termination: com.telnyx.webrtc.sdk.model.CallTerminationReason?): CallEndReason = when {
+        call.terminal is NativeCallState.DROPPED -> CallEndReason.NETWORK_LOST
+        call.terminal is NativeCallState.ERROR -> CallEndReason.FAILED
+        call.localEnd == true -> if (call.answered) CallEndReason.LOCAL_HANGUP
+            else if (call.inbound) CallEndReason.REJECTED else CallEndReason.CANCELLED
+        call.localEnd == false && call.answered -> CallEndReason.REMOTE_HANGUP
+        call.localEnd == false && isRemoteBusy(termination) -> CallEndReason.BUSY
+        call.localEnd == false && isRemoteNoAnswer(termination) -> CallEndReason.NO_ANSWER
+        call.localEnd == false -> CallEndReason.REMOTE_HANGUP
+        else -> CallEndReason.UNKNOWN
+    }
+
+    private fun isRemoteBusy(termination: com.telnyx.webrtc.sdk.model.CallTerminationReason?): Boolean =
+        termination?.cause in listOf("USER_BUSY", "CALL_REJECTED_BUSY") || termination?.sipCode in BUSY_SIP_CODES
+
+    private fun isRemoteNoAnswer(termination: com.telnyx.webrtc.sdk.model.CallTerminationReason?): Boolean =
+        termination?.cause in listOf("NO_ANSWER", "NO_USER_RESPONSE", "ORIGINATOR_CANCEL_TIMEOUT") ||
+            termination?.sipCode in NO_ANSWER_SIP_CODES
+
+
+    fun AndroidV2Capture.updateIceGeneration(call: Capture, ufrag: String?, remote: Boolean) {
+        if (ufrag == null) return
+        val previous = if (remote) call.remoteUfrag else call.localUfrag
+        if (previous != null && previous != ufrag) {
+            if (remote) {
+                call.remoteIceGeneration++
+                // The stale remote-description anchor must not measure a newer generation.
+                call.remoteDescriptionAt = null
+            } else call.iceGeneration++
+            call.candidates.removeAll { it.startsWith(if (remote) "remote:" else "local:") }
+        }
+        if (remote) call.remoteUfrag = ufrag else call.localUfrag = ufrag
+    }
+
+
+    suspend fun AndroidV2Capture.emitCandidate(call: Capture, sdp: String, remote: Boolean, timestamp: String,
+        signaled: Boolean? = null, observedAt: Long? = null, serverUrl: String? = null,
+        adapterType: PeerConnection.AdapterType? = null) {
+        val parsed = V2NativeMedia.candidate(sdp, remote, if (remote) call.remoteIceGeneration else call.iceGeneration,
+            serverUrl, adapterType) ?: return
+        // Local: time since the observed gathering start; remote: since the remote description arrived.
+        val sinceMs = if (remote) call.remoteDescriptionAt?.let { observedAt?.minus(it) }
+        else call.gatheringStartedAt?.let { observedAt?.minus(it) }
+        // Preserve the first observation only: never invent a second false→true candidate occurrence.
+        val candidate = parsed.copy(signaled = signaled.takeUnless { remote },
+            since_gathering_started_ms = sinceMs?.toDouble()?.takeIf { it >= 0 && it.isFinite() })
+        val fingerprint = java.security.MessageDigest.getInstance("SHA-256").digest(sdp.removePrefix("a=").trim().split(Regex("\\s+")).take(V2NativeMedia.CANDIDATE_CORE_FIELDS).joinToString(" ").toByteArray())
+            .joinToString("") { "%02x".format(it) }
+        val key = (if (remote) "remote:" else "local:") + fingerprint
+        if (call.candidates.size >= MAX_CANDIDATES_PER_CALL || !call.candidates.add(key)) return
+        runtime.observe(EventPayload.IceCandidate(candidate), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
+    }
+
+
+    suspend fun AndroidV2Capture.emitMedia(call: Capture, media: CallMediaChangedPayload, timestamp: String, observedAt: Long, pairId: String?) {
+        val previous = call.media
+        val changed = mediaChanges(call, media, previous, pairId)
+        val extraChanges = V2NativeMedia.extraChanges(media, previous)
+        val extra = mergedExtra(media, previous, extraChanges)
+        if (changed.isNotEmpty() || extraChanges.isNotEmpty()) observeMedia(call, media, previous, changed, extra, timestamp)
+        if (pairId != null) call.mediaPairId = pairId
+        call.media = retainLatestMedia(media, previous)
+        if (media.dtls_state == CallMediaChangedPayloadDtlsState.CONNECTED) {
+            call.timings.putIfAbsent("dtls_connected_ms", (observedAt - call.began).toDouble())
+            maybeEmitTimings(call, timestamp)
+        }
+    }
+
+    private fun AndroidV2Capture.mediaChanges(call: Capture, media: CallMediaChangedPayload,
+        previous: CallMediaChangedPayload?, pairId: String?): MutableList<MediaChange> {
+        val changed = V2NativeMedia.changes(media, previous, pairId != null && pairId != call.mediaPairId).toMutableList()
+        // t029: retained device facts participate in full-snapshot change detection so a
+        // measured count/label update is never swallowed by snapshot dedup, and the marker
+        // keeps the existing contract vocabulary (input_device / output_device).
+        if (outputFactsChanged(media, previous)) changed.add(MediaChange.OUTPUT_DEVICE)
+        if (media.input_device_count != null && media.input_device_count != previous?.input_device_count) changed.add(MediaChange.INPUT_DEVICE)
+        return changed
+    }
+
+    private fun outputFactsChanged(media: CallMediaChangedPayload, previous: CallMediaChangedPayload?): Boolean {
+        if (media.output_device_label != previous?.output_device_label) return true
+        return media.output_device_count != null && media.output_device_count != previous?.output_device_count
+    }
+
+    private fun mergedExtra(media: CallMediaChangedPayload, previous: CallMediaChangedPayload?,
+        extraChanges: List<String>): JsonObject {
+        if (extraChanges.isEmpty()) return media.extra ?: previous?.extra ?: JsonObject(emptyMap())
+        return buildJsonObject {
+            media.extra?.forEach { (key, value) -> put(key, value) }
+            put("changed", JsonArray(extraChanges.map { JsonPrimitive(it) }))
+        }
+    }
+
+    private suspend fun AndroidV2Capture.observeMedia(call: Capture, media: CallMediaChangedPayload,
+        previous: CallMediaChangedPayload?, changed: List<MediaChange>, extra: JsonObject, timestamp: String) {
+        val payload = media.copy(changed = changed, extra = extra,
+            previous_local_candidate = previous?.local_candidate.takeIf { MediaChange.CANDIDATE_PAIR in changed },
+            previous_remote_candidate = previous?.remote_candidate.takeIf { MediaChange.CANDIDATE_PAIR in changed })
+        runtime.observe(EventPayload.CallMediaChanged(payload), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
+    }
+
+    private fun retainLatestMedia(media: CallMediaChangedPayload, previous: CallMediaChangedPayload?): CallMediaChangedPayload {
+        return media.copy(codec_in = media.codec_in ?: previous?.codec_in, codec_out = media.codec_out ?: previous?.codec_out,
+            local_candidate = media.local_candidate ?: previous?.local_candidate, remote_candidate = media.remote_candidate ?: previous?.remote_candidate,
+            dtls_state = media.dtls_state ?: previous?.dtls_state,
+            input_device_count = media.input_device_count ?: previous?.input_device_count,
+            output_device_count = media.output_device_count ?: previous?.output_device_count,
+            output_device_label = media.output_device_label ?: previous?.output_device_label)
+    }
+
+
+    suspend fun AndroidV2Capture.maybeEmitTimings(call: Capture, timestamp: String) {
+        if (call.answered && "dtls_connected_ms" in call.timings) emitTimings(call, timestamp, true)
+    }
+
+
+    suspend fun AndroidV2Capture.emitTimings(call: Capture, timestamp: String, complete: Boolean) {
+        if (call.timingsSent) return
+        call.timingsSent = true
+        val json = buildJsonObject { put("complete", complete); call.timings.forEach { (field, elapsed) -> put(field, elapsed) } }
+        val payload = V2Json.codec.decodeFromJsonElement(CallTimingsPayload.serializer(), json)
+        runtime.observe(EventPayload.CallTimings(payload), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
+    }
+
+
+    suspend fun AndroidV2Capture.observePlayout(call: Capture, report: RTCStatsReport, timestamp: String) {
+        val observation = V2PlayoutDiagnostic.observe(report)
+        if (observation == call.playoutObservation) return
+        call.playoutObservation = observation
+        if (call.playoutEmissions >= PLAYOUT_OBSERVATION_CAP) {
+            if (!call.playoutCapNoticed) {
+                call.playoutCapNoticed = true
+                runtime.observe(EventPayload.Logs(LogEntry(LogEntryLevel.INFO, LogCategory.MEDIA,
+                    "playout_observation_capped", details = buildJsonObject {
+                        put("cap", PLAYOUT_OBSERVATION_CAP.toDouble())
+                        put("emitted", call.playoutEmissions.toDouble())
+                    })), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
+            }
+            return
+        }
+        call.playoutEmissions++
+        runtime.observe(EventPayload.Logs(LogEntry(LogEntryLevel.INFO, LogCategory.MEDIA,
+            "playout_stats_observation", details = observation)), timestamp, call.lease,
+            telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
+    }
+
+
+    fun AndroidV2Capture.reportPrefix(stat: com.telnyx.webrtc.lib.RTCStats, selectedPair: String?): String? = when {
+        stat.type == "candidate-pair" -> "pair".takeIf { stat.id == selectedPair }
+        stat.type == "transport" -> "tr"
+        // JS parity: media-playout rows qualify without a kind/mediaType member (the JS
+        // collector takes every media-playout row); the audio gate below would drop them.
+        stat.type == "media-playout" -> "play"
+        stat.members["kind"] != "audio" && stat.members["mediaType"] != "audio" -> null
+        else -> mapOf("media-playout" to "play", "media-source" to "src", "inbound-rtp" to "in",
+            "outbound-rtp" to "out", "remote-inbound-rtp" to "rin", "remote-outbound-rtp" to "rout")[stat.type]
+    }
+
+
+    fun AndroidV2Capture.extract(report: RTCStatsReport): V2StatsSnapshot {
+        val numbers = mutableMapOf<String, Double>()
+        var pairId: String? = null
+        val reports = report.statsMap.values
+        val selectedPair = selectedPairId(reports)
+        for (stat in reports) {
+            val prefix = reportPrefix(stat, selectedPair) ?: continue
+            if (prefix == "pair") pairId = stat.id
+            collectNumericMembers(stat, prefix, numbers)
+        }
+        return V2StatsSnapshot(numbers, pairId, pairChanges(reports))
+    }
+
+    private fun selectedPairId(reports: Collection<com.telnyx.webrtc.lib.RTCStats>): String? {
+        val byTransport = reports.firstOrNull {
+            it.type == "transport" && it.members["selectedCandidatePairId"] is String
+        }?.members?.get("selectedCandidatePairId") as? String
+        return byTransport ?: selectedPairFallbackId(reports)
+    }
+
+    private fun selectedPairFallbackId(reports: Collection<com.telnyx.webrtc.lib.RTCStats>): String? {
+        val bySelected = reports.firstOrNull { it.type == "candidate-pair" && it.members["selected"] == true }?.id
+        return bySelected ?: reports.firstOrNull {
+            it.type == "candidate-pair" && it.members["nominated"] == true && it.members["state"] == "succeeded"
+        }?.id
+    }
+
+    private fun collectNumericMembers(stat: com.telnyx.webrtc.lib.RTCStats, prefix: String,
+        numbers: MutableMap<String, Double>) {
+        stat.members.forEach { (key, value) ->
+            val number = (value as? Number)?.toDouble()
+            if (number != null && number.isFinite()) numbers["$prefix.$key"] = number
+        }
+    }
+
+    private fun pairChanges(reports: Collection<com.telnyx.webrtc.lib.RTCStats>): Double? {
+        return reports.firstOrNull { it.type == "transport" }?.members
+            ?.get("selectedCandidatePairChanges")?.let { (it as? Number)?.toDouble()?.takeIf { value -> value.isFinite() } }
+    }
+
+    }
+
+
+
+    /** Socket/login/lifecycle ingress implementations, owned by the reporting sink. */
+    private object SessionIngressOps {
+    fun AndroidV2Capture.errorImpl(error: com.telnyx.webrtc.sdk.model.TelnyxError, token: V2CaptureToken?) {
+            val timestamp = clock.wallTimestamp()
+            submit {
+                val call = token?.let { calls[it] }
+                // A stale peer must not fall back to the currently active call or SDK scope.
+                if (token != null && call == null) return@submit
+                val info = ErrorInfo(error.name, error.message, error.code.toString())
+                val coded = CodedErrorInfo(error.name, error.message, error.code.toString())
+                val payload = when (TelnyxErrorCode.values().firstOrNull { it.code == error.code }) {
+                    TelnyxErrorCode.MEDIA_MICROPHONE_PERMISSION_DENIED,
+                    TelnyxErrorCode.MEDIA_DEVICE_NOT_FOUND,
+                    TelnyxErrorCode.MEDIA_GET_USER_MEDIA_FAILED,
+                    TelnyxErrorCode.UNABLE_READ_AUDIO_INPUT_ON_DEVICE_CHANGE -> ErrorPayload.Media(coded, error.fatal)
+                    TelnyxErrorCode.SDP_CREATE_OFFER_FAILED,
+                    TelnyxErrorCode.SDP_CREATE_ANSWER_FAILED,
+                    TelnyxErrorCode.SDP_SET_LOCAL_DESCRIPTION_FAILED,
+                    TelnyxErrorCode.SDP_SET_REMOTE_DESCRIPTION_FAILED,
+                    TelnyxErrorCode.SDP_SEND_FAILED,
+                    TelnyxErrorCode.HOLD_FAILED,
+                    TelnyxErrorCode.INVALID_CALL_PARAMETERS,
+                    TelnyxErrorCode.BYE_SEND_FAILED,
+                    TelnyxErrorCode.SUBSCRIBE_FAILED,
+                    TelnyxErrorCode.PEER_CLOSED_DURING_INIT,
+                    TelnyxErrorCode.ICE_RESTART_FAILED,
+                    TelnyxErrorCode.SESSION_NOT_REATTACHED -> ErrorPayload.Call(coded, error.fatal)
+                    TelnyxErrorCode.GATEWAY_FAILED -> ErrorPayload.Gateway(info, error.fatal)
+                    TelnyxErrorCode.LOGIN_FAILED,
+                    TelnyxErrorCode.INVALID_CREDENTIALS,
+                    TelnyxErrorCode.AUTHENTICATION_REQUIRED -> ErrorPayload.Login(info, error.fatal)
+                    TelnyxErrorCode.WEBSOCKET_CONNECTION_FAILED,
+                    TelnyxErrorCode.WEBSOCKET_ERROR,
+                    TelnyxErrorCode.RECONNECTION_EXHAUSTED,
+                    TelnyxErrorCode.NETWORK_OFFLINE -> ErrorPayload.Socket(info, error.fatal)
+                    TelnyxErrorCode.UNEXPECTED_ERROR, null -> ErrorPayload.Sdk(info, error.fatal)
+                }
+                runtime.observe(EventPayload.Error(payload), timestamp, call?.lease, noActiveCall = token == null)
+            }
+    }
+
+    fun AndroidV2Capture.warningImpl(warning: com.telnyx.webrtc.sdk.model.TelnyxWarning, token: V2CaptureToken?,
+            measurement: V2WarningMeasurement?) {
+            val timestamp = clock.wallTimestamp()
+            submit {
+                val call = token?.let { calls[it] }
+                if (token != null && call == null) return@submit
+                if (call != null) {
+                    runtime.observe(EventPayload.CallWarning(CallWarningPayload(warning.code.toDouble(), warning.name,
+                        metric = measurement?.metric, value = measurement?.value, threshold = measurement?.threshold)), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
+                } else {
+                    // V2 has call_warning, not sdk_warning. Session warnings stay SDK-scoped logs.
+                    runtime.observe(EventPayload.Logs(LogEntry(LogEntryLevel.WARN,
+                        LogCategory.CONNECTION, warning.message,
+                        buildJsonObject { put("code", warning.code); put("name", warning.name) })), timestamp, noActiveCall = true)
+                }
+            }
+    }
+
+    suspend fun AndroidV2Capture.awaitDrainImpl(timeoutMs: Long): Boolean {
+            var synchronizedIngress = false
+            return awaitV2TelemetryDrain(timeoutMs) {
+                if (!synchronizedIngress) {
+                    val barrier = CompletableDeferred<Unit>()
+                    ingress.send { barrier.complete(Unit) }
+                    barrier.await()
+                    synchronizedIngress = true
+                }
+                runtime.snapshot().pendingCount
+            }
+    }
+
+    fun AndroidV2Capture.retargetImpl(requested: CallReportV2Config, guard: () -> Boolean, onApplied: () -> Unit, onRejected: (Throwable) -> Unit) {
+            retargetRejection(requested)?.let {
+                onRejected(it)
+                return
+            }
+            val delivered = ingress.trySend {
+                if (!stillCurrentOwner()) return@trySend
+                if (!guard()) {
+                    onRejected(IllegalStateException(
+                        "Call Report V2 retarget request superseded by a newer configuration"))
+                    return@trySend
+                }
+                runRetarget(requested, onApplied, onRejected)
+            }
+            if (delivered.isFailure) {
+                onRejected(IllegalStateException("Call Report V2 ingress is full; retarget request rejected"))
+            }
+    }
+
+    fun AndroidV2Capture.retargetRejection(requested: CallReportV2Config): Throwable? = when {
+            requested.enabled != effectiveConfig.enabled || requested.captureOnly != effectiveConfig.captureOnly ||
+                requested.mirrorConsole != effectiveConfig.mirrorConsole -> IllegalArgumentException(
+                "Call Report V2 retargeting only supports environment or endpoint changes; " +
+                    "the requested configuration also changes reporting mode")
+            !NATIVE_V2_RETARGET_SUPPORTED -> UnsupportedOperationException(
+                "retargetBeforeFirstCredential is unavailable in this observability runtime; " +
+                    "environment or endpoint changes require a reporting runtime with retarget capability")
+            client.callReportV2DisabledByServer.get() -> IllegalStateException(
+                "telemetry was disabled by the server; retarget refused")
+            else -> null
+        }
+
+    suspend fun AndroidV2Capture.runRetarget(requested: CallReportV2Config, onApplied: () -> Unit, onRejected: (Throwable) -> Unit) {
+            val outcome = runCatching { retargetV2Runtime(runtime, requested) }
+            when {
+                outcome.isSuccess -> if (stillCurrentOwner()) {
+                    effectiveConfig = requested
+                    onApplied()
+                }
+                outcome.exceptionOrNull() is CancellationException -> {
+                    coroutineContext.ensureActive()
+                    onRejected(outcome.exceptionOrNull() ?: return)
+                }
+                else -> {
+                    val failure = outcome.exceptionOrNull() ?: return
+                    onRejected(failure)
+                }
+            }
+        }
+
+    fun AndroidV2Capture.creationFinishedImpl(durationMs: Long) {
+            val timestamp = clock.wallTimestamp()
+            submit { runtime.observe(EventPayload.SdkCreated(SdkCreatedPayload(durationMs.coerceAtLeast(0).toDouble(),
+                listOf(client.callReportV2InstanceId),
+                extra = startupExtra())), timestamp, noActiveCall = true) }
+    }
+
+    fun AndroidV2Capture.creationFailedImpl(errorName: String) {
+            val timestamp = clock.wallTimestamp()
+            submit {
+                try { runtime.observe(EventPayload.SdkCreationFailed(SdkCreationFailedPayload(
+                    CodedErrorInfo(errorName.take(MAX_PROVIDER_ID_LENGTH), "Native SDK initialization failed", "SDK_INITIALIZATION_FAILED"))), timestamp, noActiveCall = true) }
+                finally { try { runtime.shutdown() } finally { scope.cancel() } }
+            }
+            ingressStopped.set(true)
+            if (client.callReportV2 === sink) client.callReportV2 = null
+            detachLifecycle()
+            ingress.close()
+    }
+
+    fun AndroidV2Capture.devicesImpl(devices: List<V2AudioDevice>) {
+            val timestamp = clock.wallTimestamp()
+            submit {
+                val next = devices.distinctBy { it.id }.take(MAX_DEVICE_COUNT)
+                fun listed(device: V2AudioDevice) = ListedDevice(device.id, device.label,
+                    if (device.input) DeviceKind.AUDIOINPUT else DeviceKind.AUDIOOUTPUT)
+                val before = deviceInventory.orEmpty().associateBy { it.id }
+                val after = next.associateBy { it.id }
+                if (before == after && deviceInventory != null) return@submit
+                runtime.observe(EventPayload.DeviceListChanged(DeviceListChangedPayload(next.map(::listed),
+                    next.filter { it.id !in before }.map(::listed), deviceInventory.orEmpty().filter { it.id !in after }.map(::listed))),
+                    timestamp, noActiveCall = true)
+                deviceInventory = next
+                // t029: an inventory change re-measures both device-kind counts for every live
+                // call even when the selected output did not change. A previously unknown
+                // inventory (call count null) becomes measured here; the counts are the same
+                // OS inventory for all of this client's calls, never a per-call guess.
+                val measuredInput = next.count { it.input }.toDouble()
+                val measuredOutput = next.count { !it.input }.toDouble()
+                calls.values.forEach { call ->
+                    call.measuredInputDeviceCount = measuredInput
+                    call.measuredOutputDeviceCount = measuredOutput
+                }
+            }
+    }
+
+    fun AndroidV2Capture.outputDeviceImpl(device: V2AudioDevice) {
+            val timestamp = clock.wallTimestamp()
+            submit {
+                if (outputDevice == device) return@submit
+                outputDevice = device
+                val measuredOutputCount = deviceCount { !it.input }
+                calls.values.forEach { call -> call.measuredOutputDeviceCount = measuredOutputCount ?: call.measuredOutputDeviceCount }
+                runtime.observe(EventPayload.OutputDeviceChanged(DeviceChangedPayload(DeviceInfo(device.id, device.label),
+                    device_count = measuredOutputCount)), timestamp, noActiveCall = true)
+                // AudioManager communication output is shared by this client's concurrent calls.
+                calls.values.forEach { call -> runtime.observe(EventPayload.CallMediaChanged(CallMediaChangedPayload(
+                    listOf(MediaChange.OUTPUT_DEVICE), output_device_label = device.label,
+                    output_device_count = measuredOutputCount)), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId) }
+            }
+    }
+
+    fun AndroidV2Capture.socketFailedImpl(message: String, willRetry: Boolean) {
+            val timestamp = clock.wallTimestamp()
+            submit {
+                if (attemptOpened || attemptFailed) return@submit
+                attemptFailed = true
+                runtime.observe(EventPayload.SocketFailed(SocketFailedPayload(
+                CodedErrorInfo("SocketError", message.take(MAX_DETAIL_LENGTH), "WEBSOCKET_CONNECTION_FAILED"), attempt = socketAttempts,
+                will_retry = willRetry)), timestamp, noActiveCall = true) }
+    }
+
+    fun AndroidV2Capture.gatewayCheckStartedImpl(id: String) {
+            val timestamp = clock.wallTimestamp(); val began = clock.monotonicMs()
+            submit {
+                if (id in gatewayChecks || gatewayChecks.size >= MAX_GATEWAY_CHECKS) return@submit
+                val check = GatewayCheck(++gatewayCheckCount, began); gatewayChecks[id] = check
+                runtime.observe(EventPayload.GatewayCheckStarted(GatewayCheckStartedPayload(check.number)), timestamp, noActiveCall = true)
+                scope.launch {
+                    delay(GATEWAY_CHECK_TIMEOUT_MS)
+                    submit expire@ {
+                        val expired = gatewayChecks.remove(id) ?: return@expire
+                        runtime.observe(EventPayload.GatewayCheckFailed(GatewayCheckFailedPayload(expired.number,
+                            ErrorInfo("GatewayCheckError", "Gateway check timed out"), client.socketFailureWillRetry())),
+                            clock.wallTimestamp(), noActiveCall = true)
+                    }
+                }
+            }
+    }
+
+    fun AndroidV2Capture.gatewayCheckResultImpl(id: String, state: String) {
+            val timestamp = clock.wallTimestamp(); val observedAt = clock.monotonicMs()
+            submit {
+                val check = gatewayChecks.remove(id) ?: return@submit
+                val mapped = GatewayState.values().firstOrNull { it.name == state } ?: GatewayState.UNKNOWN
+                runtime.observe(EventPayload.GatewayCheckSucceeded(GatewayCheckSucceededPayload(check.number, mapped, state,
+                    (observedAt - check.began).coerceAtLeast(0).toDouble())), timestamp, noActiveCall = true)
+            }
+    }
+
+    fun AndroidV2Capture.gatewayCheckFailedImpl(id: String, message: String, willRetry: Boolean) {
+            val timestamp = clock.wallTimestamp()
+            submit {
+                val check = gatewayChecks.remove(id) ?: return@submit
+                runtime.observe(EventPayload.GatewayCheckFailed(GatewayCheckFailedPayload(check.number,
+                    ErrorInfo("GatewayCheckError", message.take(MAX_DETAIL_LENGTH)), willRetry)), timestamp, noActiveCall = true)
+            }
+    }
+
+    fun AndroidV2Capture.networkImpl(type: String, online: Boolean) {
+            val timestamp = clock.wallTimestamp()
+            submit {
+                val mapped = NetworkChangedPayloadNetworkType.values().firstOrNull { it.name == type } ?: NetworkChangedPayloadNetworkType.UNKNOWN
+                val current = mapped to online
+                if (current == previousNetwork) return@submit
+                runtime.observe(EventPayload.NetworkChanged(NetworkChangedPayload(previousNetwork == null, mapped, online)), timestamp, noActiveCall = true)
+                previousNetwork = current
+            }
+    }
+
+    fun AndroidV2Capture.authenticateImpl(type: String, identity: String?, secret: String?) {
             anonymousUpload = type == "anonymous"
             val timestamp = clock.wallTimestamp(); val observedAt = clock.monotonicMs()
             submit {
-                login = when { type == "token" -> LoginType.TOKEN; type == "anonymous" -> LoginType.ANONYMOUS; identity?.startsWith("gencred") == true -> LoginType.GENCRED; else -> LoginType.SIP_CREDENTIALS }
-                loginMethod = when (login) {
-                    LoginType.TOKEN -> LoginMethod.Token()
-                    LoginType.ANONYMOUS -> LoginMethod.Anonymous(secret ?: "unknown", identity ?: "unknown")
-                    LoginType.GENCRED -> LoginMethod.Gencred(identity ?: "")
-                    else -> LoginMethod.SipCredentials(identity ?: "")
-                }
+                login = resolveLoginType(type, identity)
+                loginMethod = resolveLoginMethod(login, identity, secret)
                 loginRpcId = null
                 loginAt = observedAt; loginSucceededAt = null; loginAttempts++
                 if (loginAttempts == 1.0) loginChainAt = observedAt
-                // t027: a reconnect login preserves this connection's generation and
-                // this instance's voice_sdk_id (both client-owned; the next
-                // CLIENT_READY re-confirms them). The server-issued session id is
-                // cleared until the gateway re-registers, so metric samples stay
-                // refused until the session is actually confirmed again.
-                if (reconnect && login != LoginType.ANONYMOUS) {
-                    runtime.updateSignalingContext(lastSignaledGeneration, lastSignaledVoiceSdkId, null, login)
-                } else {
-                    runtime.updateSignalingContext(null, null, null, login)
-                }
-                // Anonymous transitions clear prior account credentials before any new frames.
-                val credentials = when (login) {
-                    LoginType.ANONYMOUS -> null
-                    LoginType.TOKEN -> buildJsonObject { put("login_token", secret ?: "") }
-                    else -> buildJsonObject { put("login", identity ?: ""); put("passwd", secret ?: "") }
-                }
-                runtime.configure(credentials)
+                updateSignalingContextForLogin()
+                runtime.configure(credentialsFor(login, identity, secret))
                 runtime.resumeTelemetry()
                 // t027: canonical resume_session_id is the sessid asked to resume — the
                 // reconnect login re-sends the prior server session; a first login has
@@ -978,12 +992,48 @@ class AndroidV2Capture(private val client: TelnyxClient,
                 runtime.observe(EventPayload.LoginStarted(LoginStartedPayload(loginMethod, reconnect,
                     resume_session_id = if (reconnect) client.sessid.takeIf { it.isNotBlank() } else null)), timestamp, noActiveCall = true)
             }
+    }
+
+    private fun resolveLoginType(type: String, identity: String?): LoginType = when {
+        type == "token" -> LoginType.TOKEN
+        type == "anonymous" -> LoginType.ANONYMOUS
+        identity?.startsWith("gencred") == true -> LoginType.GENCRED
+        else -> LoginType.SIP_CREDENTIALS
+    }
+
+    private fun resolveLoginMethod(login: LoginType, identity: String?, secret: String?): LoginMethod = when (login) {
+        LoginType.TOKEN -> LoginMethod.Token()
+        LoginType.ANONYMOUS -> LoginMethod.Anonymous(secret ?: "unknown", identity ?: "unknown")
+        LoginType.GENCRED -> LoginMethod.Gencred(identity ?: "")
+        else -> LoginMethod.SipCredentials(identity ?: "")
+    }
+
+    // t027: a reconnect login preserves this connection's generation and
+    // this instance's voice_sdk_id (both client-owned; the next
+    // CLIENT_READY re-confirms them). The server-issued session id is
+    // cleared until the gateway re-registers, so metric samples stay
+    // refused until the session is actually confirmed again.
+    private suspend fun AndroidV2Capture.updateSignalingContextForLogin() {
+        if (reconnect && login != LoginType.ANONYMOUS) {
+            runtime.updateSignalingContext(lastSignaledGeneration, lastSignaledVoiceSdkId, null, login)
+        } else {
+            runtime.updateSignalingContext(null, null, null, login)
         }
-        override fun connectChainStarted() {
+    }
+
+    // Anonymous transitions clear prior account credentials before any new frames.
+    private fun credentialsFor(login: LoginType, identity: String?, secret: String?): JsonObject? = when (login) {
+        LoginType.ANONYMOUS -> null
+        LoginType.TOKEN -> buildJsonObject { put("login_token", secret ?: "") }
+        else -> buildJsonObject { put("login", identity ?: ""); put("passwd", secret ?: "") }
+    }
+
+    fun AndroidV2Capture.connectChainStartedImpl() {
             val timestamp = clock.wallTimestamp(); val observedAt = clock.monotonicMs()
             submit { ensureChain(observedAt) }
-        }
-        override fun socketStarting(url: String, region: String?, resumeVoiceSdkId: String?) {
+    }
+
+    fun AndroidV2Capture.socketStartingImpl(url: String, region: String?, resumeVoiceSdkId: String?) {
             val timestamp = clock.wallTimestamp(); val observedAt = clock.monotonicMs()
             submit {
                 ensureChain(observedAt)
@@ -997,8 +1047,9 @@ class AndroidV2Capture(private val client: TelnyxClient,
                     use_canary_server = false,
                     skip_last_voice_sdk_id = false, skip_trailing = false, is_reconnect = reconnect)), timestamp, noActiveCall = true)
             }
-        }
-        override fun socketOpened(url: String, finalUrl: String, region: String?, resumeVoiceSdkId: String?) {
+    }
+
+    fun AndroidV2Capture.socketOpenedImpl(url: String, finalUrl: String, region: String?, resumeVoiceSdkId: String?) {
             val timestamp = clock.wallTimestamp(); val observedAt = clock.monotonicMs()
             submit {
                 openedAt = observedAt; connectedOnce = true; socketClosed = false; attemptOpened = true
@@ -1012,8 +1063,9 @@ class AndroidV2Capture(private val client: TelnyxClient,
                     skip_last_voice_sdk_id = false, skip_trailing = false,
                     connect_duration_ms = (observedAt - (socketAt ?: observedAt)).toDouble())), timestamp, noActiveCall = true)
             }
-        }
-        override fun socketClosed(code: Int?, reason: String?, failed: Boolean, byClient: Boolean, willReconnect: Boolean?) {
+    }
+
+    fun AndroidV2Capture.socketClosedImpl(code: Int?, reason: String?, failed: Boolean, byClient: Boolean, willReconnect: Boolean?) {
             val timestamp = clock.wallTimestamp(); val observedAt = clock.monotonicMs()
             submit {
                 if (socketClosed) return@submit
@@ -1024,16 +1076,19 @@ class AndroidV2Capture(private val client: TelnyxClient,
                     (observedAt - (openedAt ?: observedAt)).toDouble(),
                     will_reconnect = willReconnect)), timestamp, noActiveCall = true)
             }
-        }
-        override fun signalingWriteStarted(text: String) {
+    }
+
+    fun AndroidV2Capture.signalingWriteStartedImpl(text: String) {
             val id = loginRequestId(text) ?: return
             submit { loginRpcId = id }
-        }
-        override fun signalingWriteRejected(text: String) {
+    }
+
+    fun AndroidV2Capture.signalingWriteRejectedImpl(text: String) {
             val id = loginRequestId(text) ?: return
             submit { if (loginRpcId == id) loginRpcId = null }
-        }
-        override fun signalingFrame(text: String, outbound: Boolean) {
+    }
+
+    fun AndroidV2Capture.signalingFrameImpl(text: String, outbound: Boolean) {
             val timestamp = clock.wallTimestamp(); val observedAt = clock.monotonicMs()
             if (text.toByteArray(Charsets.UTF_8).size > MAX_SIGNALING_BYTES) {
                 dropped.incrementAndGet()
@@ -1044,9 +1099,7 @@ class AndroidV2Capture(private val client: TelnyxClient,
                     val result = raw["result"] as? JsonObject
                     // Authentication and gateway registration are separate boundaries.
                     // Only the response to the accepted current login RPC proves auth.
-                    if (!outbound && id != null && id == loginRpcId &&
-                        (result?.get("message") as? JsonPrimitive)?.contentOrNull == "logged in" &&
-                        !raw.containsKey("error") && loginSucceededAt == null) {
+                    if (isLoginSuccessResponse(outbound, id, raw, result)) {
                         loginRpcId = null
                         loginSucceededAt = observedAt
                         runtime.observe(EventPayload.LoginSucceeded(LoginSucceededPayload(loginMethod, reconnect,
@@ -1054,7 +1107,7 @@ class AndroidV2Capture(private val client: TelnyxClient,
                             // JS parity: the server's whole login result goes under extra.
                             extra = buildJsonObject {
                                 put("attempt", loginAttempts)
-                                if (result.isNotEmpty()) put("server_result", result)
+                                if (result != null && result.isNotEmpty()) put("server_result", result)
                             })), timestamp, noActiveCall = true)
                     }
                     // JS parity: client_ready reports the REGED answer's params.
@@ -1066,14 +1119,29 @@ class AndroidV2Capture(private val client: TelnyxClient,
                     runtime.observe(EventPayload.SignalingMessage(SignalingMessagePayload(
                     if (outbound) SignalingMessagePayloadDirection.SENT else SignalingMessagePayloadDirection.RECEIVED, raw)), timestamp) }
             }
-        }
-        override fun log(level: String, message: String) {
+    }
+
+    fun AndroidV2Capture.isLoginSuccessResponse(outbound: Boolean, id: String?, raw: JsonObject, result: JsonObject?): Boolean =
+        isCurrentLoginAttempt(outbound, id) && isAcceptedLoginResult(raw, result)
+
+
+    fun AndroidV2Capture.isCurrentLoginAttempt(outbound: Boolean, id: String?): Boolean =
+        !outbound && id != null && id == loginRpcId
+
+
+    fun AndroidV2Capture.isAcceptedLoginResult(raw: JsonObject, result: JsonObject?): Boolean =
+        (result?.get("message") as? JsonPrimitive)?.contentOrNull == "logged in" &&
+            !raw.containsKey("error") && loginSucceededAt == null
+
+
+    fun AndroidV2Capture.logImpl(level: String, message: String) {
             val timestamp = clock.wallTimestamp()
             if (message.toByteArray(Charsets.UTF_8).size > MAX_SIGNALING_BYTES) { dropped.incrementAndGet(); return }
             val parsed = LogEntryLevel.values().firstOrNull { it.name.equals(level, ignoreCase = true) } ?: return
             submit { runtime.observe(EventPayload.Logs(LogEntry(parsed, LogCategory.GENERAL, message)), timestamp, noActiveCall = true) }
-        }
-        override fun rpcFailed(id: String?, code: Int?, message: String, willRetry: Boolean) {
+    }
+
+    fun AndroidV2Capture.rpcFailedImpl(id: String?, code: Int?, message: String, willRetry: Boolean) {
             val timestamp = clock.wallTimestamp()
             submit {
                 if (id == null || id != loginRpcId) return@submit
@@ -1082,17 +1150,9 @@ class AndroidV2Capture(private val client: TelnyxClient,
                     CodedErrorInfo("LoginError", message.take(MAX_SIGNALING_BYTES), "LOGIN_FAILED", server_code = code?.toString()),
                     will_retry = willRetry)), timestamp, noActiveCall = true)
             }
-        }
-        override fun iceConnectionState(token: V2CaptureToken, state: String) {
-            val timestamp = clock.wallTimestamp()
-            val parsed = CallMediaChangedPayloadIceState.values().firstOrNull { it.name.equals(state, ignoreCase = true) } ?: return
-            submit {
-                val call = calls[token] ?: return@submit
-                runtime.observe(EventPayload.CallMediaChanged(CallMediaChangedPayload(
-                    changed = listOf(MediaChange.ICE_STATE), ice_state = parsed)), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
-            }
-        }
-        override fun appState(background: Boolean) {
+    }
+
+    fun AndroidV2Capture.appStateImpl(background: Boolean) {
             val timestamp = clock.wallTimestamp()
             submit {
                 val next = if (background) AppState.BACKGROUND else AppState.FOREGROUND
@@ -1101,82 +1161,74 @@ class AndroidV2Capture(private val client: TelnyxClient,
                     appState = next
                 }
             }
-        }
-        override fun ready() {
+    }
+
+    fun AndroidV2Capture.readyImpl() {
             val timestamp = clock.wallTimestamp(); val observedAt = clock.monotonicMs()
-            submit {
-                // JS parity: readiness is only reported for a matching successful
-                // login; duplicates for the same attempt are suppressed.
-                if (loginAt == null || loginSucceededAt == null || readyAttempt == loginAttempts) return@submit
-                readyAttempt = loginAttempts
-                val loginStart = loginChainAt ?: loginAt
-                val elapsed = loginSucceededAt?.let { (it - (loginStart ?: it)).coerceAtLeast(0).toDouble() }
-                val params = readyParams; readyParams = null
-                val readyExtra = params?.let { p ->
-                    buildJsonObject {
-                        (p["call_report_id"] as? JsonPrimitive)?.contentOrNull?.let { put("call_report_id", it) }
-                        (p["state"] as? JsonPrimitive)?.contentOrNull?.let { put("gateway_state", it) }
-                        if (p.isNotEmpty()) put("server_result", p)
-                    }.takeIf { it.isNotEmpty() }
-                }
-                runtime.observe(EventPayload.ClientReady(ClientReadyPayload(reconnect, null, false, null,
-                    calls.values.map { it.lease.callId }, extra = readyExtra)), timestamp, noActiveCall = true)
-                runtime.observe(EventPayload.SessionTimings(SessionTimingsPayload(reconnect,
-                    (observedAt - client.callReportV2CreatedAtMs).toDouble(),
-                    chainStartedAt?.let { (observedAt - it).toDouble() } ?: (observedAt - (socketAt ?: observedAt)).toDouble(),
-                    app_wait_ms = if (!firstTimingsEmitted) appWaitMs else null,
-                    socket_connect_ms = openedAt?.let { opened ->
-                        (firstSocketStartedAt ?: socketAt)?.let { (opened - it).toDouble() } },
-                    login_ms = elapsed,
-                    login_to_ready_ms = loginSucceededAt?.let { (observedAt - it).coerceAtLeast(0).toDouble() },
-                    socket_attempts = socketAttempts, login_attempts = loginAttempts)), timestamp, noActiveCall = true)
-                firstTimingsEmitted = true
-                chainStartedAt = null
-            }
-        }
-        override fun gateway(state: String) {
+            submit { reportReadiness(observedAt, timestamp) }
+    }
+
+    // JS parity: readiness is only reported for a matching successful
+    // login; duplicates for the same attempt are suppressed.
+    private suspend fun AndroidV2Capture.reportReadiness(observedAt: Long, timestamp: String) {
+        if (loginAt == null || loginSucceededAt == null || readyAttempt == loginAttempts) return
+        readyAttempt = loginAttempts
+        val params = readyParams; readyParams = null
+        val readyExtra = readyExtraFrom(params)
+        observeClientReady(timestamp, readyExtra)
+        observeSessionTimings(observedAt, timestamp, readyElapsed())
+        firstTimingsEmitted = true
+        chainStartedAt = null
+    }
+
+    private fun readyExtraFrom(params: JsonObject?): JsonObject? {
+        val p = params ?: return null
+        return buildJsonObject {
+            (p["call_report_id"] as? JsonPrimitive)?.contentOrNull?.let { put("call_report_id", it) }
+            (p["state"] as? JsonPrimitive)?.contentOrNull?.let { put("gateway_state", it) }
+            if (p.isNotEmpty()) put("server_result", p)
+        }.takeIf { it.isNotEmpty() }
+    }
+
+    private suspend fun AndroidV2Capture.observeClientReady(timestamp: String, readyExtra: JsonObject?) {
+        runtime.observe(EventPayload.ClientReady(ClientReadyPayload(reconnect, null, false, null,
+            calls.values.map { it.lease.callId }, extra = readyExtra)), timestamp, noActiveCall = true)
+    }
+
+    private fun AndroidV2Capture.readyElapsed(): Double? =
+        loginSucceededAt?.let { it - (loginChainAt ?: loginAt ?: it) }?.coerceAtLeast(0)?.toDouble()
+
+    private suspend fun AndroidV2Capture.observeSessionTimings(observedAt: Long, timestamp: String, elapsed: Double?) {
+        runtime.observe(EventPayload.SessionTimings(SessionTimingsPayload(reconnect,
+            (observedAt - client.callReportV2CreatedAtMs).toDouble(),
+            chainStartedAt?.let { (observedAt - it).toDouble() } ?: (observedAt - (socketAt ?: observedAt)).toDouble(),
+            app_wait_ms = if (!firstTimingsEmitted) appWaitMs else null,
+            socket_connect_ms = openedAt?.let { opened ->
+                (firstSocketStartedAt ?: socketAt)?.let { (opened - it).toDouble() } },
+            login_ms = elapsed,
+            login_to_ready_ms = loginSucceededAt?.let { (observedAt - it).coerceAtLeast(0).toDouble() },
+            socket_attempts = socketAttempts, login_attempts = loginAttempts)), timestamp, noActiveCall = true)
+    }
+
+    fun AndroidV2Capture.gatewayImpl(state: String) {
             val timestamp = clock.wallTimestamp()
             submit {
                 val mapped = GatewayState.values().firstOrNull { it.name == state } ?: GatewayState.UNKNOWN
                 runtime.observe(EventPayload.GatewayState(GatewayStatePayload(mapped, state, previousGateway)), timestamp, noActiveCall = true)
                 previousGateway = mapped
             }
-        }
-        override fun timing(token: V2CaptureToken, field: String) {
-            val timestamp = clock.wallTimestamp(); val observedAt = clock.monotonicMs()
-            submit {
-                val call = calls[token] ?: return@submit
-                call.timings.putIfAbsent(field, (observedAt - call.began).toDouble())
-                maybeEmitTimings(call, timestamp)
-            }
-        }
-        override fun suspendTelemetry() = submit { runtime.suspendTelemetry() }
-        override fun resumeTelemetry() = submit { runtime.resumeTelemetry() }
-        override fun suspendTelemetryIf(stillDisconnected: () -> Boolean) = submit {
-            if (stillDisconnected()) runtime.suspendTelemetry()
-        }
-        override fun isActive(): Boolean = scope.isActive
-        override fun dispose() {
+    }
+
+    fun AndroidV2Capture.disposeImpl() {
             ingressStopped.set(true)
-            if (client.callReportV2 === this) client.callReportV2 = null
+            if (client.callReportV2 === sink) client.callReportV2 = null
             detachLifecycle()
             ingress.cancel()
             // Immediate revocation: do not drain already queued old-account observations.
             scope.cancel()
-        }
-        override fun loginType(type: String) = submit {
-            login = when (type) { "token" -> LoginType.TOKEN; "anonymous" -> LoginType.ANONYMOUS; else -> LoginType.SIP_CREDENTIALS }
-            runtime.updateSignalingContext(null, null, null, login)
-        }
-        override fun signaling(generation: Long, voiceSdkId: String?, sessionId: String?) = submit {
-            if (generation > 0) lastSignaledGeneration = generation
-            voiceSdkId?.takeIf { it.isNotBlank() }?.let { lastSignaledVoiceSdkId = it }
-            runtime.updateSignalingContext(generation.takeIf { it > 0 }, voiceSdkId,
-                sessionId?.takeIf { it.isNotBlank() }, login)
-        }
-        /** JS parity (session.ts _ensureChain): a chain starts once, before the first
-         * socket attempt; retries before ready() extend the SAME chain. */
-        private fun ensureChain(observedAt: Long) {
+    }
+
+    fun AndroidV2Capture.ensureChain(observedAt: Long) {
             if (chainStartedAt != null) return
             socketAttempts = 0.0
             loginAttempts = 0.0
@@ -1192,49 +1244,569 @@ class AndroidV2Capture(private val client: TelnyxClient,
                 appWaitMs = (observedAt - client.callReportV2CreatedAtMs).coerceAtLeast(0).toDouble()
             }
         }
-        override fun peerClosing(token: V2CaptureToken, report: RTCStatsReport?) {
-            val closedAt = clock.monotonicMs()
-            val timestamp = clock.wallTimestamp()
-            val finalSnapshot = report?.let { extract(it) }
-            submit {
-            val call = calls[token] ?: return@submit
-            // Reconnection disposes a Peer without ending the Call. Reset only the stats baseline.
-            if (call.terminal == null) {
-                runtime.peerReplaced(call.lease)
-                call.iceGeneration++; call.remoteIceGeneration++
-                call.localUfrag = null; call.remoteUfrag = null; call.candidates.clear()
-                call.gatheringStartedAt = null; call.remoteDescriptionAt = null
-                call.media = null; call.mediaPairId = null; call.peerMedia = null
-                call.playoutObservation = null
-                return@submit
-            }
-            calls.remove(token)
-            if (finalSnapshot != null) {
-                if (runtime.sampleStatsRecordedAt(call.lease, finalSnapshot,
-                    (call.lastSample?.let { closedAt - it } ?: SAMPLE_INTERVAL_MS).coerceAtLeast(1).toDouble(), timestamp)) call.samples++
-            }
-            val totals = runtime.callTotals(call.lease) ?: return@submit
-            val termination = (call.terminal as? NativeCallState.DONE)?.reason
-            val reason = when {
-                call.terminal is NativeCallState.DROPPED -> CallEndReason.NETWORK_LOST
-                call.terminal is NativeCallState.ERROR -> CallEndReason.FAILED
-                call.localEnd == true && call.answered -> CallEndReason.LOCAL_HANGUP
-                call.localEnd == true -> if (call.inbound) CallEndReason.REJECTED else CallEndReason.CANCELLED
-                call.localEnd == false && call.answered -> CallEndReason.REMOTE_HANGUP
-                call.localEnd == false && (termination?.cause in listOf("USER_BUSY", "CALL_REJECTED_BUSY") || termination?.sipCode in BUSY_SIP_CODES) -> CallEndReason.BUSY
-                call.localEnd == false && (termination?.cause in listOf("NO_ANSWER", "NO_USER_RESPONSE", "ORIGINATOR_CANCEL_TIMEOUT") || termination?.sipCode in NO_ANSWER_SIP_CODES) -> CallEndReason.NO_ANSWER
-                call.localEnd == false -> CallEndReason.REMOTE_HANGUP
-                else -> CallEndReason.UNKNOWN
-            }
-            emitTimings(call, timestamp, complete = false)
-            runtime.observe(EventPayload.CallEnded(CallEndedPayload(reason, cause = termination?.cause,
-                cause_code = termination?.causeCode?.toDouble(), sip_code = termination?.sipCode?.toDouble(), sip_reason = termination?.sipReason, last_state = call.state,
-                answered = call.answered, duration_ms = (closedAt - call.began).toDouble(),
-                talk_ms = call.answeredAt?.let { (closedAt - it).toDouble() }, metrics_samples = call.samples.toDouble(), totals = totals.toCallTotals(),
-                extra = buildJsonObject { put("final_stats_source", if (finalSnapshot != null) "before_peer_disposal" else "last_observed_snapshot_timeout") })), timestamp, lease = call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
+
+    fun AndroidV2Capture.loginRequestId(text: String): String? {
+        if (text.toByteArray(Charsets.UTF_8).size > MAX_SIGNALING_BYTES) return null
+        val raw = try { Json.parseToJsonElement(text) as? JsonObject } catch (_: Exception) { null }
+        val method = (raw?.get("method") as? JsonPrimitive)?.contentOrNull
+        return if (method in listOf("login", "telnyx_rtc.login", "anonymous_login", "telnyx_rtc.anonymous_login"))
+            (raw?.get("id") as? JsonPrimitive)?.contentOrNull else null
+    }
+    }
+    /** Push/native-push observation and pending-push-lease ingress implementations. */
+    private object PushIngressOps {
+
+    fun AndroidV2Capture.missedEndReason(terminated: com.telnyx.webrtc.sdk.model.CallTerminationReason?): CallEndReason =
+        when {
+            isMissedBusyTermination(terminated) -> CallEndReason.BUSY
+            isMissedRejectedTermination(terminated) -> CallEndReason.REJECTED
+            isMissedNoAnswerTermination(terminated) -> CallEndReason.NO_ANSWER
+            isMissedRemoteCancel(terminated) || isMissedNormalClearing(terminated) -> CallEndReason.REMOTE_HANGUP
+            (terminated?.sipCode ?: 0) >= MISSED_FAILED_SIP_CODE_MIN -> CallEndReason.FAILED
+            else -> CallEndReason.CANCELLED
         }
+
+    fun AndroidV2Capture.isMissedBusyTermination(terminated: com.telnyx.webrtc.sdk.model.CallTerminationReason?) =
+        terminated?.cause?.uppercase(Locale.ROOT) == "USER_BUSY" || terminated?.causeCode == CAUSE_CODE_USER_BUSY ||
+            terminated?.sipCode in BUSY_SIP_CODES
+
+    fun AndroidV2Capture.isMissedRejectedTermination(terminated: com.telnyx.webrtc.sdk.model.CallTerminationReason?) =
+        terminated?.cause?.uppercase(Locale.ROOT) == "CALL_REJECTED" ||
+            terminated?.causeCode == CAUSE_CODE_CALL_REJECTED || terminated?.sipCode == SIP_CODE_CALL_REJECTED
+
+    fun AndroidV2Capture.isMissedNoAnswerTermination(terminated: com.telnyx.webrtc.sdk.model.CallTerminationReason?) =
+        terminated?.cause?.uppercase(Locale.ROOT) in listOf("NO_USER_RESPONSE", "NO_ANSWER") ||
+            terminated?.causeCode in listOf(CAUSE_CODE_NO_USER_RESPONSE, CAUSE_CODE_NO_ANSWER) ||
+            terminated?.sipCode in NO_ANSWER_SIP_CODES
+
+    fun AndroidV2Capture.isMissedRemoteCancel(terminated: com.telnyx.webrtc.sdk.model.CallTerminationReason?) =
+        terminated?.cause?.uppercase(Locale.ROOT) == "ORIGINATOR_CANCEL" ||
+            terminated?.causeCode == CAUSE_CODE_ORIGINATOR_CANCEL ||
+            terminated?.sipCode == CAUSE_CODE_ORIGINATOR_CANCEL
+
+    fun AndroidV2Capture.isMissedNormalClearing(terminated: com.telnyx.webrtc.sdk.model.CallTerminationReason?) =
+        terminated?.cause?.uppercase(Locale.ROOT) == "NORMAL_CLEARING" ||
+            terminated?.causeCode == CAUSE_CODE_NORMAL_CLEARING
+
+    fun AndroidV2Capture.newObservationId(): String = java.util.UUID.randomUUID().toString()
+
+    fun AndroidV2Capture.measuredStageDuration(observation: CallReportV2NativePushObservation, occurredAtMs: Long): Double? =
+        when (observation) {
+            is CallReportV2NativePushObservation.PushNotification ->
+                pushProcessingDuration(observation.stage, observation.push?.pushId, occurredAtMs)
+            is CallReportV2NativePushObservation.PushAttachment ->
+                pushAttachmentDuration(observation.stage, observation.attemptId, occurredAtMs)
+            else -> null
+        }
+
+    fun AndroidV2Capture.pushProcessingDuration(stage: String?, pushId: String?, occurredAtMs: Long): Double? =
+        when (stage) {
+            CallReportV2NativePushObservation.STAGE_PROCESSING_STARTED -> {
+                pushProcessingBeganAt = if (pushId != null) Pair(pushId, occurredAtMs) else null
+                null
+            }
+            CallReportV2NativePushObservation.STAGE_PROCESSING_RESULT -> {
+                val began = pushProcessingBeganAt
+                    ?.takeIf { pushId != null && it.first == pushId }?.second
+                pushProcessingBeganAt = null
+                began?.let { (occurredAtMs - it).coerceAtLeast(0).toDouble() }
+            }
+            else -> null
+        }
+
+    fun AndroidV2Capture.pushAttachmentDuration(stage: String?, attemptId: String?, occurredAtMs: Long): Double? =
+        when (stage) {
+            CallReportV2NativePushObservation.ATTACHMENT_STARTED -> attemptId?.let { attach ->
+                attachBeganAt[attach] = occurredAtMs
+                if (attachBeganAt.size > MAX_PENDING_ATTACH_BEGINS) attachBeganAt.remove(attachBeganAt.keys.first())
+                null
+            }
+            CallReportV2NativePushObservation.ATTACHMENT_RESULT ->
+                attemptId?.let { attach -> attachBeganAt.remove(attach) }
+                    ?.let { (occurredAtMs - it).coerceAtLeast(0).toDouble() }
+            else -> null
+        }
+
+    fun AndroidV2Capture.formatOccurrence(epochMs: Long): String = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
+        timeZone = TimeZone.getTimeZone("UTC")
+    }.format(Date(epochMs))
+
+    fun AndroidV2Capture.pushObservationImpl(observation: CallReportV2NativePushObservation, token: V2CaptureToken?, occurrenceEpochMs: Long?) {
+            if (!NATIVE_V2_TYPED_PUSH_SUPPORTED) {
+                reportTypedPushUnavailable()
+                return
+            }
+            // Occurrence identity is captured on the reporting boundary, before any async hop:
+            // the fact snapshot is immutable and staging state is owned by the serialized worker.
+            val occurredAtMs = clock.monotonicMs()
+            val occurredAt = occurrenceEpochMs?.let { formatOccurrence(it) } ?: clock.wallTimestamp()
+            val stateResolved = resolveFallbackAppState(observation, occurrenceEpochMs)
+            val resolved = withCompletedPushContext(stateResolved)
+            if (resolved.correlatedProvider == "fcm") client.observePushProviderFcm()
+            val family = resolved.wireFamily()
+            val snapshot = try {
+                resolved.wirePayload { newObservationId() }
+            } catch (_: kotlinx.serialization.SerializationException) {
+                return
+            }
+            submit {
+                observeResolvedPush(resolved, family, snapshot, token, occurrenceEpochMs, occurredAtMs, occurredAt)
+            }
+    }
+
+    private fun AndroidV2Capture.reportTypedPushUnavailable() {
+        // Occurrence of the capability note itself, before any async hop.
+        val unavailableAt = clock.wallTimestamp()
+        submit {
+            if (typedNativePushUnavailableReported) return@submit
+            typedNativePushUnavailableReported = true
+            runtime.observe(EventPayload.Logs(LogEntry(LogEntryLevel.INFO, LogCategory.GENERAL,
+                "native_push_typed_unavailable", buildJsonObject {
+                    put("source", "android_sdk")
+                    put("message", "typed native push telemetry is unavailable in this observability runtime")
+                })), unavailableAt, noActiveCall = true)
         }
     }
+
+    private fun AndroidV2Capture.resolveFallbackAppState(observation: CallReportV2NativePushObservation, occurrenceEpochMs: Long?): CallReportV2NativePushObservation {
+        if (occurrenceEpochMs != null) return observation
+        return observation.withFallbackAppState(when (appState) {
+            AppState.BACKGROUND -> APP_STATE_BACKGROUND
+            AppState.FOREGROUND -> APP_STATE_FOREGROUND
+            else -> null
+        })
+    }
+
+    // One delivery, one complete push context: later observations of the same push_id
+    // reuse the fields its receipt observed (protobuf requires all of them).
+    private fun AndroidV2Capture.withCompletedPushContext(stateResolved: CallReportV2NativePushObservation): CallReportV2NativePushObservation {
+        return synchronized(knownPushContexts) {
+            val incoming = stateResolved.pushContext
+            val known = incoming?.pushId?.let { knownPushContexts[it] }
+            val completed = stateResolved.withCompletedPush(known)
+            if (isCompletePushContext(completed, incoming)) {
+                rememberPushContext(completed)
+            }
+            completed
+        }
+    }
+
+    private fun AndroidV2Capture.isCompletePushContext(completed: CallReportV2NativePushObservation,
+        incoming: CallReportV2NativePushObservation.Push?): Boolean {
+        val ctx = completed.pushContext
+        return ctx?.pushId != null && incoming?.provider != null && incoming.channel != null
+    }
+
+    private fun AndroidV2Capture.rememberPushContext(completed: CallReportV2NativePushObservation) {
+        val ctx = completed.pushContext ?: return
+        val pushId = ctx.pushId ?: return
+        knownPushContexts[pushId] = ctx
+        while (knownPushContexts.size > MAX_KNOWN_PUSH_CONTEXTS) knownPushContexts.remove(knownPushContexts.keys.first())
+    }
+
+    private suspend fun AndroidV2Capture.observeResolvedPush(resolved: CallReportV2NativePushObservation, family: String, snapshot: JsonObject,
+        token: V2CaptureToken?, occurrenceEpochMs: Long?, occurredAtMs: Long, occurredAt: String) {
+        val call = token?.let { calls[it] }
+        // A stale owner or lease drops; it never falls back to another call.
+        if (token != null && call == null) return
+        // Durations pair only SDK-captured boundaries (wall + monotonic taken together).
+        // A host-reported observation with a backdated genuine callback time has no known
+        // callback monotonic, so no duration is computed from report arrival; an explicit
+        // duration the host supplied is preserved as-is.
+        val measured = if (occurrenceEpochMs == null) measuredStageDuration(resolved, occurredAtMs) else null
+        val payloadJson = payloadWithMeasuredDuration(snapshot, measured)
+        // Decoded once; every per-call copy below reuses this exact payload and identity.
+        val decoded = decodeNativePushV2(family, payloadJson) ?: return
+        when {
+            call != null -> runtime.observe(decoded, occurredAt, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
+            observeForPendingLease(decoded, occurredAt) -> Unit
+            else -> fanoutToActiveCalls(decoded, occurredAt)
+        }
+    }
+
+    private fun AndroidV2Capture.payloadWithMeasuredDuration(snapshot: JsonObject, measured: Double?): String {
+        if (measured == null || snapshot.containsKey("duration_ms")) return snapshot.toString()
+        return buildJsonObject {
+            snapshot.forEach { (key, value) -> put(key, value) }
+            put("duration_ms", measured)
+        }.toString()
+    }
+
+    // Pre-call push families belong to the push call the SDK is processing: the
+    // pending lease carries the push metadata call_id, so the envelope carries
+    // ids.call_id from the push metadata instead of fanning out to unrelated
+    // active calls or staying empty.
+    private suspend fun AndroidV2Capture.observeForPendingLease(decoded: EventPayload, occurredAt: String): Boolean {
+        val lease = pendingPushLease ?: return false
+        if (decoded is EventPayload.CallAction) pendingPushActionEmitted = true
+        runtime.observe(decoded, occurredAt, lease)
+        return true
+    }
+
+    private suspend fun AndroidV2Capture.fanoutToActiveCalls(decoded: EventPayload, occurredAt: String) {
+        val activeCalls = calls.values.toList()
+        if (activeCalls.isEmpty()) {
+            runtime.observe(decoded, occurredAt, noActiveCall = true)
+            return
+        }
+        activeCalls.forEach { active ->
+            runtime.observe(decoded, occurredAt, active.lease, telnyxLegId = active.legId, telnyxSessionId = active.providerSessionId)
+        }
+    }
+
+    fun AndroidV2Capture.pushPendingCallImpl(callId: java.util.UUID) {
+            submit {
+                if (pendingPushCallId == callId) return@submit
+                // A newer push replaces the previous pending call: the previous pending lease
+                // is finished as a missed call (it never reached a real Call), exactly once.
+                releasePendingMissed(terminated = null)
+                pendingPushCallId = callId
+                pendingPushBeganAt = clock.monotonicMs()
+                pendingPushLease = runtime.beginCall(callId.toString())
+                pendingPushActionEmitted = false
+            }
+    }
+
+    fun AndroidV2Capture.releasePendingPushCallImpl(resolved: Boolean,
+            terminated: com.telnyx.webrtc.sdk.model.CallTerminationReason?) {
+            submit {
+                if (resolved) {
+                    // The real signaling call took over: keep the lease lifecycle untouched
+                    // (a same-id started() already superseded it; a different id stays until
+                    // the runtime releases it) and stop attributing pre-call push families.
+                    pendingPushCallId = null
+                    pendingPushLease = null
+                    pendingPushBeganAt = null
+                    pendingPushActionEmitted = false
+                    return@submit
+                }
+                releasePendingMissed(terminated)
+                pendingPushCallId = null
+                pendingPushLease = null
+                pendingPushBeganAt = null
+            }
+    }
+
+    fun AndroidV2Capture.releasePendingPushCallAsCleanupImpl() {
+            submit {
+                pendingPushActionEmitted = true
+                releasePendingMissed(terminated = null)
+                pendingPushCallId = null
+                pendingPushLease = null
+                pendingPushBeganAt = null
+                pendingPushActionEmitted = false
+            }
+    }
+
+    suspend fun AndroidV2Capture.releasePendingMissed(terminated: com.telnyx.webrtc.sdk.model.CallTerminationReason?) {
+            val lease = pendingPushLease ?: return
+            pendingPushLease = null
+            val actionEmitted = pendingPushActionEmitted
+            pendingPushActionEmitted = false
+            val timestamp = clock.wallTimestamp()
+            // A push-only call that never became a real Call never emitted call_started, so
+            // the backend has no direction. Emit the inbound start on this lease exactly
+            // once, before the decline action and the end record. A lease adopted by a real
+            // Call already carries call_started from started(), so it never reaches here.
+            emitPendingPushStart(timestamp, lease)
+            if (NATIVE_V2_TYPED_PUSH_SUPPORTED && !actionEmitted) {
+                val actionJson = buildJsonObject {
+                    put("action", CallReportV2NativePushObservation.CALL_ACTION_DECLINE)
+                    put("observation_source", CallReportV2NativePushObservation.SOURCE_SDK_ENTRY)
+                    put("observation_id", newObservationId())
+                }.toString()
+                decodeNativePushV2("call_action", actionJson)?.let { runtime.observe(it, timestamp, lease) }
+            }
+            val endedAt = clock.monotonicMs()
+            val totals = runCatching { runtime.callTotals(lease) }.getOrNull()
+            val zero = com.telnyx.webrtc.mobile.shared.observability.contract.v2.CallTotals(
+                in_packets = 0.0, in_bytes = 0.0, in_lost = 0.0, in_discarded = 0.0, out_packets = 0.0,
+                out_bytes = 0.0, pair_changes = 0.0)
+            runtime.observe(EventPayload.CallEnded(CallEndedPayload(
+                end_reason = missedEndReason(terminated), cause = terminated?.cause,
+                cause_code = terminated?.causeCode?.toDouble(), sip_code = terminated?.sipCode?.toDouble(),
+                sip_reason = terminated?.sipReason, last_state = CallState.NEW, answered = false,
+                duration_ms = (endedAt - (pendingPushBeganAt ?: endedAt)).coerceAtLeast(0).toDouble(),
+                metrics_samples = 0.0, totals = totals?.toCallTotals() ?: zero)), timestamp, lease)
+        }
+
+    suspend fun AndroidV2Capture.emitPendingPushStart(timestamp: String, lease: V2CallLease) {
+            runtime.observe(EventPayload.CallStarted(CallStartedPayload(CallOptions(
+                direction = CallOptionsDirection.INBOUND,
+                caller_number = null, caller_name = null, destination_number = null,
+                audio = BooleanOrConstraints.Enabled(true), video = BooleanOrConstraints.Enabled(false),
+                trickle_ice = false, force_relay_candidate = null, prefetch_ice_candidates = null,
+                keep_connection_alive_on_socket_close = null, custom_ice_servers = false,
+                ice_servers_count = 0.0, use_stereo = null, use_sdp_as_bandwidth = null,
+                remote_element_provided = null, local_element_provided = null, mic_id_provided = false,
+                speaker_id_provided = null, camera_id_provided = null, is_reattach = false,
+                preferred_codecs = null, custom_header_names = null),
+                buildJsonObject {}, sdk_options = v2CallSdkOptions())), timestamp, lease)
+            runtime.observe(EventPayload.CallState(CallStatePayload(CallState.NEW)), timestamp, lease)
+        }
+
+    fun AndroidV2Capture.pushEventImpl(event: CallReportV2PushEvent) {
+            val timestamp = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+            }.format(Date(event.observedAtEpochMs))
+            submit {
+                if (!observedPushOrigins.add(event.fact to event.originId)) return@submit
+                if (observedPushOrigins.size > MAX_PUSH_ORIGIN_HISTORY) observedPushOrigins.remove(observedPushOrigins.first())
+                // Attach failures are final in the current flow (BYE follows); report them as errors,
+                // not milestones. Milestones stay INFO. No other fact uses ERROR today.
+                val level = when (event.fact) {
+                    CallReportV2PushEvent.Fact.PUSH_ATTACH_FAILED -> LogEntryLevel.ERROR
+                    else -> LogEntryLevel.INFO
+                }
+                runtime.observe(EventPayload.Logs(LogEntry(level, LogCategory.CONNECTION,
+                    event.fact.name.lowercase(Locale.ROOT), buildJsonObject {
+                        put("fact", event.fact.name.lowercase(Locale.ROOT)); put("fact_version", 1)
+                        put("source", "android_native"); put("call_id", event.callId.toString())
+                        put("origin_id", event.originId.toString()); put("observed_at_epoch_ms", event.observedAtEpochMs)
+                        put("observed_at_monotonic_ms", event.observedAtMonotonicMs)
+                        put("clock_domain", "android_elapsed_realtime")
+                        event.action?.let { put("action", it.name.lowercase(Locale.ROOT)) }
+                        event.messageKind?.let { put("message_kind", it.name.lowercase(Locale.ROOT)) }
+                        event.reason?.let { put("reason", it.name.lowercase(Locale.ROOT)) }
+                    })), timestamp, noActiveCall = true)
+            }
+    }
+
+    fun AndroidV2Capture.nativeFactImpl(fact: V2NativeFact, token: V2CaptureToken?) {
+            val (name, value) = nativeFactName(fact)
+            val timestamp = clock.wallTimestamp()
+            submit {
+                val call = token?.let { calls[it] }
+                if (token != null && call == null) return@submit
+                if (fact is V2NativeFact.MicrophoneMuteSet && call != null) {
+                    runtime.observe(micMuteChanged(fact), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
+                }
+                // Native-only facts use canonical logs with structured details, not invented V2 events.
+                runtime.observe(EventPayload.Logs(LogEntry(LogEntryLevel.INFO, LogCategory.MEDIA,
+                    name, nativeFactDetails(fact, name, value))),
+                    timestamp, call?.lease, noActiveCall = token == null)
+            }
+    }
+
+    private fun nativeFactName(fact: V2NativeFact): Pair<String, String> = when (fact) {
+        is V2NativeFact.MicrophoneMuteSet -> "microphone_mute_set" to fact.muted.toString()
+        is V2NativeFact.SpeakerphoneRequested -> "speakerphone_requested" to fact.enabled.toString()
+        is V2NativeFact.AudioOutputRequested -> "audio_output_requested" to fact.device.name
+        V2NativeFact.PushMetadataProcessed -> "push_metadata_processed" to "received_by_sdk"
+        is V2NativeFact.MicrophonePermission -> "microphone_permission_observed" to fact.granted.toString()
+        is V2NativeFact.MicrophoneSystemMute -> "microphone_system_mute_observed" to fact.muted.toString()
+    }
+
+    private fun micMuteChanged(fact: V2NativeFact.MicrophoneMuteSet): EventPayload {
+        val extra = buildJsonObject { put("microphone_muted_by_sdk", fact.muted) }
+        return EventPayload.CallMediaChanged(CallMediaChangedPayload(listOf(MediaChange.INPUT_DEVICE), extra = extra))
+    }
+
+    private fun nativeFactDetails(fact: V2NativeFact, name: String, value: String): JsonObject = buildJsonObject {
+        put("value", value); put("source", "android_sdk")
+        if (fact is V2NativeFact.MicrophonePermission || fact is V2NativeFact.MicrophoneSystemMute) {
+            put("fact", name); put("fact_version", 1); put("scope", "app")
+            put("source", "android_os")
+        }
+        if (fact is V2NativeFact.MicrophonePermission) put("granted", fact.granted)
+        if (fact is V2NativeFact.MicrophoneSystemMute) put("muted", fact.muted)
+    }
+    }
+
+
+
+    private val sink: CallReportV2Ingress = object : CallReportV2Ingress {
+        override fun error(error: com.telnyx.webrtc.sdk.model.TelnyxError, token: V2CaptureToken?) = with(SessionIngressOps) { errorImpl(error, token) }
+
+        override fun warning(warning: com.telnyx.webrtc.sdk.model.TelnyxWarning, token: V2CaptureToken?,
+            measurement: V2WarningMeasurement?) = with(SessionIngressOps) { warningImpl(warning, token, measurement) }
+
+        override suspend  fun awaitDrain(timeoutMs: Long) = with(SessionIngressOps) { awaitDrainImpl(timeoutMs) }
+
+        override suspend fun capturedFrames(): List<String> = this@AndroidV2Capture.capturedFrames()
+
+        override fun retarget(requested: CallReportV2Config, guard: () -> Boolean, onApplied: () -> Unit, onRejected: (Throwable) -> Unit) = with(SessionIngressOps) { retargetImpl(requested, guard, onApplied, onRejected) }
+
+        override fun pushObservation(observation: CallReportV2NativePushObservation, token: V2CaptureToken?, occurrenceEpochMs: Long?) = with(PushIngressOps) { pushObservationImpl(observation, token, occurrenceEpochMs) }
+
+        override fun pushPendingCall(callId: java.util.UUID) = with(PushIngressOps) { pushPendingCallImpl(callId) }
+
+        override fun releasePendingPushCall(resolved: Boolean,
+            terminated: com.telnyx.webrtc.sdk.model.CallTerminationReason?) = with(PushIngressOps) { releasePendingPushCallImpl(resolved, terminated) }
+
+        override fun releasePendingPushCallAsCleanup() = with(PushIngressOps) { releasePendingPushCallAsCleanupImpl() }
+
+        override fun pushEvent(event: CallReportV2PushEvent) = with(PushIngressOps) { pushEventImpl(event) }
+
+        override fun nativeFact(fact: V2NativeFact, token: V2CaptureToken?) = with(PushIngressOps) { nativeFactImpl(fact, token) }
+
+        override fun creationFinished(durationMs: Long) = with(SessionIngressOps) { creationFinishedImpl(durationMs) }
+
+        override fun creationFailed(errorName: String) = with(SessionIngressOps) { creationFailedImpl(errorName) }
+
+        override fun devices(devices: List<V2AudioDevice>) = with(SessionIngressOps) { devicesImpl(devices) }
+
+        override fun outputDevice(device: V2AudioDevice) = with(SessionIngressOps) { outputDeviceImpl(device) }
+
+        override fun socketFailed(message: String, willRetry: Boolean) = with(SessionIngressOps) { socketFailedImpl(message, willRetry) }
+
+        override fun gatewayCheckStarted(id: String) = with(SessionIngressOps) { gatewayCheckStartedImpl(id) }
+
+        override fun gatewayCheckResult(id: String, state: String) = with(SessionIngressOps) { gatewayCheckResultImpl(id, state) }
+
+        override fun gatewayCheckFailed(id: String, message: String, willRetry: Boolean) = with(SessionIngressOps) { gatewayCheckFailedImpl(id, message, willRetry) }
+
+        override fun providerIds(token: V2CaptureToken, legId: String?, sessionId: String?) = submit {
+            calls[token]?.let { call ->
+                if (!legId.isNullOrBlank()) call.legId = legId.take(MAX_PROVIDER_ID_LENGTH)
+                if (!sessionId.isNullOrBlank()) call.providerSessionId = sessionId.take(MAX_PROVIDER_ID_LENGTH)
+            }
+        }
+
+        override fun termination(token: V2CaptureToken, local: Boolean) = submit {
+            calls[token]?.let { if (it.localEnd == null) it.localEnd = local }
+        }
+
+        override fun candidate(token: V2CaptureToken, sdp: String, remote: Boolean, ufrag: String?, signaled: Boolean?,
+            serverUrl: String?, adapterType: PeerConnection.AdapterType?) = with(CallIngressOps) { candidateImpl(token, sdp, remote, ufrag, signaled, serverUrl, adapterType) }
+
+        override fun description(token: V2CaptureToken, sdp: String, remote: Boolean) = with(CallIngressOps) { descriptionImpl(token, sdp, remote) }
+
+        override fun inputTrack(token: V2CaptureToken, enabled: Boolean, ended: Boolean, muted: Boolean?) = with(CallIngressOps) { inputTrackImpl(token, enabled, ended, muted) }
+
+        override fun peerConfiguration(token: V2CaptureToken, configuration: V2PeerConfiguration) = with(CallIngressOps) { peerConfigurationImpl(token, configuration) }
+
+        override fun peerMedia(token: V2CaptureToken, media: V2PeerMedia) = with(CallIngressOps) { peerMediaImpl(token, media) }
+
+        override fun peerState(token: V2CaptureToken, kind: String, state: String) = with(CallIngressOps) { peerStateImpl(token, kind, state) }
+
+        override fun network(type: String, online: Boolean) = with(SessionIngressOps) { networkImpl(type, online) }
+
+        override fun started(token: V2CaptureToken, callId: String, inbound: Boolean, reattach: Boolean, trickle: Boolean, options: V2CaptureOptions) = with(CallIngressOps) { startedImpl(token, callId, inbound, reattach, trickle, options) }
+
+        override fun state(token: V2CaptureToken, state: NativeCallState) = with(CallIngressOps) { stateImpl(token, state) }
+
+        override fun collectsStats(): Boolean = !client.callReportV2DisabledByServer.get() && scope.isActive && !ingressStopped.get()
+
+        override fun hasActiveCall(): Boolean = calls.isNotEmpty() || pendingPushLease != null
+
+        override fun sendsToServerForLogin(): Boolean = config.enabled && !config.captureOnly && collectsStats()
+
+        override fun sendsToServer(): Boolean = config.enabled && !config.captureOnly && !anonymousUpload &&
+            collectsStats()
+
+        override fun stats(token: V2CaptureToken, report: RTCStatsReport) = with(CallIngressOps) { statsImpl(token, report) }
+
+        override fun authenticate(type: String, identity: String?, secret: String?) = with(SessionIngressOps) { authenticateImpl(type, identity, secret) }
+
+        override fun connectChainStarted() = with(SessionIngressOps) { connectChainStartedImpl() }
+
+        override fun socketStarting(url: String, region: String?, resumeVoiceSdkId: String?) = with(SessionIngressOps) { socketStartingImpl(url, region, resumeVoiceSdkId) }
+
+        override fun socketOpened(url: String, finalUrl: String, region: String?, resumeVoiceSdkId: String?) = with(SessionIngressOps) { socketOpenedImpl(url, finalUrl, region, resumeVoiceSdkId) }
+
+        override fun socketClosed(code: Int?, reason: String?, failed: Boolean, byClient: Boolean, willReconnect: Boolean?) = with(SessionIngressOps) { socketClosedImpl(code, reason, failed, byClient, willReconnect) }
+
+        override fun signalingWriteStarted(text: String) = with(SessionIngressOps) { signalingWriteStartedImpl(text) }
+
+        override fun signalingWriteRejected(text: String) = with(SessionIngressOps) { signalingWriteRejectedImpl(text) }
+
+        override fun signalingFrame(text: String, outbound: Boolean) = with(SessionIngressOps) { signalingFrameImpl(text, outbound) }
+
+        override fun log(level: String, message: String) = with(SessionIngressOps) { logImpl(level, message) }
+
+        override fun rpcFailed(id: String?, code: Int?, message: String, willRetry: Boolean) = with(SessionIngressOps) { rpcFailedImpl(id, code, message, willRetry) }
+
+        override fun iceConnectionState(token: V2CaptureToken, state: String) = with(CallIngressOps) { iceConnectionStateImpl(token, state) }
+
+        override fun appState(background: Boolean) = with(SessionIngressOps) { appStateImpl(background) }
+
+        override fun ready() = with(SessionIngressOps) { readyImpl() }
+
+        override fun gateway(state: String) = with(SessionIngressOps) { gatewayImpl(state) }
+
+        override fun timing(token: V2CaptureToken, field: String) = with(CallIngressOps) { timingImpl(token, field) }
+
+        override fun suspendTelemetry() = submit { runtime.suspendTelemetry() }
+        override fun resumeTelemetry() = submit { runtime.resumeTelemetry() }
+
+        override fun suspendTelemetryIf(stillDisconnected: () -> Boolean) = submit {
+            if (stillDisconnected()) runtime.suspendTelemetry()
+        }
+
+        override fun isActive(): Boolean = scope.isActive
+
+        override fun dispose() = with(SessionIngressOps) { disposeImpl() }
+
+        override fun loginType(type: String) = submit {
+            login = when (type) { "token" -> LoginType.TOKEN; "anonymous" -> LoginType.ANONYMOUS; else -> LoginType.SIP_CREDENTIALS }
+            runtime.updateSignalingContext(null, null, null, login)
+        }
+
+        override fun signaling(generation: Long, voiceSdkId: String?, sessionId: String?) = submit {
+            if (generation > 0) lastSignaledGeneration = generation
+            voiceSdkId?.takeIf { it.isNotBlank() }?.let { lastSignaledVoiceSdkId = it }
+            runtime.updateSignalingContext(generation.takeIf { it > 0 }, voiceSdkId,
+                sessionId?.takeIf { it.isNotBlank() }, login)
+        }
+
+        override fun peerClosing(token: V2CaptureToken, report: RTCStatsReport?) = with(CallIngressOps) { peerClosingImpl(token, report) }
+    }
+
+
+
+
+
+
+        private val knownPushContexts = LinkedHashMap<String, CallReportV2NativePushObservation.Push>()
+
+
+
+
+
+
+
+
+
+
+
+
+        private fun deviceCount(match: (V2AudioDevice) -> Boolean): Double? =
+            deviceInventory?.count(match)?.toDouble()
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
     init {
         synchronized(client) {
             if (client.callReportV2 != null) {
@@ -1346,70 +1918,6 @@ class AndroidV2Capture(private val client: TelnyxClient,
             if (scope.isActive) throw cancelled
         } finally { scope.cancel() }
     }
-    private fun updateIceGeneration(call: Capture, ufrag: String?, remote: Boolean) {
-        if (ufrag == null) return
-        val previous = if (remote) call.remoteUfrag else call.localUfrag
-        if (previous != null && previous != ufrag) {
-            if (remote) {
-                call.remoteIceGeneration++
-                // The stale remote-description anchor must not measure a newer generation.
-                call.remoteDescriptionAt = null
-            } else call.iceGeneration++
-            call.candidates.removeAll { it.startsWith(if (remote) "remote:" else "local:") }
-        }
-        if (remote) call.remoteUfrag = ufrag else call.localUfrag = ufrag
-    }
-    private suspend fun emitCandidate(call: Capture, sdp: String, remote: Boolean, timestamp: String,
-        signaled: Boolean? = null, observedAt: Long? = null, serverUrl: String? = null,
-        adapterType: PeerConnection.AdapterType? = null) {
-        val parsed = V2NativeMedia.candidate(sdp, remote, if (remote) call.remoteIceGeneration else call.iceGeneration,
-            serverUrl, adapterType) ?: return
-        // Local: time since the observed gathering start; remote: since the remote description arrived.
-        val sinceMs = if (remote) call.remoteDescriptionAt?.let { observedAt?.minus(it) }
-        else call.gatheringStartedAt?.let { observedAt?.minus(it) }
-        // Preserve the first observation only: never invent a second false→true candidate occurrence.
-        val candidate = parsed.copy(signaled = signaled.takeUnless { remote },
-            since_gathering_started_ms = sinceMs?.toDouble()?.takeIf { it >= 0 && it.isFinite() })
-        val fingerprint = java.security.MessageDigest.getInstance("SHA-256").digest(sdp.removePrefix("a=").trim().split(Regex("\\s+")).take(V2NativeMedia.CANDIDATE_CORE_FIELDS).joinToString(" ").toByteArray())
-            .joinToString("") { "%02x".format(it) }
-        val key = (if (remote) "remote:" else "local:") + fingerprint
-        if (call.candidates.size >= MAX_CANDIDATES_PER_CALL || !call.candidates.add(key)) return
-        runtime.observe(EventPayload.IceCandidate(candidate), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
-    }
-    private suspend fun emitMedia(call: Capture, media: CallMediaChangedPayload, timestamp: String, observedAt: Long, pairId: String?) {
-        val previous = call.media
-        val changed = V2NativeMedia.changes(media, previous, pairId != null && pairId != call.mediaPairId).toMutableList()
-        // t029: retained device facts participate in full-snapshot change detection so a
-        // measured count/label update is never swallowed by snapshot dedup, and the marker
-        // keeps the existing contract vocabulary (input_device / output_device).
-        val outputFactsChanged = media.output_device_label != previous?.output_device_label ||
-            (media.output_device_count != null && media.output_device_count != previous?.output_device_count)
-        val inputCountChanged = media.input_device_count != null && media.input_device_count != previous?.input_device_count
-        if (outputFactsChanged) changed.add(MediaChange.OUTPUT_DEVICE)
-        if (inputCountChanged) changed.add(MediaChange.INPUT_DEVICE)
-        val extraChanges = V2NativeMedia.extraChanges(media, previous)
-        val extra = if (extraChanges.isEmpty()) media.extra else buildJsonObject {
-            media.extra?.forEach { (key, value) -> put(key, value) }
-            put("changed", JsonArray(extraChanges.map { JsonPrimitive(it) }))
-        }
-        if (changed.isNotEmpty() || extraChanges.isNotEmpty()) runtime.observe(EventPayload.CallMediaChanged(media.copy(changed = changed, extra = extra,
-            previous_local_candidate = previous?.local_candidate.takeIf { MediaChange.CANDIDATE_PAIR in changed },
-            previous_remote_candidate = previous?.remote_candidate.takeIf { MediaChange.CANDIDATE_PAIR in changed })), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
-        if (pairId != null) call.mediaPairId = pairId
-        call.media = media.copy(codec_in = media.codec_in ?: previous?.codec_in, codec_out = media.codec_out ?: previous?.codec_out,
-            local_candidate = media.local_candidate ?: previous?.local_candidate, remote_candidate = media.remote_candidate ?: previous?.remote_candidate,
-            dtls_state = media.dtls_state ?: previous?.dtls_state,
-            input_device_count = media.input_device_count ?: previous?.input_device_count,
-            output_device_count = media.output_device_count ?: previous?.output_device_count,
-            output_device_label = media.output_device_label ?: previous?.output_device_label)
-        if (media.dtls_state == CallMediaChangedPayloadDtlsState.CONNECTED) {
-            call.timings.putIfAbsent("dtls_connected_ms", (observedAt - call.began).toDouble())
-            maybeEmitTimings(call, timestamp)
-        }
-    }
-    private suspend fun maybeEmitTimings(call: Capture, timestamp: String) {
-        if (call.answered && "dtls_connected_ms" in call.timings) emitTimings(call, timestamp, true)
-    }
     /**
      * SDK options as they exist for a call report at call time: the current login
      * configuration and the push wiring this client has actually observed (FCM), so
@@ -1459,20 +1967,6 @@ class AndroidV2Capture(private val client: TelnyxClient,
             is CallReportV2NativePushObservation.PushDiagnostic -> push?.provider
         }
 
-    private suspend fun emitTimings(call: Capture, timestamp: String, complete: Boolean) {
-        if (call.timingsSent) return
-        call.timingsSent = true
-        val json = buildJsonObject { put("complete", complete); call.timings.forEach { (field, elapsed) -> put(field, elapsed) } }
-        val payload = V2Json.codec.decodeFromJsonElement(CallTimingsPayload.serializer(), json)
-        runtime.observe(EventPayload.CallTimings(payload), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
-    }
-    private fun loginRequestId(text: String): String? {
-        if (text.toByteArray(Charsets.UTF_8).size > MAX_SIGNALING_BYTES) return null
-        val raw = try { Json.parseToJsonElement(text) as? JsonObject } catch (_: Exception) { null }
-        val method = (raw?.get("method") as? JsonPrimitive)?.contentOrNull
-        return if (method in listOf("login", "telnyx_rtc.login", "anonymous_login", "telnyx_rtc.anonymous_login"))
-            (raw?.get("id") as? JsonPrimitive)?.contentOrNull else null
-    }
     /**
      * t029: startup provenance under the existing payload `extra`. Facts are read on the
      * reporting worker (never blocking construction) and only when actually readable;
@@ -1488,55 +1982,7 @@ class AndroidV2Capture(private val client: TelnyxClient,
      * observation changes, so there is no per-second flood; a reconnected peer starts a
      * fresh observation instead of carrying over the previous peer's state.
      */
-    private suspend fun observePlayout(call: Capture, report: RTCStatsReport, timestamp: String) {
-        val observation = V2PlayoutDiagnostic.observe(report)
-        if (observation == call.playoutObservation) return
-        call.playoutObservation = observation
-        if (call.playoutEmissions >= PLAYOUT_OBSERVATION_CAP) {
-            if (!call.playoutCapNoticed) {
-                call.playoutCapNoticed = true
-                runtime.observe(EventPayload.Logs(LogEntry(LogEntryLevel.INFO, LogCategory.MEDIA,
-                    "playout_observation_capped", details = buildJsonObject {
-                        put("cap", PLAYOUT_OBSERVATION_CAP.toDouble())
-                        put("emitted", call.playoutEmissions.toDouble())
-                    })), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
-            }
-            return
-        }
-        call.playoutEmissions++
-        runtime.observe(EventPayload.Logs(LogEntry(LogEntryLevel.INFO, LogCategory.MEDIA,
-            "playout_stats_observation", details = observation)), timestamp, call.lease,
-            telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
-    }
 
-    private fun reportPrefix(stat: com.telnyx.webrtc.lib.RTCStats, selectedPair: String?): String? = when {
-        stat.type == "candidate-pair" -> "pair".takeIf { stat.id == selectedPair }
-        stat.type == "transport" -> "tr"
-        // JS parity: media-playout rows qualify without a kind/mediaType member (the JS
-        // collector takes every media-playout row); the audio gate below would drop them.
-        stat.type == "media-playout" -> "play"
-        stat.members["kind"] != "audio" && stat.members["mediaType"] != "audio" -> null
-        else -> mapOf("media-playout" to "play", "media-source" to "src", "inbound-rtp" to "in",
-            "outbound-rtp" to "out", "remote-inbound-rtp" to "rin", "remote-outbound-rtp" to "rout")[stat.type]
-    }
-    private fun extract(report: RTCStatsReport): V2StatsSnapshot {
-        val numbers = mutableMapOf<String, Double>()
-        var pairId: String? = null
-        val reports = report.statsMap.values
-        val selectedPair = (reports.firstOrNull { it.type == "transport" && it.members["selectedCandidatePairId"] is String }?.members?.get("selectedCandidatePairId") as? String)
-            ?: reports.firstOrNull { it.type == "candidate-pair" && it.members["selected"] == true }?.id
-            ?: reports.firstOrNull { it.type == "candidate-pair" && it.members["nominated"] == true && it.members["state"] == "succeeded" }?.id
-        for (stat in reports) {
-            val prefix = reportPrefix(stat, selectedPair) ?: continue
-            if (prefix == "pair") pairId = stat.id
-            stat.members.forEach { (key, value) ->
-                val number = (value as? Number)?.toDouble()
-                if (number != null && number.isFinite()) numbers["$prefix.$key"] = number
-            }
-        }
-        return V2StatsSnapshot(numbers, pairId, reports.firstOrNull { it.type == "transport" }?.members
-            ?.get("selectedCandidatePairChanges")?.let { (it as? Number)?.toDouble()?.takeIf { value -> value.isFinite() } })
-    }
 }
 
 /**
@@ -1546,8 +1992,8 @@ class AndroidV2Capture(private val client: TelnyxClient,
  * direct connect has no rtc_ip/rtc_port parameters and nothing is invented.
  */
 internal fun parseRtcEndpoint(url: String?): Pair<String?, Double?> {
-    if (url.isNullOrBlank()) return null to null
-    val query = runCatching { java.net.URI(url).rawQuery }.getOrNull() ?: return null to null
+    val query = url?.takeIf { it.isNotBlank() }?.let { runCatching { java.net.URI(it).rawQuery }.getOrNull() }
+        ?: return null to null
     var rtcIp: String? = null
     var rtcPort: Double? = null
     for (pair in query.split('&')) {

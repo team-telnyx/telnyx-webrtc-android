@@ -62,11 +62,11 @@ class TelnyxCommon private constructor() {
     @Synchronized
     fun recordPushTelemetry(event: com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent) {
         if (!observedPushOrigins.add(event.fact to event.originId)) return
-        if (observedPushOrigins.size > 128) observedPushOrigins.remove(observedPushOrigins.first())
+        if (observedPushOrigins.size > OBSERVED_PUSH_ORIGIN_HISTORY) observedPushOrigins.remove(observedPushOrigins.first())
         val client = _telnyxClient
         if (client != null) client.recordCallReportV2PushEvent(event)
         else {
-            if (pendingPushTelemetry.size >= 32) pendingPushTelemetry.removeFirst()
+            if (pendingPushTelemetry.size >= PENDING_PUSH_TELEMETRY_BUFFER_LIMIT) pendingPushTelemetry.removeFirst()
             pendingPushTelemetry.addLast(event)
         }
     }
@@ -105,33 +105,46 @@ class TelnyxCommon private constructor() {
             } catch (_: Exception) { /* Telemetry cannot fail helper flows. */ }
             return
         }
-        // A cleanup push (missed call, answered elsewhere) is usually the last thing this
-        // process sees for the call: the app's background Disconnect reset the singleton and
-        // no login follows. Report it now through the last owner that bound a session (it
-        // still holds its telemetry credentials and environment), together with the buffered
-        // incoming-call observations, under the push call's id. Incoming-call pushes keep the
-        // buffer: the push-triggered login drains them to the new owner.
-        val cleanupKind = legacy?.messageKind
-        if (cleanupKind != null || cleanupPushCallId != null) {
-            val reporter = client?.takeIf { !it.isSessionBound && it.canReportCallReportV2WhileDisconnected }
-                ?: detachedReportingOwner?.takeIf { client?.isSessionBound != true && it.canReportCallReportV2WhileDisconnected }
-            if (reporter != null && reporter.isCallReportV2NativePushTypedSupported()) {
-                if (cleanupKind != null) cleanupPushCallId = legacy.callId
-                val callId = cleanupPushCallId
-                val batch = takePendingNativePushObservations() + (observation to occurrenceEpochMs)
-                // The transport stays open: finishCleanupPushCall ends the call, lingers and
-                // suspends once, so the whole cleanup goes out in one telemetry window.
-                submitDisconnectedPushTelemetry {
-                    reporter.recordCallReportV2NativePushObservationsWhileDisconnected(
-                        batch, pushCallId = callId, suspendAfter = false)
-                }
-                return
-            }
+        if (cleanupPushTelemetryRequested(legacy) &&
+            reportCleanupPushThroughDetachedOwner(client, observation, occurrenceEpochMs, legacy)) {
+            return
         }
         if (client == null || !client.isSessionBound) {
             bufferPendingNativePushObservation(observation, occurrenceEpochMs)
         }
         legacy?.let { recordPushTelemetry(it) }
+    }
+
+    /** A cleanup push (missed call, answered elsewhere) reports through a disconnected owner. */
+    private fun cleanupPushTelemetryRequested(legacy: com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent?): Boolean =
+        legacy?.messageKind != null || cleanupPushCallId != null
+
+    // A cleanup push (missed call, answered elsewhere) is usually the last thing this
+    // process sees for the call: the app's background Disconnect reset the singleton and
+    // no login follows. Report it now through the last owner that bound a session (it
+    // still holds its telemetry credentials and environment), together with the buffered
+    // incoming-call observations, under the push call's id. Incoming-call pushes keep the
+    // buffer: the push-triggered login drains them to the new owner.
+    private fun reportCleanupPushThroughDetachedOwner(
+        client: TelnyxClient?,
+        observation: com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation,
+        occurrenceEpochMs: Long?,
+        legacy: com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent?,
+    ): Boolean {
+        val cleanupKind = legacy?.messageKind
+        val reporter = client?.takeIf { !it.isSessionBound && it.canReportCallReportV2WhileDisconnected }
+            ?: detachedReportingOwner?.takeIf { client?.isSessionBound != true && it.canReportCallReportV2WhileDisconnected }
+        if (reporter == null || !reporter.isCallReportV2NativePushTypedSupported()) return false
+        if (cleanupKind != null) cleanupPushCallId = legacy.callId
+        val callId = cleanupPushCallId
+        val batch = takePendingNativePushObservations() + (observation to occurrenceEpochMs)
+        // The transport stays open: finishCleanupPushCall ends the call, lingers and
+        // suspends once, so the whole cleanup goes out in one telemetry window.
+        submitDisconnectedPushTelemetry {
+            reporter.recordCallReportV2NativePushObservationsWhileDisconnected(
+                batch, pushCallId = callId, suspendAfter = false)
+        }
+        return true
     }
 
     /** Push call a cleanup push is reporting through a disconnected owner, until finished. */
@@ -152,13 +165,10 @@ class TelnyxCommon private constructor() {
      * a disconnected owner. No-op otherwise; a bound owner ends the call from signaling.
      */
     fun finishCleanupPushCall(callId: java.util.UUID?) {
-        val pending = cleanupPushCallId ?: return
-        if (callId != null && callId != pending) return
+        val pending = cleanupPushCallId
+        if (pending == null || (callId != null && callId != pending)) return
         cleanupPushCallId = null
-        val client = _telnyxClient
-        val reporter = client?.takeIf { !it.isSessionBound && it.canReportCallReportV2WhileDisconnected }
-            ?: detachedReportingOwner?.takeIf { client?.isSessionBound != true && it.canReportCallReportV2WhileDisconnected }
-            ?: return
+        val reporter = cleanupTelemetryOwner ?: return
         val delivery = submitDisconnectedPushTelemetry {
             reporter.recordCallReportV2NativePushObservationsWhileDisconnected(
                 emptyList(), pushCallId = pending, endPushCallAsCleanup = true)
@@ -173,9 +183,17 @@ class TelnyxCommon private constructor() {
         }
     }
 
+    /** The reporting owner for a cleanup push, or null when neither can report. */
+    private val cleanupTelemetryOwner: TelnyxClient?
+        get() {
+            val client = _telnyxClient
+            return client?.takeIf { !it.isSessionBound && it.canReportCallReportV2WhileDisconnected }
+                ?: detachedReportingOwner?.takeIf { client?.isSessionBound != true && it.canReportCallReportV2WhileDisconnected }
+        }
+
     /** Test only: waits for queued disconnected-owner deliveries. */
     internal fun awaitDisconnectedPushTelemetryForTest() {
-        disconnectedPushTelemetry.submit { }.get(5, java.util.concurrent.TimeUnit.SECONDS)
+        disconnectedPushTelemetry.submit { }.get(AWAIT_DISCONNECTED_PUSH_TELEMETRY_SECONDS, java.util.concurrent.TimeUnit.SECONDS)
     }
 
     @Synchronized
@@ -294,6 +312,9 @@ class TelnyxCommon private constructor() {
     companion object {
         /** Drain (≤4 s) + linger (2 s) + margin; FCM allows ~10 s for a high-priority message. */
         private const val CLEANUP_PUSH_TELEMETRY_WAIT_MS = 8_000L
+        private const val OBSERVED_PUSH_ORIGIN_HISTORY = 128
+        private const val AWAIT_DISCONNECTED_PUSH_TELEMETRY_SECONDS = 5L
+        private const val PENDING_PUSH_TELEMETRY_BUFFER_LIMIT = 32
         /** Upper bound for pre-session native-push observations; oldest is dropped first. */
         private const val PENDING_NATIVE_PUSH_BUFFER_LIMIT = 64
 

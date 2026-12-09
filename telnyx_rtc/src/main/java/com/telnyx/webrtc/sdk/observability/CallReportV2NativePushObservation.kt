@@ -242,23 +242,28 @@ sealed class CallReportV2NativePushObservation {
      */
     internal fun withCompletedPush(known: Push?): CallReportV2NativePushObservation {
         val current = pushContext ?: return this
-        val id = current.pushId?.takeIf { it.isNotBlank() }
-        val completed = if (id == null) null else Push(
+        val completed = completedPushContext(current, known)
+        return if (completed == current) this else withPushContext(completed)
+    }
+
+    private fun withPushContext(completed: Push?): CallReportV2NativePushObservation = when (this) {
+        is PushNotification -> copy(push = completed)
+        is CallNotification -> copy(push = completed)
+        is PushAttachment -> copy(push = completed)
+        is CallAction -> copy(push = completed)
+        is PushDiagnostic -> copy(push = completed)
+        is PushRegistration -> this
+    }
+
+    private fun completedPushContext(current: Push, known: Push?): Push? {
+        val id = current.pushId?.takeIf { it.isNotBlank() } ?: return null
+        return Push(
             pushId = id,
             providerMessageId = current.providerMessageId ?: known?.providerMessageId,
             provider = current.provider?.takeIf { it.isNotBlank() } ?: known?.provider ?: PROVIDER_FCM,
             channel = current.channel?.takeIf { it.isNotBlank() } ?: known?.channel ?: CHANNEL_FCM_DATA,
             messageKind = current.messageKind?.takeIf { it.isNotBlank() } ?: known?.messageKind
                 ?: MESSAGE_KIND_INCOMING_CALL)
-        if (completed == current) return this
-        return when (this) {
-            is PushNotification -> copy(push = completed)
-            is CallNotification -> copy(push = completed)
-            is PushAttachment -> copy(push = completed)
-            is CallAction -> copy(push = completed)
-            is PushDiagnostic -> copy(push = completed)
-            is PushRegistration -> this
-        }
     }
 
     /** The pinned family name for the payload, exactly as the shared contract expects it. */

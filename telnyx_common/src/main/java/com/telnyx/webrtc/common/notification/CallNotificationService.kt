@@ -63,17 +63,23 @@ class CallNotificationService @RequiresApi(Build.VERSION_CODES.O) constructor(
          * the caller observed is carried through unchanged so a buffered observation keeps
          * the time it happened, never the time it was flushed.
          */
-        internal fun recordPresentationObservation(stage: String, surface: String, outcome: String?,
-            reason: String?, durationMs: Double?, pushId: String?, messageKind: String?,
+        internal fun recordPresentationRequested(surface: String, pushId: String?,
+            messageKind: String?, occurredAtEpochMs: Long?) {
+            record(NativePushHelperObservations.presentationRequested(surface, pushId, messageKind),
+                occurredAtEpochMs)
+        }
+
+        internal fun recordPresentationResult(surface: String, outcome: String?, reason: String?,
+            durationMs: Double?, pushId: String?, messageKind: String?, occurredAtEpochMs: Long?) {
+            val confirmed = outcome ?: return
+            record(NativePushHelperObservations.presentationResult(surface, confirmed, reason,
+                durationMs, pushId, messageKind), occurredAtEpochMs)
+        }
+
+        private fun record(observation: com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation,
             occurredAtEpochMs: Long?) {
             runCatching {
-                TelnyxCommon.getInstance().recordV2NativePushObservation(
-                    if (stage == CallReportV2NativePushObservation.STAGE_PRESENTATION_REQUESTED) {
-                        NativePushHelperObservations.presentationRequested(surface, pushId, messageKind)
-                    } else {
-                        NativePushHelperObservations.presentationResult(surface,
-                            outcome ?: return, reason, durationMs, pushId, messageKind)
-                    },
+                TelnyxCommon.getInstance().recordV2NativePushObservation(observation,
                     occurrenceEpochMs = occurredAtEpochMs)
             }
         }
@@ -179,24 +185,19 @@ class CallNotificationService @RequiresApi(Build.VERSION_CODES.O) constructor(
         messageKind: String?, occurredAtEpochMs: Long?) {
         val beganAtMs = android.os.SystemClock.elapsedRealtime()
         val requestedAtEpochMs = System.currentTimeMillis()
-        recordPresentationObservation(
-            CallReportV2NativePushObservation.STAGE_PRESENTATION_REQUESTED, surface,
-            outcome = null, reason = null, durationMs = null,
-            pushId = pushId, messageKind = messageKind, occurredAtEpochMs = occurredAtEpochMs ?: requestedAtEpochMs)
+        recordPresentationRequested(surface, pushId = pushId, messageKind = messageKind,
+            occurredAtEpochMs = occurredAtEpochMs ?: requestedAtEpochMs)
         try {
             notificationManager.notify(NOTIFICATION_ID, notification)
         } catch (failure: Exception) {
-            recordPresentationObservation(
-                CallReportV2NativePushObservation.STAGE_PRESENTATION_RESULT, surface,
-                outcome = CallReportV2NativePushObservation.OUTCOME_FAILED,
+            recordPresentationResult(surface, outcome = CallReportV2NativePushObservation.OUTCOME_FAILED,
                 reason = failure.javaClass.simpleName,
                 durationMs = (android.os.SystemClock.elapsedRealtime() - beganAtMs).coerceAtLeast(0).toDouble(),
                 pushId = pushId, messageKind = messageKind, occurredAtEpochMs = null)
             throw failure
         }
-        recordPresentationObservation(
-            CallReportV2NativePushObservation.STAGE_PRESENTATION_RESULT, surface,
-            outcome = CallReportV2NativePushObservation.OUTCOME_SUCCEEDED, reason = null,
+        recordPresentationResult(surface, outcome = CallReportV2NativePushObservation.OUTCOME_SUCCEEDED,
+            reason = null,
             durationMs = (android.os.SystemClock.elapsedRealtime() - beganAtMs).coerceAtLeast(0).toDouble(),
             pushId = pushId, messageKind = messageKind, occurredAtEpochMs = System.currentTimeMillis())
     }

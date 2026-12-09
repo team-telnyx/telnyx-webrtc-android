@@ -45,13 +45,16 @@ internal class IncomingPushIdStore(private val kv: IncomingPushIdKv) {
     }
 
     /** Returns the remembered push_id for [callId], or null when unknown or expired. */
-    fun lookup(callId: UUID, nowMs: Long): String? {
-        synchronized(lock) {
-            val entries = decode(kv.readJson())
-            val entry = entries[callId.toString()] ?: return null
-            if (nowMs - entry.savedAtEpochMs >= TTL_MS) return null
-            return entry.pushId
-        }
+    fun lookup(callId: UUID, nowMs: Long): String? = synchronized(lock) {
+        val entry = decodedEntry(callId, nowMs) ?: return null
+        entry.pushId
+    }
+
+    /** The stored entry when present and not yet expired, otherwise null. */
+    private fun decodedEntry(callId: UUID, nowMs: Long): Entry? = synchronized(lock) {
+        val entries = decode(kv.readJson())
+        val entry = entries[callId.toString()]
+        if (entry == null || nowMs - entry.savedAtEpochMs >= TTL_MS) null else entry
     }
 
     internal fun size(nowMs: Long): Int {

@@ -41,32 +41,33 @@ internal sealed class PushReceipt {
  * missing `metadata` or `message` can never throw out of the FCM callback.
  */
 internal object PushReceiptParser {
-    fun parse(data: Map<String, String>): PushReceipt {
-        val kind = when (data[MESSAGE_KEY]) {
-            MISSED_CALL -> CallReportV2PushEvent.MessageKind.MISSED_CALL
-            ANSWERED_ELSEWHERE -> CallReportV2PushEvent.MessageKind.ANSWERED_ELSEWHERE
-            else -> null
-        }
-        if (kind != null) {
-            return PushReceipt.Cleanup(kind, callIdFromMetadata(data[METADATA_KEY]))
-        }
-        val metadataJson = data[METADATA_KEY] ?: return PushReceipt.Unrecognized
-        val metadata = try {
-            Gson().fromJson(metadataJson, PushMetaData::class.java)
+    fun parse(data: Map<String, String>): PushReceipt = parseKind(data[MESSAGE_KEY])?.let { kind ->
+        PushReceipt.Cleanup(kind, callIdFromMetadata(data[METADATA_KEY]))
+    } ?: parseIncoming(data)
+
+    private fun parseKind(message: String?): CallReportV2PushEvent.MessageKind? = when (message) {
+        MISSED_CALL -> CallReportV2PushEvent.MessageKind.MISSED_CALL
+        ANSWERED_ELSEWHERE -> CallReportV2PushEvent.MessageKind.ANSWERED_ELSEWHERE
+        else -> null
+    }
+
+    private fun parseIncoming(data: Map<String, String>): PushReceipt {
+        val metadata = decodeMetadata(data[METADATA_KEY]) ?: return PushReceipt.Unrecognized
+        return PushReceipt.Incoming(metadata, callIdFromMetadata(data[METADATA_KEY]))
+    }
+
+    private fun decodeMetadata(metadataJson: String?): PushMetaData? {
+        val metadata = metadataJson ?: return null
+        return try {
+            Gson().fromJson(metadata, PushMetaData::class.java)
         } catch (_: JsonSyntaxException) {
             null
-        } ?: return PushReceipt.Unrecognized
-        return PushReceipt.Incoming(metadata, callIdFromMetadata(metadataJson))
+        }
     }
 
     /** Returns the call id only when the metadata is a JSON object carrying a valid UUID call id. */
     fun callIdFromMetadata(metadataJson: String?): UUID? {
-        if (metadataJson == null) return null
-        val metadata = try {
-            Gson().fromJson(metadataJson, PushMetaData::class.java)
-        } catch (_: JsonSyntaxException) {
-            return null
-        } ?: return null
+        val metadata = decodeMetadata(metadataJson) ?: return null
         return metadata.callId?.let { value -> runCatching { UUID.fromString(value) }.getOrNull() }
     }
 
