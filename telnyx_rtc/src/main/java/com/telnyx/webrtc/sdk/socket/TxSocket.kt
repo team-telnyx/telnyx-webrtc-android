@@ -101,6 +101,7 @@ class TxSocket(
     ): Job {
         isDestroyed = false
         return launch(Dispatchers.IO) {
+        try {
         reportingClient = listener
         val loggingInterceptor = HttpLoggingInterceptor()
         loggingInterceptor.apply {
@@ -505,6 +506,25 @@ class TxSocket(
         webSocket = createdWebSocket
         if (shouldIgnoreSocketCallback(isCurrentConnection)) {
             createdWebSocket.close(WEBSOCKET_NORMAL_CLOSURE, "Websocket connection closed")
+        }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            // A failed connect must never reach the hosting process's uncaught
+            // handler: report through the established socket-failure path.
+            v2Logger.e(tag = "TxSocket", message = "Socket connect failed: ${failure.javaClass.simpleName}")
+            runCatching {
+                val errorPayload = JsonObject().apply {
+                    addProperty("message", "Socket connection failed: ${failure.javaClass.simpleName}")
+                    addProperty("code", SocketError.GATEWAY_FAILURE_ERROR.errorCode)
+                }
+                val fullJson = JsonObject().apply {
+                    add("error", errorPayload)
+                    addProperty("jsonrpc", "2.0")
+                    addProperty("id", UUID.randomUUID().toString())
+                }
+                listener.onErrorReceived(fullJson, SocketError.GATEWAY_FAILURE_ERROR.errorCode)
+            }
         }
         }
     }

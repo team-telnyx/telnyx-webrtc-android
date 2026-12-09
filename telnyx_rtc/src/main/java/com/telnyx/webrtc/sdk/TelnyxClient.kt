@@ -1776,7 +1776,22 @@ class TelnyxClient private constructor(
                 delay(delayMs)
             }
             if (reconnecting) {
-                reconnectToSocket()
+                try {
+                    reconnectToSocket()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    // A failed reconnection attempt must never reach the hosting
+                    // process's uncaught handler: log and leave the owned
+                    // reconnection timer to drive the next step of the cycle.
+                    v2Logger.e(
+                        message = v2Logger.formatMessage(
+                            "[%s] :: Reconnection attempt failed: %s",
+                            this@TelnyxClient.javaClass.simpleName,
+                            failure.javaClass.simpleName
+                        )
+                    )
+                }
             }
         }
         reconnectJob = job
