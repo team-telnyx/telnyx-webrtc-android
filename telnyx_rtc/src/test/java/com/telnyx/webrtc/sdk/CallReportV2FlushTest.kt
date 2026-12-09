@@ -26,7 +26,7 @@ import org.junit.Test
 
 /**
  * t057: the Call Report V2 flush contract (drain + linger) awaited before a call
- * foreground service stops. The shared reporting runtime 0.2.8 exposes no
+ * foreground service stops. The shared reporting runtime 0.2.9 exposes no
  * acknowledgement or in-flight count (`V2RuntimeSnapshot` carries pending/dropped/
  * queued-byte counters only; transport-ws has no per-frame acks), so a flush is
  * exactly the existing drain plus the existing proxy-forwarding linger.
