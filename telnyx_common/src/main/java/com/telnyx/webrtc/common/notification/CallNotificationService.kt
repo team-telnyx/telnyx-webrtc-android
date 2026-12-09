@@ -129,7 +129,7 @@ class CallNotificationService @RequiresApi(Build.VERSION_CODES.O) constructor(
             )
 
             // End call intent
-            val endCallIntent = Intent(context, CallNotificationReceiver::class.java)
+            val endCallIntent = Intent(context, notificationReceiverClass)
             endCallIntent.putExtra(NOTIFICATION_ACTION, NotificationState.CANCEL.ordinal)
             endCallIntent.putExtra(NOTIFICATION_SURFACE,
                 CallReportV2NativePushObservation.SURFACE_ANDROID_CALLSTYLE)
