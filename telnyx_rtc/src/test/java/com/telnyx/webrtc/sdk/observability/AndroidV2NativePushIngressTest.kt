@@ -626,6 +626,17 @@ every { client.callReportV2ObservedPushProvider } returns
             assertEquals("new", payload["last_state"]!!.jsonPrimitive.content)
             assertEquals(486.0, payload["sip_code"]!!.jsonPrimitive.double, 0.0)
             assertEquals(800.0, payload["duration_ms"]!!.jsonPrimitive.double, 0.0)
+            // The push-only call never emitted call_started from started(), so the missed
+            // cleanup starts the lease inbound once, before the decline action and the end.
+            val started = events.filter { it["name"]!!.jsonPrimitive.content == "call_started" }
+            assertEquals(1, started.size)
+            assertEquals(pushCallId.toString(), started.single()["ids"]!!.jsonObject["call_id"]!!.jsonPrimitive.content)
+            assertEquals("inbound",
+                started.single()["payload"]!!.jsonObject["options"]!!.jsonObject["direction"]!!.jsonPrimitive.content)
+            val states = events.filter { it["name"]!!.jsonPrimitive.content == "call_state" }
+            assertEquals(1, states.size)
+            assertEquals("new", states.single()["payload"]!!.jsonObject["state"]!!.jsonPrimitive.content)
+            assertTrue(events.indexOf(started.single()) < events.indexOf(ended.single()))
             // A4: the missed cleanup also reports the SDK decline action for the same
             // push call, attributed to the pending lease (call_id = push metadata call id).
             val action = events.filter { it["name"]!!.jsonPrimitive.content == "call_action" }.single()
@@ -639,16 +650,24 @@ every { client.callReportV2ObservedPushProvider } returns
             sink.pushObservation(processingResult())
             val after = pushEvents(params(capture.capturedFrames()), "push_notification").last()
             assertNull(after["ids"]!!.jsonObject["call_id"])
-            // The invite-timeout cleanup classifies ORIGINATOR_CANCEL/487 as cancelled.
+            // A remote cancel of an unanswered inbound call maps to remote_hangup, like
+            // iOS and web: only a local teardown stays cancelled.
             val second = java.util.UUID.randomUUID()
             sink.pushPendingCall(second)
             sink.releasePendingPushCall(resolved = false,
                 terminated = com.telnyx.webrtc.sdk.model.CallTerminationReason(
                     cause = "ORIGINATOR_CANCEL", causeCode = 487, sipCode = 487, sipReason = "Request Terminated"))
-            val secondEnd = params(capture.capturedFrames())
-                .filter { it["name"]!!.jsonPrimitive.content == "call_ended" }.last()
+            val secondEvents = params(capture.capturedFrames())
+            val secondEnd = secondEvents.filter { it["name"]!!.jsonPrimitive.content == "call_ended" }.last()
             assertEquals(second.toString(), secondEnd["ids"]!!.jsonObject["call_id"]!!.jsonPrimitive.content)
-            assertEquals("cancelled", secondEnd["payload"]!!.jsonObject["end_reason"]!!.jsonPrimitive.content)
+            assertEquals("remote_hangup", secondEnd["payload"]!!.jsonObject["end_reason"]!!.jsonPrimitive.content)
+            val secondStarts = secondEvents.filter {
+                it["name"]!!.jsonPrimitive.content == "call_started" &&
+                    it["ids"]!!.jsonObject["call_id"]!!.jsonPrimitive.content == second.toString() }
+            assertEquals(1, secondStarts.size)
+            assertEquals("inbound",
+                secondStarts.single()["payload"]!!.jsonObject["options"]!!.jsonObject["direction"]!!.jsonPrimitive.content)
+            assertTrue(secondEvents.indexOf(secondStarts.single()) < secondEvents.indexOf(secondEnd))
             // A session teardown with no observed cause stays cancelled, not failed.
             val third = java.util.UUID.randomUUID()
             sink.pushPendingCall(third)
@@ -739,6 +758,15 @@ every { client.callReportV2ObservedPushProvider } returns
                 events.count { it["name"]!!.jsonPrimitive.content == "call_action" })
             assertEquals("exactly one terminal record", 1,
                 events.count { it["name"]!!.jsonPrimitive.content == "call_ended" })
+            // The declined push-only call also carries exactly one inbound call_started
+            // before the end record, even though the decline action was already recorded.
+            val starts = events.filter { it["name"]!!.jsonPrimitive.content == "call_started" }
+            assertEquals(1, starts.size)
+            assertEquals(pushCallId.toString(), starts.single()["ids"]!!.jsonObject["call_id"]!!.jsonPrimitive.content)
+            assertEquals("inbound",
+                starts.single()["payload"]!!.jsonObject["options"]!!.jsonObject["direction"]!!.jsonPrimitive.content)
+            assertTrue(events.indexOf(starts.single()) < events.indexOf(events.single {
+                it["name"]!!.jsonPrimitive.content == "call_ended" }))
         } finally { capture.shutdown() }
     }
 
@@ -758,9 +786,11 @@ every { client.callReportV2ObservedPushProvider } returns
             assertEquals("no record is invented for the pending call_id when the real call takes over",
                 0, events.count { it["name"]!!.jsonPrimitive.content == "call_ended" &&
                     it["ids"]!!.jsonObject["call_id"]!!.jsonPrimitive.content == pushCallId.toString() })
-            assertEquals("real call record carries the signaling id",
-                "signaling-call", events.last { it["name"]!!.jsonPrimitive.content == "call_started" }
-                    ["ids"]!!.jsonObject["call_id"]!!.jsonPrimitive.content)
+            // The real call owns the only call_started: the resolved push lease never emits
+            // a synthetic start, so the answered flow keeps exactly one.
+            val starts = events.filter { it["name"]!!.jsonPrimitive.content == "call_started" }
+            assertEquals(1, starts.size)
+            assertEquals("signaling-call", starts.single()["ids"]!!.jsonObject["call_id"]!!.jsonPrimitive.content)
             // Pre-call attribution is over: an SDK-wide observation fans out to the real call.
             sink.pushObservation(processingResult())
             val after = pushEvents(params(capture.capturedFrames()), "push_notification").last()

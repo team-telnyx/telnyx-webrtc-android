@@ -166,7 +166,7 @@ class AndroidV2Capture(private val client: TelnyxClient,
                 terminated?.causeCode in listOf(18, 19) || terminated?.sipCode in MISSED_NO_ANSWER_SIP_CODES ->
                 CallEndReason.NO_ANSWER
             terminated?.cause?.uppercase(Locale.ROOT) == "ORIGINATOR_CANCEL" || terminated?.causeCode == 487 ||
-                terminated?.sipCode == 487 -> CallEndReason.CANCELLED
+                terminated?.sipCode == 487 -> CallEndReason.REMOTE_HANGUP
             terminated?.cause?.uppercase(Locale.ROOT) == "NORMAL_CLEARING" || terminated?.causeCode == 16 ->
                 CallEndReason.REMOTE_HANGUP
             (terminated?.sipCode ?: 0) >= 400 -> CallEndReason.FAILED
@@ -515,6 +515,11 @@ class AndroidV2Capture(private val client: TelnyxClient,
             val actionEmitted = pendingPushActionEmitted
             pendingPushActionEmitted = false
             val timestamp = clock.wallTimestamp()
+            // A push-only call that never became a real Call never emitted call_started, so
+            // the backend has no direction. Emit the inbound start on this lease exactly
+            // once, before the decline action and the end record. A lease adopted by a real
+            // Call already carries call_started from started(), so it never reaches here.
+            emitPendingPushStart(timestamp, lease)
             if (NATIVE_V2_TYPED_PUSH_SUPPORTED && !actionEmitted) {
                 val actionJson = buildJsonObject {
                     put("action", CallReportV2NativePushObservation.CALL_ACTION_DECLINE)
@@ -534,6 +539,22 @@ class AndroidV2Capture(private val client: TelnyxClient,
                 sip_reason = terminated?.sipReason, last_state = CallState.NEW, answered = false,
                 duration_ms = (endedAt - (pendingPushBeganAt ?: endedAt)).coerceAtLeast(0).toDouble(),
                 metrics_samples = 0.0, totals = totals?.toCallTotals() ?: zero)), timestamp, lease)
+        }
+
+        /** Mirrors the real-call call_started options for a push-only call: inbound, no app options. */
+        private suspend fun emitPendingPushStart(timestamp: String, lease: V2CallLease) {
+            runtime.observe(EventPayload.CallStarted(CallStartedPayload(CallOptions(
+                direction = CallOptionsDirection.INBOUND,
+                caller_number = null, caller_name = null, destination_number = null,
+                audio = BooleanOrConstraints.Enabled(true), video = BooleanOrConstraints.Enabled(false),
+                trickle_ice = false, force_relay_candidate = null, prefetch_ice_candidates = null,
+                keep_connection_alive_on_socket_close = null, custom_ice_servers = false,
+                ice_servers_count = 0.0, use_stereo = null, use_sdp_as_bandwidth = null,
+                remote_element_provided = null, local_element_provided = null, mic_id_provided = false,
+                speaker_id_provided = null, camera_id_provided = null, is_reattach = false,
+                preferred_codecs = null, custom_header_names = null),
+                buildJsonObject {}, sdk_options = v2CallSdkOptions())), timestamp, lease)
+            runtime.observe(EventPayload.CallState(CallStatePayload(CallState.NEW)), timestamp, lease)
         }
 
         override fun pushEvent(event: CallReportV2PushEvent) {
