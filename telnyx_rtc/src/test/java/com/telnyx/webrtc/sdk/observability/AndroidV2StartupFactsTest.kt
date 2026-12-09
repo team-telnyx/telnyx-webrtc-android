@@ -43,7 +43,7 @@ every { client.callReportV2ObservedPushProvider } returns
     }
 
     private fun captureWith(client: TelnyxClient, facts: V2StartupFacts, constructing: Boolean = true): AndroidV2Capture =
-        AndroidV2Capture(client, constructing = constructing).also { it.startupFactsOverride = facts }
+        AndroidV2Capture(client, constructing = constructing, startupFacts = facts)
 
     private suspend fun startupOf(capture: AndroidV2Capture): kotlinx.serialization.json.JsonObject {
         val events = capture.capturedFrames().map { Json.parseToJsonElement(it).jsonObject.getValue("params").jsonObject }

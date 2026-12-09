@@ -92,6 +92,18 @@ class CallReportV2BootstrapWireTest : BaseTest() {
         return events
     }
 
+    /** Waits until the named event reaches the wire (or the deadline) so the assertion
+     * never races the sender's next flush on a slow runner. */
+    private fun awaitWireEvent(frames: CopyOnWriteArrayList<JsonObject>, name: String): List<JsonObject> {
+        val deadline = System.currentTimeMillis() + 5_000
+        var events = eventFrames(frames)
+        while (events.none { eventName(it) == name } && System.currentTimeMillis() < deadline) {
+            Thread.sleep(25)
+            events = eventFrames(frames)
+        }
+        return events
+    }
+
     private fun eventParams(frame: JsonObject): JsonObject = frame["params"]!!.jsonObject
     private fun eventName(frame: JsonObject): String = eventParams(frame)["name"]!!.jsonPrimitive.content
     private fun eventSequence(frame: JsonObject): Long = eventParams(frame)["sequence"]!!.jsonPrimitive.long
@@ -241,7 +253,10 @@ class CallReportV2BootstrapWireTest : BaseTest() {
             fixtureSignalingSocket(client)
             client.credentialLogin(CredentialConfig("fixture-user", "fixture-secret", null, null, null, null, null))
             assertTrue("telemetry login must be accepted on the loopback wire", loginAccepted.await(5, TimeUnit.SECONDS))
-            val wire = awaitWireTelemetry(frames, minCount = 1)
+            // Await the positive marker itself: the login_started frame is flushed by the
+            // sender right after the telemetry login is answered, so asserting on a list that
+            // only holds the login frame would race the next flush on a slow runner.
+            val wire = awaitWireEvent(frames, name = "login_started")
             assertTrue(
                 "no historical creation pair may be replayed after disable/enable",
                 wire.none {

@@ -21,11 +21,12 @@ import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicLong
 
 /** Thin native integration. Shared runtime owns schemas, sequencing, metrics and independent transport. */
-class AndroidV2Capture(private val client: TelnyxClient,
+class AndroidV2Capture internal constructor(private val client: TelnyxClient,
     private val config: CallReportV2Config = CallReportV2Config(captureOnly = true, mirrorConsole = false),
     private val constructing: Boolean = false,
     clock: V2Clock = systemClock(),
-    private val suppressCreationEvents: Boolean = false) {
+    private val suppressCreationEvents: Boolean = false,
+    startupFacts: V2StartupFacts? = null) {
     private companion object {
         const val NANOS_PER_MS = 1_000_000L
         fun systemClock(): V2Clock = object : V2Clock {
@@ -71,10 +72,11 @@ class AndroidV2Capture(private val client: TelnyxClient,
         // replacement) so alternating observations can never emit every tick indefinitely.
         const val PLAYOUT_OBSERVATION_CAP = 6
     }
-    // t029: test-injectable startup facts. Public ABI is unchanged — this is an internal
-    // member; when unset, facts are read live from the host environment at emission time.
-    @set:JvmSynthetic
-    internal var startupFactsOverride: V2StartupFacts? = null
+    // t029: startup provenance. The facts must be held from construction: the creation
+    // events are enqueued by the constructor before any caller can observe them, so the
+    // emission must read a value that is already published (never a later write). When
+    // unset, facts are read live from the host environment at emission time.
+    private val startupFacts: V2StartupFacts? = startupFacts
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val clock = clock
@@ -1974,7 +1976,7 @@ class AndroidV2Capture(private val client: TelnyxClient,
      */
     private fun startupExtra(base: JsonObject? = null): JsonObject = buildJsonObject {
         base?.forEach { (key, value) -> put(key, value) }
-        put("startup", (startupFactsOverride ?: V2StartupFactsReader.read(client.context)).toJson())
+        put("startup", (startupFacts ?: V2StartupFactsReader.read(client.context)).toJson())
     }
 
     /**
