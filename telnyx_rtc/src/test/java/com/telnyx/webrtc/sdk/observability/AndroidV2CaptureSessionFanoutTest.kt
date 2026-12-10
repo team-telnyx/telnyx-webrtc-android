@@ -227,6 +227,29 @@ class AndroidV2CaptureSessionFanoutTest {
         } finally { capture.shutdown() }
     }
 
+    @Test fun `sdk warnings carry the JS name, sdk name, message and event fields`() = runBlocking {
+        val client = client("warnings"); val capture = AndroidV2Capture(client)
+        try {
+            val sink = client.callReportV2!!
+            val token = V2CaptureToken()
+            sink.started(token, "w-1", false, false, true, options)
+            sink.warning(com.telnyx.webrtc.sdk.model.TelnyxWarningRegistry.get(36003)!!, token,
+                extra = mapOf("reason" to "probe_timeout", "source" to "probe"))
+            sink.warning(com.telnyx.webrtc.sdk.model.TelnyxWarningRegistry.get(33002)!!, token)
+            val warnings = params(capture.capturedFrames()).named("call_warning").map { it.payload() }
+            val signaling = warnings.single { it["code"]!!.jsonPrimitive.double == 36003.0 }
+            assertEquals("signaling_recovery_required", signaling["name"]!!.jsonPrimitive.content)
+            val extra = signaling["extra"]!!.jsonObject
+            assertEquals("SIGNALING_RECOVERY_REQUIRED", extra["sdk_name"]!!.jsonPrimitive.content)
+            assertEquals("Signaling recovery required", extra["message"]!!.jsonPrimitive.content)
+            assertEquals("probe_timeout", extra["reason"]!!.jsonPrimitive.content)
+            assertEquals("probe", extra["source"]!!.jsonPrimitive.content)
+            val gathering = warnings.single { it["code"]!!.jsonPrimitive.double == 33002.0 }
+            assertEquals("ice_gathering_timeout", gathering["name"]!!.jsonPrimitive.content)
+            assertEquals(setOf("sdk_name", "message"), gathering["extra"]!!.jsonObject.keys)
+        } finally { capture.shutdown() }
+    }
+
     @Test fun `log lines are categorized like the JS SDK`() {
         fun cat(level: LogEntryLevel, message: String) = V2LogCategories.categorize(level, message)
         assertEquals(LogCategory.ICE_CANDIDATE_ERROR, cat(LogEntryLevel.ERROR, "ICE candidate error 701"))

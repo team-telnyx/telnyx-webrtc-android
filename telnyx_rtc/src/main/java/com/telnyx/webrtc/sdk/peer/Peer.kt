@@ -2652,7 +2652,7 @@ internal class Peer(
         signalingHealthMonitor = SignalingHealthMonitor(
             callId = callId,
             actions = peerRecoveryActions(),
-            onWarning = { warningCode -> emitCallWarning(warningCode.code) },
+            onWarning = { warningCode, extra -> client.emitWarning(warningCode.code, v2CaptureToken, extra = extra) },
             onError = { errorCode -> emitCallError(errorCode.code) },
         )
         scheduleRecoveryTickIfNeeded()

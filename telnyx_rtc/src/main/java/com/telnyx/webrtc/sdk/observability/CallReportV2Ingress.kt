@@ -165,8 +165,9 @@ internal interface CallReportV2Ingress {
     fun mediaError(token: V2CaptureToken) {}
     fun nativeFact(fact: V2NativeFact, token: V2CaptureToken? = null) {}
     fun error(error: com.telnyx.webrtc.sdk.model.TelnyxError, token: V2CaptureToken?) {}
+    // [extra]: the warning event's other fields (JS SwEvent.Warning reason/source...).
     fun warning(warning: com.telnyx.webrtc.sdk.model.TelnyxWarning, token: V2CaptureToken?,
-        measurement: V2WarningMeasurement? = null) {}
+        measurement: V2WarningMeasurement? = null, extra: Map<String, String> = emptyMap()) {}
     fun log(level: String, message: String) {}
     fun rpcFailed(id: String?, code: Int?, message: String, willRetry: Boolean) {}
     fun appState(background: Boolean) {}

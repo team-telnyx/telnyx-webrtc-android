@@ -55,6 +55,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         /** RFC 6455 1006: the connection closed without a close frame (browser code for a failed connect). */
         const val WEBSOCKET_ABNORMAL_CLOSURE = 1006.0
         const val KBPS_PER_MBPS = 1000.0
+        const val MAX_WARNING_EXTRA_LENGTH = 256
         val EXTRA_TIMINGS = setOf("ice_checking_ms", "peer_connecting_ms", "first_packet_sent_ms")
         val PEER_STATE_KINDS = listOf("signaling_state", "ice_gathering_state", "ice_connection_state", "peer_connection_state")
         val PEER_STATE_KEYS = mapOf("signaling_state" to "signaling_state", "ice_gathering_state" to "ice_gathering_state",
@@ -962,7 +963,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
     }
 
     fun AndroidV2Capture.warningImpl(warning: com.telnyx.webrtc.sdk.model.TelnyxWarning, token: V2CaptureToken?,
-            measurement: V2WarningMeasurement?) {
+            measurement: V2WarningMeasurement?, extra: Map<String, String> = emptyMap()) {
             val timestamp = clock.wallTimestamp()
             submit {
                 val call = token?.let { calls[it] }
@@ -970,8 +971,14 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                 val liveCalls = if (call != null) listOf(call) else calls.values.filter { it.terminal == null }
                 if (liveCalls.isNotEmpty()) {
                     liveCalls.forEach { live ->
-                        runtime.observe(EventPayload.CallWarning(CallWarningPayload(warning.code.toDouble(), warning.name,
-                            metric = measurement?.metric, value = measurement?.value, threshold = measurement?.threshold)), timestamp, live.lease, telnyxLegId = live.legId, telnyxSessionId = live.providerSessionId)
+                        // JS warningPayload: lower-case name, the SDK name and message plus the
+                        // event's other fields under extra.
+                        runtime.observe(EventPayload.CallWarning(CallWarningPayload(warning.code.toDouble(), warning.name.lowercase(),
+                            metric = measurement?.metric, value = measurement?.value, threshold = measurement?.threshold,
+                            extra = buildJsonObject {
+                                put("sdk_name", warning.name); put("message", warning.message)
+                                extra.forEach { (key, value) -> put(key, value.take(MAX_WARNING_EXTRA_LENGTH)) }
+                            })), timestamp, live.lease, telnyxLegId = live.legId, telnyxSessionId = live.providerSessionId)
                     }
                 } else {
                     // V2 has call_warning, not sdk_warning. Session warnings stay SDK-scoped logs.
@@ -1881,7 +1888,8 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         override fun error(error: com.telnyx.webrtc.sdk.model.TelnyxError, token: V2CaptureToken?) = with(SessionIngressOps) { errorImpl(error, token) }
 
         override fun warning(warning: com.telnyx.webrtc.sdk.model.TelnyxWarning, token: V2CaptureToken?,
-            measurement: V2WarningMeasurement?) = with(SessionIngressOps) { warningImpl(warning, token, measurement) }
+            measurement: V2WarningMeasurement?, extra: Map<String, String>) =
+            with(SessionIngressOps) { warningImpl(warning, token, measurement, extra) }
 
         override suspend  fun awaitDrain(timeoutMs: Long) = with(SessionIngressOps) { awaitDrainImpl(timeoutMs) }
 

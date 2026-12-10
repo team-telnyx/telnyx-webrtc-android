@@ -50,7 +50,8 @@ internal class SignalingHealthMonitor(
     private val clock: () -> Long = System::currentTimeMillis,
     private val random: Random = Random.Default,
     private val actions: Actions,
-    private val onWarning: (TelnyxWarningCode) -> Unit = {},
+    // The warning and its JS event fields (reason, source).
+    private val onWarning: (TelnyxWarningCode, Map<String, String>) -> Unit = { _, _ -> },
     private val onError: (TelnyxErrorCode) -> Unit = {},
 ) {
 
@@ -432,7 +433,7 @@ internal class SignalingHealthMonitor(
                 restartStartedAtMs = clock()
                 // JS parity (VSDK-393): media-only recovery underway
                 // (signaling healthy, ICE restart requested).
-                onWarning(TelnyxWarningCode.MEDIA_RECOVERY_REQUIRED)
+                onWarning(TelnyxWarningCode.MEDIA_RECOVERY_REQUIRED, mapOf("reason" to trigger))
                 actions.startIceRestart(generation.get())
             }
             else -> startProbe(trigger = trigger, purpose = ProbePurpose.MEDIA_RECOVERY)
@@ -665,7 +666,8 @@ internal class SignalingHealthMonitor(
         transitionTo(State.REATTACHING, "reattach_$reason")
         // JS parity (VSDK-393): signaling is unhealthy, socket-level
         // recovery is being forced (JS _triggerSignalingRecovery).
-        onWarning(TelnyxWarningCode.SIGNALING_RECOVERY_REQUIRED)
+        onWarning(TelnyxWarningCode.SIGNALING_RECOVERY_REQUIRED,
+            mapOf("reason" to reason, "source" to if (reason.startsWith("probe")) "probe" else "peer_failure"))
 
         if (evaluateRelayFallback) {
             relayEvaluationStartedAtMs = clock()

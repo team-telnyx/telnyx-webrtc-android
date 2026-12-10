@@ -574,9 +574,10 @@ class TelnyxClient private constructor(
      *   the warning; null stays null in the report — never a fabricated constant.
      */
     internal fun emitWarning(code: Int, token: com.telnyx.webrtc.sdk.observability.V2CaptureToken? = null,
-        measurement: com.telnyx.webrtc.sdk.observability.V2WarningMeasurement? = null) {
+        measurement: com.telnyx.webrtc.sdk.observability.V2WarningMeasurement? = null,
+        extra: Map<String, String> = emptyMap()) {
         val warning = TelnyxWarningRegistry.get(code) ?: return
-        runCatching { callReportV2?.warning(warning, token, measurement) }
+        runCatching { callReportV2?.warning(warning, token, measurement, extra) }
         _warningFlow.tryEmit(warning)
     }
 
@@ -1721,7 +1722,7 @@ class TelnyxClient private constructor(
             Logger.w(
                 message = "Multiple active calls detected: ${otherActiveCalls.size} existing call(s) while adding ${call.currentSignalingCallId()}"
             )
-            emitWarning(TelnyxWarningCode.MULTIPLE_ACTIVE_CALLS_DETECTED.code)
+            emitWarning(TelnyxWarningCode.MULTIPLE_ACTIVE_CALLS_DETECTED.code, call.v2CaptureToken)
         }
         calls[call.currentSignalingCallId()] = call
     }
