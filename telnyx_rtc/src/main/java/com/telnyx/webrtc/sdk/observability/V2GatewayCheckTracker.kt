@@ -6,7 +6,7 @@ import com.google.gson.JsonParser
 /** Correlates only requested gateway checks, never unsolicited gateway notifications. */
 internal class V2GatewayCheckTracker(
     private val started: (String) -> Unit,
-    private val result: (String, String) -> Unit,
+    private val result: (String, String, String?) -> Unit,
     private val failed: (String, String, Boolean) -> Unit
 ) {
     private val pending = mutableSetOf<String>()
@@ -40,10 +40,9 @@ internal class V2GatewayCheckTracker(
             // Server error text can contain credentials or payloads; report a stable reason only.
             failed(id, "Gateway check rejected by server", willRetry)
         } else {
-            val state = runCatching {
-                frame.getAsJsonObject("result").getAsJsonObject("params").get("state").asString
-            }.getOrNull()
-            if (state != null) result(id, state)
+            val params = runCatching { frame.getAsJsonObject("result").getAsJsonObject("params") }.getOrNull()
+            val state = runCatching { params?.get("state")?.asString }.getOrNull()
+            if (state != null) result(id, state, params?.toString())
             else failed(id, "Gateway check response missing state", false)
         }
     }

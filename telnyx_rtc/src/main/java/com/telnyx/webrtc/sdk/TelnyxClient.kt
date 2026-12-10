@@ -410,6 +410,8 @@ class TelnyxClient private constructor(
     // t027: region applied to the current connection (null until a non-AUTO region is configured),
     // reported in sdk-creation and socket lifecycle events.
     internal var v2RegionHint: String? = null
+    // JS sdk_options.region: the region the current login configuration asked for, "auto" included.
+    internal var v2ConfiguredRegion: String? = null
     // t027: latest outstanding LOGIN publication (rpc id + owning socket + auth epoch),
     // guarded by the same monitor as the commit in onLoginResponseConfirmedImpl so the
     // response-to-session transition is linearizable.
@@ -2395,6 +2397,7 @@ class TelnyxClient private constructor(
             providedServerConfig.host
         }
 
+        v2ConfiguredRegion = credentialConfig.region.value
         if (credentialConfig.region != Region.AUTO) {
             v2RegionHint = credentialConfig.region.value
             providedHostAddress = "${credentialConfig.region.value}.$providedHostAddress"
@@ -2510,6 +2513,7 @@ class TelnyxClient private constructor(
             providedServerConfig.host
         }
 
+        v2ConfiguredRegion = tokenConfig.region.value
         if (tokenConfig.region != Region.AUTO) {
             v2RegionHint = tokenConfig.region.value
             providedHostAddress = "${tokenConfig.region.value}.$providedHostAddress"
@@ -2951,6 +2955,7 @@ class TelnyxClient private constructor(
         // recorder session under the same guard) BEFORE any new capture auth/clear
         // effect, so an older response can never bind under an already-new auth.
         v2NotePendingLogin(uuid, targetSocket)
+        callReportV2?.loginRpc(uuid)
         callReportV2?.authenticate("sip_credentials", user, password)
         reportPendingPushAttachStarted(uuid)
         targetSocket.send(loginMessage)
@@ -3201,6 +3206,7 @@ class TelnyxClient private constructor(
         }
         // t027 B-WIN: owner publication precedes the capture auth (see above).
         v2NotePendingLogin(uuid, targetSocket)
+        callReportV2?.loginRpc(uuid)
         callReportV2?.authenticate("token", null, token)
         reportPendingPushAttachStarted(uuid)
         targetSocket.send(loginMessage)
@@ -3285,6 +3291,7 @@ class TelnyxClient private constructor(
         }
         // t027 B-WIN: owner publication precedes the capture auth (see above).
         v2NotePendingLogin(uuid, targetSocket)
+        callReportV2?.loginRpc(uuid)
         callReportV2?.authenticate("anonymous", targetId, targetType)
         targetSocket.send(loginMessage)
     }
@@ -3487,6 +3494,7 @@ class TelnyxClient private constructor(
         }
         // t027 B-WIN: owner publication precedes the capture auth (see above).
         v2NotePendingLogin(uuid, targetSocket)
+        callReportV2?.loginRpc(uuid)
         callReportV2?.authenticate("sip_credentials", user, password)
         targetSocket.send(loginMessage)
     }
@@ -3564,6 +3572,7 @@ class TelnyxClient private constructor(
         }
         // t027 B-WIN: owner publication precedes the capture auth (see above).
         v2NotePendingLogin(uuid, targetSocket)
+        callReportV2?.loginRpc(uuid)
         callReportV2?.authenticate("token", null, token)
         targetSocket.send(loginMessage)
     }
@@ -3811,17 +3820,17 @@ class TelnyxClient private constructor(
             if (ok) v2PendingGateway = null
             ok
         }
-        processGatewayState(gatewayState, sessionId, regedCorrelated = correlated)
+        processGatewayState(gatewayState, sessionId, regedCorrelated = correlated, source = "result")
     }
 
     override fun onGatewayStateReceived(gatewayState: String, receivedSessionId: String?) {
         // Uncorrelated gateway states (server pushes) are observations: a pushed
         // REGED can never complete a registration (no outstanding correlated RPC).
-        processGatewayState(gatewayState, receivedSessionId, regedCorrelated = false)
+        processGatewayState(gatewayState, receivedSessionId, regedCorrelated = false, source = "notification")
     }
 
-    private fun processGatewayState(gatewayState: String, sessionId: String?, regedCorrelated: Boolean) {
-        callReportV2?.gateway(gatewayState)
+    private fun processGatewayState(gatewayState: String, sessionId: String?, regedCorrelated: Boolean, source: String) {
+        callReportV2?.gateway(gatewayState, source)
         when (gatewayState) {
             GatewayState.REGED.state -> processRegisteredGateway(sessionId, regedCorrelated)
             GatewayState.NOREG.state -> reportGatewayFailure()

@@ -27,7 +27,9 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
     private val constructing: Boolean = false,
     clock: V2Clock = systemClock(),
     private val suppressCreationEvents: Boolean = false,
-    startupFacts: V2StartupFacts? = null) {
+    startupFacts: V2StartupFacts? = null,
+    /** JS sdk_created permissions, devices and RTP capabilities; injectable for tests. */
+    private val startupMedia: (android.content.Context) -> JsonObject = V2StartupMedia::facts) {
     private companion object {
         const val NANOS_PER_MS = 1_000_000L
         fun systemClock(): V2Clock = object : V2Clock {
@@ -63,6 +65,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         val PEER_STATE_KEYS = mapOf("signaling_state" to "signaling_state", "ice_gathering_state" to "ice_gathering_state",
             "ice_connection_state" to "ice_connection_state", "peer_connection_state" to "connection_state")
         const val MAX_PROVIDER_ID_LENGTH = 128
+        const val MAX_ICE_SERVERS = 8
         const val MAX_CANDIDATE_LENGTH = 4096
         const val MAX_CANDIDATES_PER_DESCRIPTION = 256
         const val MAX_CANDIDATES_PER_CALL = 512
@@ -146,13 +149,19 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         // W37 (JS call_ended.extra): peers seen, emitted candidates, the peer states at hangup
         // and the remote BYE's sip_call_id.
         var peerConnections: Int = 0, var localCandidates: Int = 0, var remoteCandidates: Int = 0,
-        var hangupPeer: JsonObject? = null, var sipCallId: String? = null)
+        var hangupPeer: JsonObject? = null, var sipCallId: String? = null,
+        // W43 (JS Call._lastPair): the last reported selected pair, kept across peer replacement
+        // so the first pair on a recovered peer still names the pair it replaced.
+        var lastPair: Pair<com.telnyx.webrtc.mobile.shared.observability.contract.v2.IceCandidate?,
+            com.telnyx.webrtc.mobile.shared.observability.contract.v2.IceCandidate?>? = null)
     private var login = LoginType.SIP_CREDENTIALS
     private var loginMethod: LoginMethod = LoginMethod.SipCredentials("")
     private var readyAttempt = -1.0
     private var socketAttempts = 0.0
     private var loginAttempts = 0.0
     private var loginRpcId: String? = null
+    /** JS login_started.extra.rpc_id: the login RPC id announced just before authenticate(). */
+    private var announcedLoginRpc: String? = null
     private var loginAt: Long? = null
     private var loginSucceededAt: Long? = null
     /** Params of the latest inbound REGED answer, reported on the next client_ready (JS parity). */
@@ -188,7 +197,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
     private var deviceInventory: List<V2AudioDevice>? = null
     private var outputDevice: V2AudioDevice? = null
     private var appState: AppState? = null
-    private data class GatewayCheck(val number: Double, val began: Long)
+    private data class GatewayCheck(val number: Double, val began: Long, val rpcId: String)
     private var gatewayChecks = mutableMapOf<String, GatewayCheck>()
     private var gatewayCheckCount = 0.0
     private val calls = mutableMapOf<V2CaptureToken, Capture>()
@@ -279,14 +288,14 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
 
 
     fun AndroidV2Capture.candidateImpl(token: V2CaptureToken, sdp: String, remote: Boolean, ufrag: String?, signaled: Boolean?,
-            serverUrl: String?, adapterType: PeerConnection.AdapterType?) {
+            serverUrl: String?, adapterType: PeerConnection.AdapterType?, line: V2CandidateLine) {
             if (sdp.length > MAX_CANDIDATE_LENGTH) return
             val timestamp = clock.wallTimestamp()
             val observedAt = clock.monotonicMs()
             val observedUfrag = Regex("(?:^| )ufrag ([^ ]+)").find(sdp)?.groupValues?.get(1)?.take(MAX_DETAIL_LENGTH) ?: ufrag?.take(MAX_DETAIL_LENGTH)
             submit { calls[token]?.let { call ->
                 updateIceGeneration(call, observedUfrag, remote)
-                emitCandidate(call, sdp, remote, timestamp, signaled, observedAt, serverUrl, adapterType)
+                emitCandidate(call, sdp, remote, timestamp, signaled, observedAt, serverUrl, adapterType, line)
             } }
     }
 
@@ -473,6 +482,13 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                 // count in ice_servers_count (provenance, not the runtime peer state).
                 extra = buildJsonObject {
                     put("ice_servers_configured_count", options.configuredIceServerCount.toDouble())
+                    // JS call_started.extra.ice_servers: urls and whether a credential exists, never the credential.
+                    if (options.iceServers.isNotEmpty()) put("ice_servers", buildJsonArray {
+                        options.iceServers.take(MAX_ICE_SERVERS).forEach { (url, credential) ->
+                            add(buildJsonObject { put("url", url.take(MAX_DETAIL_LENGTH)); put("has_credential", credential) })
+                        }
+                    })
+                    previousNetwork?.let { put("online", it.second) }
                 })), timestamp, capture.lease)
                 // JS parity (E1): an outbound call's state path starts at new (previous new).
                 // JS parity: every non-recovered call starts at new (previous new); an inbound
@@ -803,7 +819,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
 
     suspend fun AndroidV2Capture.emitCandidate(call: Capture, sdp: String, remote: Boolean, timestamp: String,
         signaled: Boolean? = null, observedAt: Long? = null, serverUrl: String? = null,
-        adapterType: PeerConnection.AdapterType? = null) {
+        adapterType: PeerConnection.AdapterType? = null, line: V2CandidateLine? = null) {
         val parsed = V2NativeMedia.candidate(sdp, remote, if (remote) call.remoteIceGeneration else call.iceGeneration,
             serverUrl, adapterType) ?: return
         // Local: time since the observed gathering start; remote: since the remote description arrived.
@@ -811,7 +827,8 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         else call.gatheringStartedAt?.let { observedAt?.minus(it) }
         // Preserve the first observation only: never invent a second false→true candidate occurrence.
         val candidate = parsed.copy(signaled = signaled.takeUnless { remote },
-            since_gathering_started_ms = sinceMs?.toDouble()?.takeIf { it >= 0 && it.isFinite() })
+            since_gathering_started_ms = sinceMs?.toDouble()?.takeIf { it >= 0 && it.isFinite() },
+            extra = candidateExtra(parsed.extra, line, call.peerStates["ice_gathering_state"].takeUnless { remote }))
         val fingerprint = java.security.MessageDigest.getInstance("SHA-256").digest(sdp.removePrefix("a=").trim().split(Regex("\\s+")).take(V2NativeMedia.CANDIDATE_CORE_FIELDS).joinToString(" ").toByteArray())
             .joinToString("") { "%02x".format(it) }
         val key = (if (remote) "remote:" else "local:") + fingerprint
@@ -821,6 +838,17 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         if (remote) call.remoteCandidates++ else call.localCandidates++
     }
 
+
+    /** JS ice_candidate extra: the m-line the candidate belongs to and the gathering state it arrived in. */
+    private fun candidateExtra(base: JsonObject?, line: V2CandidateLine?, gathering: String?): JsonObject? {
+        val extra = buildJsonObject {
+            base?.forEach { (key, value) -> put(key, value) }
+            line?.mid?.takeIf { it.isNotBlank() }?.let { put("sdp_mid", it.take(MAX_DETAIL_LENGTH)) }
+            line?.mLineIndex?.takeIf { it >= 0 }?.let { put("sdp_m_line_index", it) }
+            gathering?.let { put("ice_gathering_state", it) }
+        }
+        return extra.takeIf { it.isNotEmpty() }
+    }
 
     suspend fun AndroidV2Capture.emitMedia(call: Capture, media: CallMediaChangedPayload, timestamp: String, observedAt: Long, pairId: String?) {
         val previous = call.media
@@ -906,9 +934,14 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
 
     private suspend fun AndroidV2Capture.observeMedia(call: Capture, media: CallMediaChangedPayload,
         previous: CallMediaChangedPayload?, changed: List<MediaChange>, extra: JsonObject, timestamp: String) {
+        val pairMoved = MediaChange.CANDIDATE_PAIR in changed
+        val lastPair = call.lastPair?.takeIf { pairMoved && it != (media.local_candidate to media.remote_candidate) }
+        if (pairMoved && (media.local_candidate != null || media.remote_candidate != null)) {
+            call.lastPair = media.local_candidate to media.remote_candidate
+        }
         val payload = media.copy(changed = changed, extra = extra,
-            previous_local_candidate = previous?.local_candidate.takeIf { MediaChange.CANDIDATE_PAIR in changed },
-            previous_remote_candidate = previous?.remote_candidate.takeIf { MediaChange.CANDIDATE_PAIR in changed },
+            previous_local_candidate = (previous?.local_candidate ?: lastPair?.first).takeIf { pairMoved },
+            previous_remote_candidate = (previous?.remote_candidate ?: lastPair?.second).takeIf { pairMoved },
             previous_ice_state = previous?.ice_state?.takeIf { MediaChange.ICE_STATE in changed && it != media.ice_state },
             previous_dtls_state = previous?.dtls_state?.takeIf { MediaChange.DTLS_STATE in changed && it != media.dtls_state })
         runtime.observe(EventPayload.CallMediaChanged(payload), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
@@ -1159,7 +1192,8 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             val timestamp = clock.wallTimestamp()
             submit { runtime.observe(EventPayload.SdkCreated(SdkCreatedPayload(durationMs.coerceAtLeast(0).toDouble(),
                 listOf(client.callReportV2InstanceId),
-                extra = startupExtra())), timestamp, noActiveCall = true) }
+                extra = startupExtra(runCatching { startupMedia(client.context) }.getOrNull()))),
+                timestamp, noActiveCall = true) }
     }
 
     fun AndroidV2Capture.creationFailedImpl(errorName: String) {
@@ -1240,8 +1274,9 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             val timestamp = clock.wallTimestamp(); val began = clock.monotonicMs()
             submit {
                 if (id in gatewayChecks || gatewayChecks.size >= MAX_GATEWAY_CHECKS) return@submit
-                val check = GatewayCheck(++gatewayCheckCount, began); gatewayChecks[id] = check
-                runtime.observe(EventPayload.GatewayCheckStarted(GatewayCheckStartedPayload(check.number)), timestamp)
+                val check = GatewayCheck(++gatewayCheckCount, began, id.take(MAX_PROVIDER_ID_LENGTH)); gatewayChecks[id] = check
+                runtime.observe(EventPayload.GatewayCheckStarted(GatewayCheckStartedPayload(check.number,
+                    extra = buildJsonObject { put("rpc_id", check.rpcId) })), timestamp)
                 scope.launch {
                     delay(GATEWAY_CHECK_TIMEOUT_MS)
                     submit expire@ {
@@ -1254,13 +1289,16 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             }
     }
 
-    fun AndroidV2Capture.gatewayCheckResultImpl(id: String, state: String) {
+    fun AndroidV2Capture.gatewayCheckResultImpl(id: String, state: String, serverResult: String?) {
             val timestamp = clock.wallTimestamp(); val observedAt = clock.monotonicMs()
             submit {
                 val check = gatewayChecks.remove(id) ?: return@submit
                 val mapped = GatewayState.values().firstOrNull { it.name == state } ?: GatewayState.UNKNOWN
                 runtime.observe(EventPayload.GatewayCheckSucceeded(GatewayCheckSucceededPayload(check.number, mapped, state,
-                    (observedAt - check.began).coerceAtLeast(0).toDouble())), timestamp)
+                    (observedAt - check.began).coerceAtLeast(0).toDouble(), extra = buildJsonObject {
+                        put("rpc_id", check.rpcId)
+                        v2GatewayServerResult(serverResult)?.let { put("server_result", it) }
+                    })), timestamp)
             }
     }
 
@@ -1318,7 +1356,11 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                 // nothing to resume, so it stays null (never the freshly generated id).
                 runtime.observe(EventPayload.LoginStarted(LoginStartedPayload(loginMethod, reconnect,
                     resume_session_id = if (reconnect) client.sessid.takeIf { it.isNotBlank() } else null,
-                    extra = buildJsonObject { put("attempt", loginAttempts) })), timestamp)
+                    extra = buildJsonObject {
+                        put("attempt", loginAttempts)
+                        announcedLoginRpc?.let { put("rpc_id", it) }
+                    })), timestamp)
+                announcedLoginRpc = null
             }
     }
 
@@ -1582,11 +1624,12 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             socket_attempts = socketAttempts, login_attempts = loginAttempts)), timestamp)
     }
 
-    fun AndroidV2Capture.gatewayImpl(state: String) {
+    fun AndroidV2Capture.gatewayImpl(state: String, source: String?) {
             val timestamp = clock.wallTimestamp()
             submit {
                 val mapped = GatewayState.values().firstOrNull { it.name == state } ?: GatewayState.UNKNOWN
-                runtime.observe(EventPayload.GatewayState(GatewayStatePayload(mapped, state, previousGateway)), timestamp)
+                runtime.observe(EventPayload.GatewayState(GatewayStatePayload(mapped, state, previousGateway,
+                    extra = buildJsonObject { source?.let { put("source", it) } })), timestamp)
                 previousGateway = mapped
             }
     }
@@ -2027,7 +2070,8 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
 
         override fun gatewayCheckStarted(id: String) = with(SessionIngressOps) { gatewayCheckStartedImpl(id) }
 
-        override fun gatewayCheckResult(id: String, state: String) = with(SessionIngressOps) { gatewayCheckResultImpl(id, state) }
+        override fun gatewayCheckResult(id: String, state: String, serverResult: String?) =
+            with(SessionIngressOps) { gatewayCheckResultImpl(id, state, serverResult) }
 
         override fun gatewayCheckFailed(id: String, message: String, willRetry: Boolean) = with(SessionIngressOps) { gatewayCheckFailedImpl(id, message, willRetry) }
 
@@ -2046,7 +2090,8 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         }
 
         override fun candidate(token: V2CaptureToken, sdp: String, remote: Boolean, ufrag: String?, signaled: Boolean?,
-            serverUrl: String?, adapterType: PeerConnection.AdapterType?) = with(CallIngressOps) { candidateImpl(token, sdp, remote, ufrag, signaled, serverUrl, adapterType) }
+            serverUrl: String?, adapterType: PeerConnection.AdapterType?, sdpMid: String?, sdpMLineIndex: Int?) =
+            with(CallIngressOps) { candidateImpl(token, sdp, remote, ufrag, signaled, serverUrl, adapterType, V2CandidateLine(sdpMid, sdpMLineIndex)) }
 
         override fun description(token: V2CaptureToken, sdp: String, remote: Boolean) = with(CallIngressOps) { descriptionImpl(token, sdp, remote) }
 
@@ -2078,6 +2123,8 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
 
         override fun stats(token: V2CaptureToken, report: RTCStatsReport) = with(CallIngressOps) { statsImpl(token, report) }
 
+        override fun loginRpc(id: String) = submit { announcedLoginRpc = id.take(MAX_PROVIDER_ID_LENGTH) }
+
         override fun authenticate(type: String, identity: String?, secret: String?) = with(SessionIngressOps) { authenticateImpl(type, identity, secret) }
 
         override fun connectChainStarted() = with(SessionIngressOps) { connectChainStartedImpl() }
@@ -2106,7 +2153,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
 
         override fun ready() = with(SessionIngressOps) { readyImpl() }
 
-        override fun gateway(state: String) = with(SessionIngressOps) { gatewayImpl(state) }
+        override fun gateway(state: String, source: String?) = with(SessionIngressOps) { gatewayImpl(state, source) }
 
         override fun timing(token: V2CaptureToken, field: String) = with(CallIngressOps) { timingImpl(token, field) }
 
@@ -2257,13 +2304,16 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
      * connect()/login() runs and stay at their honest null/empty defaults.
      */
     private fun v2SdkOptions(): SdkOptionsSnapshot {
-        val servers = listOfNotNull(client.providedTurn, client.providedStun)
-            .filter { it.isNotBlank() }
-            .map { IceServerInfo(V2NativeMedia.stripUrlCredentials(it.trim()), has_credential = false) }
+        // JS options.ice_servers: the effective plan a call uses (defaults included), with
+        // credential presence only. Before login configuration the SDK defaults apply.
+        val servers = com.telnyx.webrtc.sdk.peer.Peer.iceServerPlan(
+            client.providedTurn?.takeIf { it.isNotBlank() } ?: com.telnyx.webrtc.sdk.Config.DEFAULT_TURN,
+            client.providedStun?.takeIf { it.isNotBlank() } ?: com.telnyx.webrtc.sdk.Config.DEFAULT_STUN,
+        ).mapNotNull { entry -> V2NativeMedia.iceServerUrl(entry.url)?.let { IceServerInfo(it, has_credential = entry.withCredentials) } }
             .distinctBy { it.url }
         return SdkOptionsSnapshot(
             login = null, // login configuration is applied by a later authenticate(); null is honest here
-            region = client.v2RegionHint,
+            region = client.v2ConfiguredRegion ?: client.v2RegionHint,
             iceServers = servers,
             customIceServers = client.providedTurn != null || client.providedStun != null,
             logLevel = mapToSdkLogLevel(Logger.currentLevel),

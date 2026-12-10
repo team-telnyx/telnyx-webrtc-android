@@ -9,7 +9,7 @@ class V2GatewayCheckTrackerTest {
     private val events = mutableListOf<String>()
     private val tracker = V2GatewayCheckTracker(
         { events.add("start:$it") },
-        { id, state -> events.add("result:$id:$state") },
+        { id, state, _ -> events.add("result:$id:$state") },
         { id, message, retry -> events.add("failed:$id:$message:$retry") }
     )
 
@@ -23,6 +23,15 @@ class V2GatewayCheckTrackerTest {
         tracker.rejected(id)
         receive("""{"id":"a","result":{"params":{"state":"REGED"}}}""")
         assertEquals(listOf("start:a", "result:a:REGED"), events)
+    }
+
+    @Test fun `a correlated answer hands its params object on as the server result`() {
+        var seen: String? = null
+        val withParams = V2GatewayCheckTracker({}, { _, _, params -> seen = params }, { _, _, _ -> })
+        withParams.beforeWrite(request("a"))
+        withParams.received(JsonParser.parseString(
+            """{"id":"a","result":{"params":{"state":"REGED","dc":"fr5"}}}""").asJsonObject, false)
+        assertEquals("""{"state":"REGED","dc":"fr5"}""", seen)
     }
 
     @Test fun `unsolicited state and unrelated rpc replies do not manufacture checks`() {

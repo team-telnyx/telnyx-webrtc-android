@@ -121,7 +121,10 @@ data class Call(
                 rawCallOptions = rawCallOptions,
                 customHeaderNames = customHeaders?.keys?.sorted(),
                 preferredCodecs = preferredCodecs?.map { it.v2PreferredCodecName() },
-                useStereo = if (inbound) null else false))
+                useStereo = if (inbound) null else false,
+                iceServers = Peer.iceServerPlan(providedTurn, providedStun).mapNotNull { entry ->
+                    com.telnyx.webrtc.sdk.observability.V2NativeMedia.iceServerUrl(entry.url)?.let { it to entry.withCredentials }
+                }))
     }
     /**
      * JS parity (`media_permission`): records the microphone permission answer once per call

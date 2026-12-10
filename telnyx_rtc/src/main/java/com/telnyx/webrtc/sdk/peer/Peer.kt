@@ -279,6 +279,26 @@ internal class Peer(
             }
         }
 
+        /**
+         * JS sdk_created.extra.rtp_capabilities: the shared factory's audio/video sender and
+         * receiver capabilities (the factory every call uses), or null when WebRTC is unavailable.
+         */
+        internal fun rtpCapabilities(context: Context): Map<String, com.telnyx.webrtc.lib.RtpCapabilities>? =
+            runCatching {
+                initPeerConnectionFactory(context)
+                val factory = sharedPeerConnectionFactory
+                val audio = MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO
+                val video = MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO
+                mapOf(
+                    "audio_send" to factory.getRtpSenderCapabilities(audio),
+                    "audio_receive" to factory.getRtpReceiverCapabilities(audio),
+                    "video_send" to factory.getRtpSenderCapabilities(video),
+                    "video_receive" to factory.getRtpReceiverCapabilities(video),
+                )
+            }.getOrNull()
+
+        private const val ICE_ERROR_TEXT_MAX = 128
+
         /** Derives the UDP and TCP variants of a TURN URL (single source for Peer and reporting). */
         internal fun turnTransportVariants(turnUrl: String): Pair<String, String> {
             val udp = when {
@@ -745,7 +765,8 @@ internal class Peer(
                     // Native has no authoritative non-trickle SDP-freeze latch here, so omit it.
                     signaled = true.takeIf { useTrickleIce },
                     serverUrl = candidate.serverUrl?.takeIf { url -> url.isNotBlank() },
-                    adapterType = candidate.adapterType) }
+                    adapterType = candidate.adapterType,
+                    sdpMid = candidate.sdpMid, sdpMLineIndex = candidate.sdpMLineIndex) }
             }
             // Signal that the first candidate has been received (only once)
             if (!firstCandidateReceived) {
@@ -872,6 +893,16 @@ internal class Peer(
             // No forward to peerConnectionObserver: the internal PeerConnectionObserver
             // does not override onSelectedCandidatePairChanged, so the call was a
             // guaranteed no-op. Selected-pair data remains available via these logs.
+        }
+
+        // JS logs category ice_candidate_error: a STUN/TURN server answered a gathering request
+        // with an error. The candidate address stays out; the server URL loses any credentials.
+        override fun onIceCandidateError(event: com.telnyx.webrtc.lib.IceCandidateErrorEvent?) {
+            event ?: return
+            val url = com.telnyx.webrtc.sdk.observability.V2NativeMedia.iceServerUrl(event.url.orEmpty()) ?: "unknown"
+            v2Logger.w(tag = ICE_DIAG_TAG,
+                message = "ICE candidate error: ${event.errorCode} ${event.errorText.orEmpty().take(ICE_ERROR_TEXT_MAX)} " +
+                    "url=$url port=${event.port}")
         }
 
         override fun onAddStream(p0: MediaStream?) {
@@ -1359,7 +1390,8 @@ internal class Peer(
         // native add must not be recorded as an applied remote candidate.
         val accepted = peerConnection?.addIceCandidate(iceCandidate) == true
         if (accepted) iceCandidate?.let { candidate ->
-            v2CaptureToken?.let { client.callReportV2?.candidate(it, candidate.sdp, remote = true) }
+            v2CaptureToken?.let { client.callReportV2?.candidate(it, candidate.sdp, remote = true,
+                sdpMid = candidate.sdpMid, sdpMLineIndex = candidate.sdpMLineIndex) }
         }
     }
 

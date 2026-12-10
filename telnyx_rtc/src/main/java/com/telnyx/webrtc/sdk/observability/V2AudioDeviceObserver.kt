@@ -144,7 +144,7 @@ internal class V2AudioDeviceObserver(context: Context, private val sink: CallRep
     }
 }
 
-private fun AudioDeviceInfo.toV2Device(input: Boolean) = V2AudioDevice(
+internal fun AudioDeviceInfo.toV2Device(input: Boolean) = V2AudioDevice(
     id = "android:$id:${if (input) "input" else "output"}",
     label = when (type) {
         AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "earpiece"

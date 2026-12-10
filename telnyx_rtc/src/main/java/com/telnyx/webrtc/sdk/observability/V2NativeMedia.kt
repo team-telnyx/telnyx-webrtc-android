@@ -98,7 +98,7 @@ internal object V2NativeMedia {
             }
         } else null
         return IceCandidatePayload(candidate_type = type, protocol = protocol,
-            relay_protocol = null, network_type = networkType(adapterType),
+            relay_protocol = relayProtocol(type, remote, serverUrl), network_type = networkType(adapterType),
             foundation = words[0].removePrefix("candidate:").takeIf { it.isNotEmpty() },
             priority = sdpNumber(words.getOrNull(CANDIDATE_PRIORITY_INDEX), MAX_PRIORITY),
             tcp_type = tcpType,
@@ -108,6 +108,21 @@ internal object V2NativeMedia {
             side = if (remote) IceCandidatePayloadSide.REMOTE else IceCandidatePayloadSide.LOCAL,
             ice_generation = generation.toDouble(), component = component,
             extra = candidateExtra(words))
+    }
+
+    /**
+     * JS RTCIceCandidate.relayProtocol: for a local relay candidate, the transport to the TURN
+     * server that allocated it (turns: is TLS, ?transport=tcp is TCP, otherwise UDP).
+     */
+    private fun relayProtocol(type: IceCandidateCandidateType, remote: Boolean, serverUrl: String?): IceCandidateRelayProtocol? {
+        if (remote || type != IceCandidateCandidateType.RELAY || serverUrl.isNullOrBlank()) return null
+        val url = serverUrl.trim().lowercase()
+        return when {
+            url.startsWith("turns:") -> IceCandidateRelayProtocol.TLS
+            url.contains("transport=tcp") -> IceCandidateRelayProtocol.TCP
+            url.startsWith("turn:") -> IceCandidateRelayProtocol.UDP
+            else -> null
+        }
     }
 
     /** JS candidate extra: the SDP's generation, network-id and network-cost attributes, when numeric. */
@@ -133,7 +148,7 @@ internal object V2NativeMedia {
             target_bitrate_bps = (outbound?.get("targetBitrate") as? Number)?.toDouble()?.takeIf { it.isFinite() },
             sending = outbound?.get("active") as? Boolean,
             pair_changes = (transport?.members?.get("selectedCandidatePairChanges") as? Number)?.toDouble()?.takeIf { it.isFinite() },
-            extra = extrasFor(transport, pair, inbound, outbound).takeIf { it.isNotEmpty() },
+            extra = extrasFor(transport, pair, inbound, outbound, rows).takeIf { it.isNotEmpty() },
             codec_in = codec(rows, "inbound-rtp"), codec_out = codec(rows, "outbound-rtp"),
             local_candidate = selectedCandidate(rows, pair, "localCandidateId"), remote_candidate = selectedCandidate(rows, pair, "remoteCandidateId"),
             dtls_state = dtlsStateOf(transport), srtp_cipher = transport?.members?.get("srtpCipher") as? String,
@@ -173,12 +188,17 @@ internal object V2NativeMedia {
     }
 
     private fun extrasFor(transport: RTCStats?, pair: RTCStats?,
-        inbound: Map<String, Any?>?, outbound: Map<String, Any?>?): JsonObject = buildJsonObject {
+        inbound: Map<String, Any?>?, outbound: Map<String, Any?>?, rows: Map<String, RTCStats>? = null): JsonObject = buildJsonObject {
         fun text(key: String, value: Any?) { (value as? String)?.let { put(key, it.take(MAX_METADATA_LENGTH)) } }
         fun number(key: String, value: Any?) { (value as? Number)?.toDouble()?.takeIf { it.isFinite() }?.let { put(key, it) } }
             text("ice_role", transport?.members?.get("iceRole"))
             text("dtls_role", transport?.members?.get("dtlsRole"))
             text("dtls_cipher", transport?.members?.get("dtlsCipher"))
+            // JS stats.ts: the transport's certificate stats' fingerprintAlgorithm, per side.
+            for (side in listOf("local", "remote")) {
+                val id = transport?.members?.get("${side}CertificateId") as? String ?: continue
+                text("${side}_certificate_algorithm", rows?.get(id)?.members?.get("fingerprintAlgorithm"))
+            }
             text("pair_state", pair?.members?.get("state"))
             (pair?.members?.get("nominated") as? Boolean)?.let { put("pair_nominated", it) }
             number("ssrc_in", inbound?.get("ssrc")); number("ssrc_out", outbound?.get("ssrc"))
@@ -230,7 +250,7 @@ internal object V2NativeMedia {
 
     private fun dtlsChanged(next: CallMediaChangedPayload, previous: CallMediaChangedPayload?): Boolean {
         fun changed(value: Any?, old: Any?) = value != null && value != old
-        if (listOf("dtls_role", "dtls_cipher").any { changed(next.extra?.get(it), previous?.extra?.get(it)) }) return true
+        if (listOf("dtls_role", "dtls_cipher", "local_certificate_algorithm", "remote_certificate_algorithm").any { changed(next.extra?.get(it), previous?.extra?.get(it)) }) return true
         return listOf(next.dtls_state to previous?.dtls_state, next.srtp_cipher to previous?.srtp_cipher,
             next.dtls_version to previous?.dtls_version).any { changed(it.first, it.second) }
     }

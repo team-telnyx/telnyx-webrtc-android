@@ -41,7 +41,7 @@ class TxSocket(
     private val v2Logger = com.telnyx.webrtc.sdk.observability.V2ScopedLogger { reportingClient?.callReportV2 }
     private val gatewayChecks = com.telnyx.webrtc.sdk.observability.V2GatewayCheckTracker(
         started = { id -> reportingClient?.callReportV2?.gatewayCheckStarted(id) },
-        result = { id, state -> reportingClient?.callReportV2?.gatewayCheckResult(id, state) },
+        result = { id, state, params -> reportingClient?.callReportV2?.gatewayCheckResult(id, state, params) },
         failed = { id, message, willRetry -> reportingClient?.callReportV2?.gatewayCheckFailed(id, message, willRetry) }
     )
     private var job: Job = SupervisorJob()

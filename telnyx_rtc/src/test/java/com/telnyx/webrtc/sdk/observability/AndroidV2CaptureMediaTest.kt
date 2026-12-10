@@ -126,12 +126,16 @@ class AndroidV2CaptureMediaTest {
             assertEquals("active", state["payload"]!!.jsonObject["state"]!!.jsonPrimitive.content)
         } finally { capture.shutdown() }
     }
-    private fun mediaReport(pairId: String = "pair-a", dtls: String = "connected", localAddress: String = "10.0.0.20"): RTCStatsReport {
+    private fun mediaReport(pairId: String = "pair-a", dtls: String = "connected", localAddress: String = "10.0.0.20",
+        certificates: Boolean = false): RTCStatsReport {
         fun row(id: String, type: String, members: Map<String, Any>): RTCStats = mockk<RTCStats>().also {
             every { it.id } returns id; every { it.type } returns type; every { it.members } returns members
         }
         val rows = listOf(
-            row("transport", "transport", mapOf("selectedCandidatePairId" to pairId, "dtlsState" to dtls)),
+            row("transport", "transport", mapOf("selectedCandidatePairId" to pairId, "dtlsState" to dtls) +
+                (if (certificates) mapOf("localCertificateId" to "cert-l", "remoteCertificateId" to "cert-r") else emptyMap())),
+            row("cert-l", "certificate", mapOf("fingerprintAlgorithm" to "sha-256")),
+            row("cert-r", "certificate", mapOf("fingerprintAlgorithm" to "sha-384")),
             row(pairId, "candidate-pair", mapOf("localCandidateId" to "local", "remoteCandidateId" to "remote")),
             row("local", "local-candidate", mapOf("candidateType" to "relay", "protocol" to "udp", "relayProtocol" to "udp",
                 "networkType" to "ethernet", "foundation" to "3412957284", "priority" to 41885695,
@@ -177,6 +181,36 @@ class AndroidV2CaptureMediaTest {
             assertEquals("203.0.113.9", last["remote_candidate"]!!.jsonObject["address"]!!.jsonPrimitive.content)
             assertFalse(frames.joinToString().contains("user:secret"))
             assertFalse(frames.joinToString().contains("ice-ufrag"))
+        } finally { capture.shutdown() }
+    }
+    @Test fun `the dtls certificate algorithms come from the transport's certificate stats`() = runBlocking {
+        val client = client("media-certs"); val capture = AndroidV2Capture(client)
+        try {
+            val token = V2CaptureToken(); val sink = client.callReportV2!!
+            sink.started(token, "call", false, false, true, options)
+            sink.stats(token, mediaReport(certificates = true))
+            val extras = params(capture.capturedFrames()).filter { it["name"]!!.jsonPrimitive.content == "call_media_changed" }
+                .mapNotNull { it["payload"]!!.jsonObject["extra"] as? JsonObject }
+            val withCert = extras.first { it.containsKey("local_certificate_algorithm") }
+            assertEquals("sha-256", withCert["local_certificate_algorithm"]!!.jsonPrimitive.content)
+            assertEquals("sha-384", withCert["remote_certificate_algorithm"]!!.jsonPrimitive.content)
+        } finally { capture.shutdown() }
+    }
+    @Test fun `the first pair on a replaced peer still names the pair it replaced (JS lastPair)`() = runBlocking {
+        val client = client("media-replaced"); val capture = AndroidV2Capture(client)
+        try {
+            val token = V2CaptureToken(); val sink = client.callReportV2!!
+            sink.started(token, "call", false, false, true, options)
+            sink.stats(token, mediaReport())
+            sink.peerClosing(token, null)
+            sink.stats(token, mediaReport("pair-b", localAddress = "10.0.0.21"))
+            val pairs = params(capture.capturedFrames()).filter { it["name"]!!.jsonPrimitive.content == "call_media_changed" }
+                .map { it["payload"]!!.jsonObject }.filter { it.containsKey("local_candidate") }
+            assertEquals(2, pairs.size)
+            assertNull(pairs[0]["previous_local_candidate"])
+            assertEquals("10.0.0.21", pairs[1]["local_candidate"]!!.jsonObject["address"]!!.jsonPrimitive.content)
+            assertEquals("10.0.0.20", pairs[1]["previous_local_candidate"]!!.jsonObject["address"]!!.jsonPrimitive.content)
+            assertEquals("203.0.113.9", pairs[1]["previous_remote_candidate"]!!.jsonObject["address"]!!.jsonPrimitive.content)
         } finally { capture.shutdown() }
     }
     @Test fun `timing completes once in either active dtls ordering and rejects false completion`() = runBlocking {

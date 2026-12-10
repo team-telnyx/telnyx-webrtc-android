@@ -52,7 +52,9 @@ internal data class V2CaptureOptions(val forceRelay: Boolean, val prefetch: Bool
     val rawCallOptions: JsonObject = JsonObject(emptyMap()),
     val customHeaderNames: List<String>? = null,
     val preferredCodecs: List<String>? = null,
-    val useStereo: Boolean? = null)
+    val useStereo: Boolean? = null,
+    /** JS call_started.extra.ice_servers: the Peer's effective plan as (url, has_credential). */
+    val iceServers: List<Pair<String, Boolean>> = emptyList())
 
 internal sealed class V2NativeFact {
     data class MicrophoneMuteSet(val muted: Boolean) : V2NativeFact()
@@ -82,6 +84,8 @@ internal interface CallReportV2Ingress {
     fun sendsToServerForLogin(): Boolean = sendsToServer()
     fun collectsStats(): Boolean = true
     fun stats(token: V2CaptureToken, report: RTCStatsReport)
+    /** The login RPC id about to go out; it rides on the next authenticate()'s login_started (JS rpc_id). */
+    fun loginRpc(id: String) {}
     fun authenticate(type: String, identity: String?, secret: String?) {}
     fun connectChainStarted() {}
     fun socketStarting(url: String, region: String? = null, resumeVoiceSdkId: String? = null) {}
@@ -147,14 +151,16 @@ internal interface CallReportV2Ingress {
     fun outputDevice(device: V2AudioDevice) {}
     fun socketFailed(message: String, willRetry: Boolean) {}
     fun gatewayCheckStarted(id: String) {}
-    fun gatewayCheckResult(id: String, state: String) {}
+    /** [serverResult]: the answer's params object as JSON text (JS serverResult). */
+    fun gatewayCheckResult(id: String, state: String, serverResult: String? = null) {}
     fun gatewayCheckFailed(id: String, message: String, willRetry: Boolean) {}
     fun providerIds(token: V2CaptureToken, legId: String?, sessionId: String?) {}
     // [sipCallId]: the remote BYE's sip_call_id (JS BaseCall.hangup params.sip_call_id).
     fun termination(token: V2CaptureToken, local: Boolean, sipCallId: String? = null) {}
     /** signaled is JS-style eligibility at observation time, not socket/server acceptance. */
     fun candidate(token: V2CaptureToken, sdp: String, remote: Boolean, ufrag: String? = null, signaled: Boolean? = null,
-        serverUrl: String? = null, adapterType: PeerConnection.AdapterType? = null) {}
+        serverUrl: String? = null, adapterType: PeerConnection.AdapterType? = null,
+        sdpMid: String? = null, sdpMLineIndex: Int? = null) {}
     fun description(token: V2CaptureToken, sdp: String, remote: Boolean) {}
     fun inputTrack(token: V2CaptureToken, enabled: Boolean, ended: Boolean = false, muted: Boolean? = null) {}
     fun peerConfiguration(token: V2CaptureToken, configuration: V2PeerConfiguration) {}
@@ -176,7 +182,8 @@ internal interface CallReportV2Ingress {
     /** The app state when observation starts: a baseline, not a transition. */
     fun appStateSeed(background: Boolean) {}
     fun iceConnectionState(token: V2CaptureToken, state: String) {}
-    fun gateway(state: String) {}
+    /** [source]: JS gatewayState source, "result" for a polled answer, "notification" for a server push. */
+    fun gateway(state: String, source: String? = null) {}
     fun timing(token: V2CaptureToken, field: String) {}
     fun suspendTelemetry() {}
     /** Resumes the independent telemetry transport with the credentials it already holds. */
@@ -189,3 +196,6 @@ internal interface CallReportV2Ingress {
     fun signaling(generation: Long, voiceSdkId: String?, sessionId: String?)
     fun peerClosing(token: V2CaptureToken, report: RTCStatsReport?)
 }
+
+/** The m-line a trickled candidate belongs to (IceCandidate.sdpMid / sdpMLineIndex). */
+data class V2CandidateLine(val mid: String?, val mLineIndex: Int?)
