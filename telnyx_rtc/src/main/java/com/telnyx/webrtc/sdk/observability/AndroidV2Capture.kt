@@ -398,23 +398,27 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                 val prior = call.peerStates[kind]?.takeIf { it != jsPeerState(state) }
                 if (kind in PEER_STATE_KINDS) call.peerStates[kind] = jsPeerState(state)
                 if (call.peerConnections == 0) call.peerConnections = 1
-                // JS TIMING_MARKS: ice-gathering-completed and the telemetry's cr2-peer-connecting.
-                val mark = when {
-                    kind == "ice_gathering_state" && state == "COMPLETE" -> "all_ice_candidates_gathered_ms"
-                    kind == "peer_connection_state" && state == "CONNECTING" -> "peer_connecting_ms"
-                    else -> null
-                }
-                mark?.let { call.timings.putIfAbsent(it, (observedAt - call.began).toDouble()) }
+                peerTimingMark(kind, state)?.let { call.timings.putIfAbsent(it, (observedAt - call.began).toDouble()) }
                 val connection = kind == "peer_connection_state"
                 runtime.observe(EventPayload.CallMediaChanged(CallMediaChangedPayload(emptyList(),
                     peer_connection_state = jsPeerState(state).takeIf { connection },
                     previous_peer_connection_state = prior.takeIf { connection },
-                    extra = buildJsonObject {
-                        put(kind, state.lowercase(Locale.ROOT))
-                        if (kind == "ice_connection_state") prior?.let { put("previous_ice_connection_state", it) }
-                        put("changed", buildJsonArray { add(if (kind == "remote_track") "remote_track" else "peer_state") })
-                    })), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
+                    extra = peerStateExtra(kind, state, prior))),
+                    timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
             }
+    }
+
+    /** JS TIMING_MARKS: ice-gathering-completed and the telemetry's cr2-peer-connecting. */
+    private fun peerTimingMark(kind: String, state: String): String? = when {
+        kind == "ice_gathering_state" && state == "COMPLETE" -> "all_ice_candidates_gathered_ms"
+        kind == "peer_connection_state" && state == "CONNECTING" -> "peer_connecting_ms"
+        else -> null
+    }
+
+    private fun peerStateExtra(kind: String, state: String, prior: String?): JsonObject = buildJsonObject {
+        put(kind, state.lowercase(Locale.ROOT))
+        if (kind == "ice_connection_state") prior?.let { put("previous_ice_connection_state", it) }
+        put("changed", buildJsonArray { add(if (kind == "remote_track") "remote_track" else "peer_state") })
     }
 
 
