@@ -172,8 +172,10 @@ data class Call(
      * Sets the call state to the provided value
      * @param value the new call state
      */
+    // DROPPED is a recoverable network loss: the report keeps the call in recovery
+    // until it is reattached or reconnection finally gives up (JS parity).
     private fun CallState.isV2Terminal(): Boolean = when (this) {
-        is CallState.DONE, CallState.ERROR, is CallState.DROPPED -> true
+        is CallState.DONE, CallState.ERROR -> true
         else -> false
     }
 

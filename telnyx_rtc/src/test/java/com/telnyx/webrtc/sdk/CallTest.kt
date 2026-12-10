@@ -200,7 +200,7 @@ class CallTest : BaseTest() {
     }
 
     @Test
-    fun `DROPPED with a live peer closes the V2 lease exactly once`() {
+    fun `DROPPED keeps the V2 lease open for recovery`() {
         val capture = mockk<com.telnyx.webrtc.sdk.observability.CallReportV2Ingress>(relaxed = true)
         client.callReportV2 = capture
         val newCall = Call(mockContext, client, socket, "123", audioManager).apply {
@@ -209,7 +209,7 @@ class CallTest : BaseTest() {
             peerConnection = mockk<Peer>(relaxed = true)
         }
         newCall.updateCallState(CallState.DROPPED(com.telnyx.webrtc.sdk.model.CallNetworkChangeReason.NETWORK_LOST))
-        verify(exactly = 1) { capture.peerClosing(newCall.v2CaptureToken, null) }
+        verify(exactly = 0) { capture.peerClosing(any(), any()) }
     }
 
     @Test

@@ -65,6 +65,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         const val CAUSE_CODE_NO_ANSWER = 19
         const val CAUSE_CODE_ORIGINATOR_CANCEL = 487
         const val CAUSE_CODE_NORMAL_CLEARING = 16
+        const val CAUSE_CODE_RECOVERY_ON_TIMER_EXPIRE = 102
         const val MISSED_FAILED_SIP_CODE_MIN = 400
         // One delivery, one complete push context: the retained known contexts stay bounded.
         const val MAX_KNOWN_PUSH_CONTEXTS = 32
@@ -113,7 +114,9 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         var playoutObservation: JsonObject? = null,
         // t029: lifetime emission counters for the hard cap (retained across peer replacement).
         var playoutEmissions: Int = 0,
-        var playoutCapNoticed: Boolean = false)
+        var playoutCapNoticed: Boolean = false,
+        // FIX4: the call was still recovering a network loss when it became terminal.
+        var recoveryExhausted: Boolean = false)
     private var login = LoginType.SIP_CREDENTIALS
     private var loginMethod: LoginMethod = LoginMethod.SipCredentials("")
     private var readyAttempt = -1.0
@@ -345,6 +348,11 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             val timestamp = clock.wallTimestamp()
             val began = clock.monotonicMs()
             submit {
+                val recovered = if (reattach) calls.entries.firstOrNull { it.value.lease.callId == callId && it.value.terminal == null } else null
+                if (recovered != null) {
+                    calls.remove(recovered.key)
+                    endRecoveredSegment(recovered.value, began, timestamp)
+                }
                 if (calls.size >= MAX_ACTIVE_CALLS) { dropped.incrementAndGet(); return@submit }
                 calls.entries.removeAll { it.value.lease.callId == callId }
                 val capture = Capture(runtime.beginCall(callId), began, inbound = inbound)
@@ -388,7 +396,32 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                 extra = buildJsonObject {
                     put("ice_servers_configured_count", options.configuredIceServerCount.toDouble())
                 })), timestamp, capture.lease)
+                if (recovered != null) {
+                    // JS parity: the reattached segment starts in recovery, then goes active.
+                    runtime.observe(EventPayload.CallState(CallStatePayload(CallState.RECOVERING, CallState.NEW)), timestamp, capture.lease)
+                    capture.state = CallState.RECOVERING
+                    capture.answered = true
+                }
             }
+    }
+
+    /**
+     * A recovery attach replaces the live call segment (JS `sdk:attach-recovery`): the old
+     * segment ends network_lost with NORMAL_CLEARING before the same-id lease is reissued.
+     */
+    private suspend fun AndroidV2Capture.endRecoveredSegment(call: Capture, endedAt: Long, timestamp: String) {
+        if (call.state != CallState.RECOVERING) {
+            runtime.observe(EventPayload.CallState(CallStatePayload(CallState.RECOVERING, call.state)), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
+            call.state = CallState.RECOVERING
+        }
+        val totals = runtime.callTotals(call.lease) ?: return
+        emitTimings(call, timestamp, complete = false)
+        val payload = CallEndedPayload(CallEndReason.NETWORK_LOST, cause = "NORMAL_CLEARING",
+            cause_code = CAUSE_CODE_NORMAL_CLEARING.toDouble(), last_state = call.state,
+            answered = call.answered, duration_ms = (endedAt - call.began).toDouble(),
+            talk_ms = call.answeredAt?.let { (endedAt - it).toDouble() }, metrics_samples = call.samples.toDouble(), totals = totals.toCallTotals(),
+            extra = buildJsonObject { put("hangup_initiator", "sdk:attach-recovery"); put("final_stats_source", "last_observed_snapshot") })
+        runtime.observe(EventPayload.CallEnded(payload), timestamp, lease = call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
     }
 
 
@@ -397,6 +430,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             val observedAt = clock.monotonicMs()
             submit {
                 val call = calls[token] ?: return@submit
+                if (isTerminalCallState(state) && call.terminal == null && call.state == CallState.RECOVERING) call.recoveryExhausted = true
                 if (observeTerminalState(call, state, timestamp)) return@submit
                 // Terminal teardown may race a delayed nonterminal callback.
                 if (call.terminal != null) return@submit
@@ -409,7 +443,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
     }
 
     private fun isTerminalCallState(state: NativeCallState): Boolean =
-        state is NativeCallState.DONE || state is NativeCallState.ERROR || state is NativeCallState.DROPPED
+        state is NativeCallState.DONE || state is NativeCallState.ERROR
 
     private suspend fun AndroidV2Capture.observeTerminalState(call: Capture, state: NativeCallState, timestamp: String): Boolean {
         if (!isTerminalCallState(state)) return false
@@ -429,7 +463,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         NativeCallState.ACTIVE -> CallState.ACTIVE
         NativeCallState.HELD -> CallState.HELD
         NativeCallState.RINGING -> CallState.RINGING
-        is NativeCallState.RECONNECTING, NativeCallState.RENEGOTIATING -> CallState.RECOVERING
+        is NativeCallState.RECONNECTING, is NativeCallState.DROPPED, NativeCallState.RENEGOTIATING -> CallState.RECOVERING
         else -> CallState.REQUESTING
     }
 
@@ -504,11 +538,19 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             val totals = runtime.callTotals(call.lease) ?: return@submit
             val termination = (call.terminal as? NativeCallState.DONE)?.reason
             emitTimings(call, timestamp, complete = false)
-            val payload = CallEndedPayload(endReasonFor(call, termination), cause = termination?.cause,
-                cause_code = termination?.causeCode?.toDouble(), sip_code = termination?.sipCode?.toDouble(), sip_reason = termination?.sipReason, last_state = call.state,
+            // Reconnection gave up on a recovering call: network_lost with Q.850 102
+            // (RECOVERY_ON_TIMER_EXPIRE) instead of a generic failure.
+            val exhausted = call.recoveryExhausted && call.terminal is NativeCallState.ERROR
+            val payload = CallEndedPayload(if (exhausted) CallEndReason.NETWORK_LOST else endReasonFor(call, termination),
+                cause = if (exhausted) "RECOVERY_ON_TIMER_EXPIRE" else termination?.cause,
+                cause_code = if (exhausted) CAUSE_CODE_RECOVERY_ON_TIMER_EXPIRE.toDouble() else termination?.causeCode?.toDouble(),
+                sip_code = termination?.sipCode?.toDouble(), sip_reason = termination?.sipReason, last_state = call.state,
                 answered = call.answered, duration_ms = (closedAt - call.began).toDouble(),
                 talk_ms = call.answeredAt?.let { (closedAt - it).toDouble() }, metrics_samples = call.samples.toDouble(), totals = totals.toCallTotals(),
-                extra = buildJsonObject { put("final_stats_source", if (finalSnapshot != null) "before_peer_disposal" else "last_observed_snapshot_timeout") })
+                extra = buildJsonObject {
+                    put("final_stats_source", if (finalSnapshot != null) "before_peer_disposal" else "last_observed_snapshot_timeout")
+                    if (exhausted) put("hangup_initiator", "sdk:reconnection-timeout")
+                })
             runtime.observe(EventPayload.CallEnded(payload), timestamp, lease = call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
         }
     }
@@ -771,7 +813,9 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                     TelnyxErrorCode.NETWORK_OFFLINE -> ErrorPayload.Socket(info, error.fatal)
                     TelnyxErrorCode.UNEXPECTED_ERROR, null -> ErrorPayload.Sdk(info, error.fatal)
                 }
-                runtime.observe(EventPayload.Error(payload), timestamp, call?.lease, noActiveCall = token == null)
+                // An untokenized (client/socket) error raised while calls are live belongs to
+                // those calls' reports (recorder fan-out), like JS stamping the active call_id.
+                runtime.observe(EventPayload.Error(payload), timestamp, call?.lease, telnyxLegId = call?.legId, telnyxSessionId = call?.providerSessionId)
             }
     }
 
@@ -781,9 +825,12 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             submit {
                 val call = token?.let { calls[it] }
                 if (token != null && call == null) return@submit
-                if (call != null) {
-                    runtime.observe(EventPayload.CallWarning(CallWarningPayload(warning.code.toDouble(), warning.name,
-                        metric = measurement?.metric, value = measurement?.value, threshold = measurement?.threshold)), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
+                val liveCalls = if (call != null) listOf(call) else calls.values.filter { it.terminal == null }
+                if (liveCalls.isNotEmpty()) {
+                    liveCalls.forEach { live ->
+                        runtime.observe(EventPayload.CallWarning(CallWarningPayload(warning.code.toDouble(), warning.name,
+                            metric = measurement?.metric, value = measurement?.value, threshold = measurement?.threshold)), timestamp, live.lease, telnyxLegId = live.legId, telnyxSessionId = live.providerSessionId)
+                    }
                 } else {
                     // V2 has call_warning, not sdk_warning. Session warnings stay SDK-scoped logs.
                     runtime.observe(EventPayload.Logs(LogEntry(LogEntryLevel.WARN,
@@ -925,7 +972,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                 attemptFailed = true
                 runtime.observe(EventPayload.SocketFailed(SocketFailedPayload(
                 CodedErrorInfo("SocketError", message.take(MAX_DETAIL_LENGTH), "WEBSOCKET_CONNECTION_FAILED"), attempt = socketAttempts,
-                will_retry = willRetry)), timestamp, noActiveCall = true) }
+                will_retry = willRetry)), timestamp) }
     }
 
     fun AndroidV2Capture.gatewayCheckStartedImpl(id: String) {
@@ -971,7 +1018,17 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                 val mapped = NetworkChangedPayloadNetworkType.values().firstOrNull { it.name == type } ?: NetworkChangedPayloadNetworkType.UNKNOWN
                 val current = mapped to online
                 if (current == previousNetwork) return@submit
-                runtime.observe(EventPayload.NetworkChanged(NetworkChangedPayload(previousNetwork == null, mapped, online)), timestamp, noActiveCall = true)
+                val previous = previousNetwork
+                // JS parity: offline/online transitions name their trigger, and while a call is
+                // active the shared fact is stamped with that call (recorder fan-out).
+                val trigger = when {
+                    previous == null -> "initial"
+                    previous.second && !online -> "offline"
+                    !previous.second && online -> "online"
+                    else -> "connection_change"
+                }
+                runtime.observe(EventPayload.NetworkChanged(NetworkChangedPayload(previous == null, mapped, online,
+                    extra = buildJsonObject { put("trigger", trigger) })), timestamp, noActiveCall = previous == null && calls.isEmpty())
                 previousNetwork = current
             }
     }
@@ -1076,7 +1133,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                 runtime.observe(EventPayload.SocketClosed(SocketClosedPayload(code?.toDouble(), reason,
                     if (byClient) SocketClosedPayloadClosedBy.CLIENT else if (failed) SocketClosedPayloadClosedBy.NETWORK else SocketClosedPayloadClosedBy.SERVER,
                     (observedAt - (openedAt ?: observedAt)).toDouble(),
-                    will_reconnect = willReconnect)), timestamp, noActiveCall = true)
+                    will_reconnect = willReconnect)), timestamp)
             }
     }
 

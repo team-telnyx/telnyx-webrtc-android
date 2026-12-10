@@ -1801,6 +1801,9 @@ class TelnyxClient private constructor(
 
             Handler(Looper.getMainLooper()).postDelayed({
                 if (!ConnectivityHelper.isNetworkEnabled(context)) {
+                    // The lost-network callback can still see the old active network; once the
+                    // drop is confirmed the report records the offline transition explicitly.
+                    callReportV2?.network("NONE", false)
                     getActiveCalls().forEach { (_, call) ->
                         call.updateCallState(CallState.DROPPED(CallNetworkChangeReason.NETWORK_LOST))
                     }

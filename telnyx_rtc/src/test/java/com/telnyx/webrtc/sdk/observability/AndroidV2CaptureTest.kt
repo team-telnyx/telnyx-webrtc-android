@@ -56,12 +56,12 @@ class AndroidV2CaptureTest {
             assertFalse(body.contains("silenced_count"))
         } finally { capture.shutdown() }
     }
-    @Test fun `terminal DROPPED with live peer closes exactly once despite teardown races`() = runBlocking {
+    @Test fun `terminal ERROR with live peer closes exactly once despite teardown races`() = runBlocking {
         val client = client("closure-once"); val capture = AndroidV2Capture(client)
         try {
             val sink = client.callReportV2!!; val token = V2CaptureToken()
             sink.started(token, "closure-call", false, false, true, options)
-            sink.state(token, CallState.DROPPED(com.telnyx.webrtc.sdk.model.CallNetworkChangeReason.NETWORK_LOST))
+            sink.state(token, CallState.ERROR)
             sink.peerClosing(token, null)
             sink.state(token, CallState.ACTIVE)
             sink.peerClosing(token, report(5.0))
@@ -69,6 +69,49 @@ class AndroidV2CaptureTest {
             assertEquals(1, events.count { it["name"]!!.jsonPrimitive.content == "call_ended" })
             val states = events.filter { it["name"]!!.jsonPrimitive.content == "call_state" }
             assertEquals(listOf("hangup"), states.map { it["payload"]!!.jsonObject["state"]!!.jsonPrimitive.content })
+        } finally { capture.shutdown() }
+    }
+    @Test fun `network drop keeps the call recovering and a recovery attach ends the segment like JS`() = runBlocking {
+        val client = client("attach-recovery"); val capture = AndroidV2Capture(client)
+        try {
+            val sink = client.callReportV2!!; val original = V2CaptureToken(); val reattached = V2CaptureToken()
+            sink.started(original, "recovered-call", true, false, true, options)
+            sink.state(original, CallState.ACTIVE)
+            sink.state(original, CallState.DROPPED(com.telnyx.webrtc.sdk.model.CallNetworkChangeReason.NETWORK_LOST))
+            suspend fun names() = params(capture.capturedFrames()).map { it["name"]!!.jsonPrimitive.content }
+            assertFalse("a dropped network must not end the call", names().contains("call_ended"))
+            sink.started(reattached, "recovered-call", true, true, true, options)
+            sink.state(reattached, CallState.ACTIVE)
+            val events = params(capture.capturedFrames())
+            val ended = events.single { it["name"]!!.jsonPrimitive.content == "call_ended" }["payload"]!!.jsonObject
+            assertEquals("network_lost", ended["end_reason"]!!.jsonPrimitive.content)
+            assertEquals("NORMAL_CLEARING", ended["cause"]!!.jsonPrimitive.content)
+            assertEquals(16.0, ended["cause_code"]!!.jsonPrimitive.double, 0.0)
+            assertEquals("sdk:attach-recovery", ended["extra"]!!.jsonObject["hangup_initiator"]!!.jsonPrimitive.content)
+            assertEquals("recovering", ended["last_state"]!!.jsonPrimitive.content)
+            val states = events.filter { it["name"]!!.jsonPrimitive.content == "call_state" }
+                .map { it["payload"]!!.jsonObject.let { p -> "${p["previous_state"]?.jsonPrimitive?.content}->${p["state"]!!.jsonPrimitive.content}" } }
+            assertEquals(listOf("new->active", "active->recovering", "new->recovering", "recovering->active"), states)
+            val order = events.map { it["name"]!!.jsonPrimitive.content }
+            assertTrue(order.indexOf("call_ended") < order.lastIndexOf("call_started"))
+            assertTrue(events.filter { it["name"]!!.jsonPrimitive.content in setOf("call_started", "call_state", "call_ended") }
+                .all { it["ids"]!!.jsonObject["call_id"]?.jsonPrimitive?.content == "recovered-call" })
+        } finally { capture.shutdown() }
+    }
+    @Test fun `reconnection giving up on a recovering call ends it network_lost with a cause`() = runBlocking {
+        val client = client("recovery-exhausted"); val capture = AndroidV2Capture(client)
+        try {
+            val sink = client.callReportV2!!; val token = V2CaptureToken()
+            sink.started(token, "lost-call", false, false, true, options)
+            sink.state(token, CallState.ACTIVE)
+            sink.state(token, CallState.DROPPED(com.telnyx.webrtc.sdk.model.CallNetworkChangeReason.NETWORK_LOST))
+            sink.state(token, CallState.ERROR)
+            sink.peerClosing(token, null)
+            val ended = params(capture.capturedFrames()).single { it["name"]!!.jsonPrimitive.content == "call_ended" }["payload"]!!.jsonObject
+            assertEquals("network_lost", ended["end_reason"]!!.jsonPrimitive.content)
+            assertEquals("RECOVERY_ON_TIMER_EXPIRE", ended["cause"]!!.jsonPrimitive.content)
+            assertEquals(102.0, ended["cause_code"]!!.jsonPrimitive.double, 0.0)
+            assertEquals("sdk:reconnection-timeout", ended["extra"]!!.jsonObject["hangup_initiator"]!!.jsonPrimitive.content)
         } finally { capture.shutdown() }
     }
     private class SteppingClock(var nowMs: Long) : V2Clock {
@@ -379,7 +422,7 @@ class AndroidV2CaptureTest {
             assertEquals("push_received", cleanupDetails["fact"]!!.jsonPrimitive.content)
         } finally { capture.shutdown() }
     }
-    @Test fun `errors and warnings retain exact call scope without active-call inference`() = runBlocking {
+    @Test fun `untokenized errors and warnings fan out to live calls like JS active call stamping`() = runBlocking {
         val client = client("errors-instance"); val capture = AndroidV2Capture(client)
         try {
             val sink = client.callReportV2!!
@@ -392,16 +435,16 @@ class AndroidV2CaptureTest {
             sink.warning(com.telnyx.webrtc.sdk.model.TelnyxWarningRegistry.get(34001)!!, null)
             val events = params(capture.capturedFrames())
             val errors = events.filter { it["name"]!!.jsonPrimitive.content == "error" }
-            assertEquals(2, errors.size)
+            assertEquals(3, errors.size)
             assertEquals("first", errors[0]["ids"]!!.jsonObject["call_id"]!!.jsonPrimitive.content)
             assertEquals("call", errors[0]["payload"]!!.jsonObject["stage"]!!.jsonPrimitive.content)
             assertEquals("40001", errors[0]["payload"]!!.jsonObject["error"]!!.jsonObject["code"]!!.jsonPrimitive.content)
-            assertFalse(errors[1]["ids"]!!.jsonObject.containsKey("call_id"))
-            assertEquals("login", errors[1]["payload"]!!.jsonObject["stage"]!!.jsonPrimitive.content)
-            val warning = events.single { it["name"]!!.jsonPrimitive.content == "call_warning" }
-            assertEquals("second", warning["ids"]!!.jsonObject["call_id"]!!.jsonPrimitive.content)
-            val logs = events.single { it["name"]!!.jsonPrimitive.content == "logs" }
-            assertFalse(logs["ids"]!!.jsonObject.containsKey("call_id"))
+            // The session error raised while both calls are live lands in both call reports.
+            assertEquals(setOf("first", "second"), errors.drop(1).map { it["ids"]!!.jsonObject["call_id"]!!.jsonPrimitive.content }.toSet())
+            errors.drop(1).forEach { assertEquals("login", it["payload"]!!.jsonObject["stage"]!!.jsonPrimitive.content) }
+            val warnings = events.filter { it["name"]!!.jsonPrimitive.content == "call_warning" }
+            assertEquals(listOf("second", "first", "second"), warnings.map { it["ids"]!!.jsonObject["call_id"]!!.jsonPrimitive.content })
+            assertTrue(events.none { it["name"]!!.jsonPrimitive.content == "logs" })
         } finally { capture.shutdown() }
     }
     @Test fun `replaced call tokens cannot report errors into a replacement lease`() = runBlocking {
@@ -416,6 +459,37 @@ class AndroidV2CaptureTest {
             val errors = params(capture.capturedFrames()).filter { it["name"]!!.jsonPrimitive.content == "error" }
             assertEquals(1, errors.size)
             assertEquals("40002", errors.single()["payload"]!!.jsonObject["error"]!!.jsonObject["code"]!!.jsonPrimitive.content)
+        } finally { capture.shutdown() }
+    }
+    @Test fun `session socket and network facts during a call carry the active call id`() = runBlocking {
+        val client = client("in-call-session-facts"); val capture = AndroidV2Capture(client)
+        try {
+            val sink = client.callReportV2!!; val token = V2CaptureToken()
+            sink.network("WIFI", true)
+            sink.started(token, "live-call", true, false, true, options)
+            sink.socketStarting("wss://rtc.telnyx.com", null, null)
+            sink.socketOpened("wss://rtc.telnyx.com", "wss://rtc.telnyx.com", null, null)
+            sink.socketClosed(1006, "Software caused connection abort", failed = true)
+            sink.error(com.telnyx.webrtc.sdk.model.TelnyxErrorRegistry.get(45002)!!, null)
+            sink.network("NONE", false)
+            sink.socketStarting("wss://rtc.telnyx.com", null, null)
+            sink.socketFailed("Unable to resolve host", willRetry = true)
+            sink.error(com.telnyx.webrtc.sdk.model.TelnyxErrorRegistry.get(48001)!!, null)
+            sink.network("WIFI", true)
+            val events = params(capture.capturedFrames())
+            fun callIdOf(e: JsonObject) = e["ids"]!!.jsonObject["call_id"]?.jsonPrimitive?.content
+            val network = events.filter { it["name"]!!.jsonPrimitive.content == "network_changed" }
+            assertEquals(listOf(null, "live-call", "live-call"), network.map(::callIdOf))
+            assertEquals(listOf("initial", "offline", "online"),
+                network.map { it["payload"]!!.jsonObject["extra"]!!.jsonObject["trigger"]!!.jsonPrimitive.content })
+            assertEquals("none", network[1]["payload"]!!.jsonObject["network_type"]!!.jsonPrimitive.content)
+            assertFalse(network[1]["payload"]!!.jsonObject["online"]!!.jsonPrimitive.boolean)
+            listOf("socket_closed", "socket_failed").forEach { name ->
+                assertEquals(name, "live-call", callIdOf(events.single { it["name"]!!.jsonPrimitive.content == name }))
+            }
+            val errors = events.filter { it["name"]!!.jsonPrimitive.content == "error" }
+            assertEquals(listOf("45002", "48001"), errors.map { it["payload"]!!.jsonObject["error"]!!.jsonObject["code"]!!.jsonPrimitive.content })
+            errors.forEach { assertEquals("live-call", callIdOf(it)) }
         } finally { capture.shutdown() }
     }
     @Test fun `network callbacks deduplicate without inventing radio estimates`() = runBlocking {

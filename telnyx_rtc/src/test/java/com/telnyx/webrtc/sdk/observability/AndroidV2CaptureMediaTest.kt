@@ -116,7 +116,12 @@ class AndroidV2CaptureMediaTest {
             client.callReportV2!!.peerClosing(old, report(100.0))
             client.callReportV2!!.state(replacement, CallState.ACTIVE)
             val events = params(capture.capturedFrames())
-            assertEquals(0, events.count { it["name"]!!.jsonPrimitive.content == "call_ended" })
+            // FIX4: the recovery attach itself ends the old segment (JS sdk:attach-recovery);
+            // the delayed old DONE/peer close adds nothing after that.
+            val ended = events.filter { it["name"]!!.jsonPrimitive.content == "call_ended" }
+            assertEquals(1, ended.size)
+            assertEquals("network_lost", ended.single()["payload"]!!.jsonObject["end_reason"]!!.jsonPrimitive.content)
+            assertEquals("sdk:attach-recovery", ended.single()["payload"]!!.jsonObject["extra"]!!.jsonObject["hangup_initiator"]!!.jsonPrimitive.content)
             val state = events.last { it["name"]!!.jsonPrimitive.content == "call_state" }
             assertEquals("active", state["payload"]!!.jsonObject["state"]!!.jsonPrimitive.content)
         } finally { capture.shutdown() }
