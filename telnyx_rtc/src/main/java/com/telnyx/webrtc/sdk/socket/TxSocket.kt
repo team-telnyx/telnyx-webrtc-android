@@ -435,7 +435,8 @@ class TxSocket(
                 // cycle in flight implies another attempt; otherwise the reconnect
                 // decision has not been made yet and the field stays null.
                 listener.callReportV2?.socketClosed(code, reason, failed = false,
-                    willReconnect = if (listener.v2ReconnectingNow()) true else null)
+                    willReconnect = if (listener.v2ReconnectingNow()) true else null,
+                    wasClean = true, bufferedBytes = runCatching { webSocket.queueSize() }.getOrNull())
                     super.onClosed(webSocket, code, reason)
                     v2Logger.i(tag = "TxSocket", message = "Socket is closed: $code :: $reason")
                     // Only cleanup if not already disconnected (prevents double cleanup)
@@ -455,7 +456,8 @@ class TxSocket(
                     // configured reconnect capability) or an in-flight reconnect
                     // cycle; never a guess from login state alone.
                     listener.callReportV2?.socketClosed(null, null, failed = true,
-                        willReconnect = if (willRetry || listener.v2ReconnectingNow()) true else null)
+                        willReconnect = if (willRetry || listener.v2ReconnectingNow()) true else null,
+                        wasClean = false, bufferedBytes = runCatching { webSocket.queueSize() }.getOrNull())
 
                     v2Logger.i(tag = "TxSocket",
                         message = "Socket failure: $t :: response: $response :: Will attempt to reconnect")
@@ -613,7 +615,8 @@ class TxSocket(
         // t027: a client-initiated close is a decided outcome — no reconnect is
         // scheduled by this close unless a reconnect cycle is already in flight.
         reportingClient?.callReportV2?.socketClosed(WEBSOCKET_NORMAL_CLOSURE, "client_disconnect", failed = false, byClient = true,
-            willReconnect = reportingClient?.v2ReconnectingNow() == true)
+            willReconnect = reportingClient?.v2ReconnectingNow() == true,
+            bufferedBytes = if (this::webSocket.isInitialized) runCatching { webSocket.queueSize() }.getOrNull() else null)
         isDestroyed = true
         isConnected = false
         isLoggedIn = false

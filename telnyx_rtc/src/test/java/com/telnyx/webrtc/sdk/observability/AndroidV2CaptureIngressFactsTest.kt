@@ -118,7 +118,8 @@ class AndroidV2CaptureIngressFactsTest {
         } finally { capture.shutdown() }
     }
 
-    @Test fun `device selection and inventory keep session scope with concurrent calls`() = runBlocking {
+    // JS parity (sender: an event without its own call ID goes out once per active call).
+    @Test fun `device selection and inventory fan out once per live call`() = runBlocking {
         val client = client("devices"); val capture = AndroidV2Capture(client)
         try {
             val sink = client.callReportV2!!
@@ -129,10 +130,13 @@ class AndroidV2CaptureIngressFactsTest {
             sink.devices(emptyList())
             val events = params(capture.capturedFrames())
             val inventory = events.filter { it["name"]!!.jsonPrimitive.content == "device_list_changed" }
-            assertEquals(2, inventory.size)
+            // Two inventory changes x two live calls; each record carries its call's ID.
+            assertEquals(4, inventory.size)
             assertEquals(1, inventory.last()["payload"]!!.jsonObject["removed"]!!.jsonArray.size)
-            assertTrue(inventory.all { !it["ids"]!!.jsonObject.containsKey("call_id") })
-            assertEquals(1, events.count { it["name"]!!.jsonPrimitive.content == "output_device_changed" })
+            assertEquals(setOf("a", "b"), inventory.map { it["ids"]!!.jsonObject["call_id"]!!.jsonPrimitive.content }.toSet())
+            val selected = events.filter { it["name"]!!.jsonPrimitive.content == "output_device_changed" }
+            assertEquals(setOf("a", "b"), selected.map { it["ids"]!!.jsonObject["call_id"]!!.jsonPrimitive.content }.toSet())
+            assertEquals(2, selected.size)
         } finally { capture.shutdown() }
     }
 }

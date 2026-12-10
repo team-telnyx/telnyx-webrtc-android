@@ -84,7 +84,8 @@ internal interface CallReportV2Ingress {
     fun connectChainStarted() {}
     fun socketStarting(url: String, region: String? = null, resumeVoiceSdkId: String? = null) {}
     fun socketOpened(url: String, finalUrl: String = url, region: String? = null, resumeVoiceSdkId: String? = null) {}
-    fun socketClosed(code: Int?, reason: String?, failed: Boolean, byClient: Boolean = false, willReconnect: Boolean? = null) {}
+    fun socketClosed(code: Int?, reason: String?, failed: Boolean, byClient: Boolean = false, willReconnect: Boolean? = null,
+        wasClean: Boolean? = null, bufferedBytes: Long? = null) {}
     fun signalingWriteStarted(text: String) {}
     fun signalingWriteRejected(text: String) {}
     fun signalingFrame(text: String, outbound: Boolean) {}
@@ -156,7 +157,7 @@ internal interface CallReportV2Ingress {
     fun peerConfiguration(token: V2CaptureToken, configuration: V2PeerConfiguration) {}
     fun peerMedia(token: V2CaptureToken, media: V2PeerMedia) {}
     fun peerState(token: V2CaptureToken, kind: String, state: String) {}
-    fun network(type: String, online: Boolean) {}
+    fun network(type: String, online: Boolean, downlinkKbps: Int? = null) {}
     /** JS `media_permission`: the microphone permission answer for one call attempt. */
     fun mediaPermission(token: V2CaptureToken, granted: Boolean, afterRecovery: Boolean = false) {}
     /** JS `sdk:media-error`: the SDK ended this call because it could not capture the microphone. */
@@ -168,6 +169,8 @@ internal interface CallReportV2Ingress {
     fun log(level: String, message: String) {}
     fun rpcFailed(id: String?, code: Int?, message: String, willRetry: Boolean) {}
     fun appState(background: Boolean) {}
+    /** The app state when observation starts: a baseline, not a transition. */
+    fun appStateSeed(background: Boolean) {}
     fun iceConnectionState(token: V2CaptureToken, state: String) {}
     fun gateway(state: String) {}
     fun timing(token: V2CaptureToken, field: String) {}

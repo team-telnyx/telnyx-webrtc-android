@@ -1789,7 +1789,8 @@ class TelnyxClient private constructor(
                 caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET) -> "ETHERNET"
                 else -> "UNKNOWN"
             }
-            callReportV2?.network(type, caps?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true)
+            callReportV2?.network(type, caps?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true,
+                caps?.linkDownstreamBandwidthKbps)
         }
     }
     private val networkCallback = object : ConnectivityHelper.NetworkCallback() {

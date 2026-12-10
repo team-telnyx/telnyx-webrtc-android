@@ -52,6 +52,9 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         const val MAX_GATEWAY_CHECKS = 16
         const val GATEWAY_CHECK_TIMEOUT_MS = 3000L
         const val MAX_DETAIL_LENGTH = 256
+        /** RFC 6455 1006: the connection closed without a close frame (browser code for a failed connect). */
+        const val WEBSOCKET_ABNORMAL_CLOSURE = 1006.0
+        const val KBPS_PER_MBPS = 1000.0
         const val MAX_PROVIDER_ID_LENGTH = 128
         const val MAX_CANDIDATE_LENGTH = 4096
         const val MAX_CANDIDATES_PER_DESCRIPTION = 256
@@ -150,6 +153,11 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
     private var socketClosed = true
     private var attemptOpened = false
     private var attemptFailed = false
+    // JS parity (socket_closed.extra): frames and last frame times of the current signaling socket.
+    private var framesSent = 0L
+    private var framesReceived = 0L
+    private var lastFrameSentAt: Long? = null
+    private var lastFrameReceivedAt: Long? = null
     private var previousGateway: GatewayState? = null
     private var previousNetwork: Pair<NetworkChangedPayloadNetworkType, Boolean>? = null
     // t027: last values confirmed via updateSignalingContext (client-owned across
@@ -985,7 +993,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                 if (before == after && deviceInventory != null) return@submit
                 runtime.observe(EventPayload.DeviceListChanged(DeviceListChangedPayload(next.map(::listed),
                     next.filter { it.id !in before }.map(::listed), deviceInventory.orEmpty().filter { it.id !in after }.map(::listed))),
-                    timestamp, noActiveCall = true)
+                    timestamp)
                 deviceInventory = next
                 // t029: an inventory change re-measures both device-kind counts for every live
                 // call even when the selected output did not change. A previously unknown
@@ -1008,7 +1016,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                 val measuredOutputCount = deviceCount { !it.input }
                 calls.values.forEach { call -> call.measuredOutputDeviceCount = measuredOutputCount ?: call.measuredOutputDeviceCount }
                 runtime.observe(EventPayload.OutputDeviceChanged(DeviceChangedPayload(DeviceInfo(device.id, device.label),
-                    device_count = measuredOutputCount)), timestamp, noActiveCall = true)
+                    device_count = measuredOutputCount)), timestamp)
                 // AudioManager communication output is shared by this client's concurrent calls.
                 calls.values.forEach { call -> runtime.observe(EventPayload.CallMediaChanged(CallMediaChangedPayload(
                     listOf(MediaChange.OUTPUT_DEVICE), output_device_label = device.label,
@@ -1017,28 +1025,37 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
     }
 
     fun AndroidV2Capture.socketFailedImpl(message: String, willRetry: Boolean) {
-            val timestamp = clock.wallTimestamp()
+            val timestamp = clock.wallTimestamp(); val observedAt = clock.monotonicMs()
             submit {
                 if (attemptOpened || attemptFailed) return@submit
                 attemptFailed = true
+                // JS parity: a socket that never opened closes abnormally (WebSocket 1006, not clean).
                 runtime.observe(EventPayload.SocketFailed(SocketFailedPayload(
-                CodedErrorInfo("SocketError", message.take(MAX_DETAIL_LENGTH), "WEBSOCKET_CONNECTION_FAILED"), attempt = socketAttempts,
-                will_retry = willRetry)), timestamp) }
+                CodedErrorInfo("SocketError", message.take(MAX_DETAIL_LENGTH), "WEBSOCKET_CONNECTION_FAILED"),
+                close_code = WEBSOCKET_ABNORMAL_CLOSURE, attempt = socketAttempts.coerceAtLeast(1.0),
+                will_retry = willRetry, extra = buildJsonObject {
+                    put("was_clean", false)
+                    socketAt?.let { put("elapsed_ms", (observedAt - it).coerceAtLeast(0)) }
+                    put("online", onlineNow())
+                })), timestamp) }
     }
+
+    /** JS navigator.onLine: the last observed validated-network fact (online until known otherwise). */
+    private fun AndroidV2Capture.onlineNow(): Boolean = previousNetwork?.second ?: true
 
     fun AndroidV2Capture.gatewayCheckStartedImpl(id: String) {
             val timestamp = clock.wallTimestamp(); val began = clock.monotonicMs()
             submit {
                 if (id in gatewayChecks || gatewayChecks.size >= MAX_GATEWAY_CHECKS) return@submit
                 val check = GatewayCheck(++gatewayCheckCount, began); gatewayChecks[id] = check
-                runtime.observe(EventPayload.GatewayCheckStarted(GatewayCheckStartedPayload(check.number)), timestamp, noActiveCall = true)
+                runtime.observe(EventPayload.GatewayCheckStarted(GatewayCheckStartedPayload(check.number)), timestamp)
                 scope.launch {
                     delay(GATEWAY_CHECK_TIMEOUT_MS)
                     submit expire@ {
                         val expired = gatewayChecks.remove(id) ?: return@expire
                         runtime.observe(EventPayload.GatewayCheckFailed(GatewayCheckFailedPayload(expired.number,
                             ErrorInfo("GatewayCheckError", "Gateway check timed out"), client.socketFailureWillRetry())),
-                            clock.wallTimestamp(), noActiveCall = true)
+                            clock.wallTimestamp())
                     }
                 }
             }
@@ -1050,7 +1067,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                 val check = gatewayChecks.remove(id) ?: return@submit
                 val mapped = GatewayState.values().firstOrNull { it.name == state } ?: GatewayState.UNKNOWN
                 runtime.observe(EventPayload.GatewayCheckSucceeded(GatewayCheckSucceededPayload(check.number, mapped, state,
-                    (observedAt - check.began).coerceAtLeast(0).toDouble())), timestamp, noActiveCall = true)
+                    (observedAt - check.began).coerceAtLeast(0).toDouble())), timestamp)
             }
     }
 
@@ -1059,11 +1076,11 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             submit {
                 val check = gatewayChecks.remove(id) ?: return@submit
                 runtime.observe(EventPayload.GatewayCheckFailed(GatewayCheckFailedPayload(check.number,
-                    ErrorInfo("GatewayCheckError", message.take(MAX_DETAIL_LENGTH)), willRetry)), timestamp, noActiveCall = true)
+                    ErrorInfo("GatewayCheckError", message.take(MAX_DETAIL_LENGTH)), willRetry)), timestamp)
             }
     }
 
-    fun AndroidV2Capture.networkImpl(type: String, online: Boolean) {
+    fun AndroidV2Capture.networkImpl(type: String, online: Boolean, downlinkKbps: Int?) {
             val timestamp = clock.wallTimestamp()
             submit {
                 val mapped = NetworkChangedPayloadNetworkType.values().firstOrNull { it.name == type } ?: NetworkChangedPayloadNetworkType.UNKNOWN
@@ -1078,8 +1095,15 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                     !previous.second && online -> "online"
                     else -> "connection_change"
                 }
+                // JS parity: downlink_mbps is the platform's downstream estimate (Android:
+                // NetworkCapabilities.linkDownstreamBandwidthKbps); effective_type and rtt_ms have
+                // no permission-free Android source and stay unset.
                 runtime.observe(EventPayload.NetworkChanged(NetworkChangedPayload(previous == null, mapped, online,
-                    extra = buildJsonObject { put("trigger", trigger) })), timestamp, noActiveCall = previous == null && calls.isEmpty())
+                    downlink_mbps = downlinkKbps?.takeIf { online && it > 0 }?.let { it / KBPS_PER_MBPS },
+                    extra = buildJsonObject {
+                        put("trigger", trigger)
+                        put("connection_type", type.lowercase(Locale.ROOT))
+                    })), timestamp)
                 previousNetwork = current
             }
     }
@@ -1100,7 +1124,8 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                 // reconnect login re-sends the prior server session; a first login has
                 // nothing to resume, so it stays null (never the freshly generated id).
                 runtime.observe(EventPayload.LoginStarted(LoginStartedPayload(loginMethod, reconnect,
-                    resume_session_id = if (reconnect) client.sessid.takeIf { it.isNotBlank() } else null)), timestamp, noActiveCall = true)
+                    resume_session_id = if (reconnect) client.sessid.takeIf { it.isNotBlank() } else null,
+                    extra = buildJsonObject { put("attempt", loginAttempts) })), timestamp)
             }
     }
 
@@ -1149,13 +1174,15 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                 ensureChain(observedAt)
                 if (firstSocketStartedAt == null) firstSocketStartedAt = observedAt
                 socketAt = observedAt; socketAttempts++; socketClosed = false; attemptOpened = false; attemptFailed = false
+                framesSent = 0; framesReceived = 0; lastFrameSentAt = null; lastFrameReceivedAt = null
                 reconnect = connectedOnce
                 val (rtcIp, rtcPort) = parseRtcEndpoint(url)
                 runtime.observe(EventPayload.SocketConnectStarted(SocketConnectStartedPayload(url, url,
                     region = region, rtc_ip = rtcIp, rtc_port = rtcPort,
                     resume_voice_sdk_id = resumeVoiceSdkId?.takeIf { it.isNotBlank() },
                     use_canary_server = false,
-                    skip_last_voice_sdk_id = false, skip_trailing = false, is_reconnect = reconnect)), timestamp, noActiveCall = true)
+                    skip_last_voice_sdk_id = false, skip_trailing = false, is_reconnect = reconnect,
+                    extra = buildJsonObject { put("attempt", socketAttempts); put("online", onlineNow()) })), timestamp)
             }
     }
 
@@ -1171,11 +1198,13 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                     resume_voice_sdk_id = resumeVoiceSdkId?.takeIf { it.isNotBlank() },
                     use_canary_server = false,
                     skip_last_voice_sdk_id = false, skip_trailing = false,
-                    connect_duration_ms = (observedAt - (socketAt ?: observedAt)).toDouble())), timestamp, noActiveCall = true)
+                    connect_duration_ms = (observedAt - (socketAt ?: observedAt)).toDouble(),
+                    extra = buildJsonObject { put("attempt", socketAttempts) })), timestamp)
             }
     }
 
-    fun AndroidV2Capture.socketClosedImpl(code: Int?, reason: String?, failed: Boolean, byClient: Boolean, willReconnect: Boolean?) {
+    fun AndroidV2Capture.socketClosedImpl(code: Int?, reason: String?, failed: Boolean, byClient: Boolean, willReconnect: Boolean?,
+                                          wasClean: Boolean?, bufferedBytes: Long?) {
             val timestamp = clock.wallTimestamp(); val observedAt = clock.monotonicMs()
             submit {
                 if (socketClosed) return@submit
@@ -1184,7 +1213,17 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                 runtime.observe(EventPayload.SocketClosed(SocketClosedPayload(code?.toDouble(), reason,
                     if (byClient) SocketClosedPayloadClosedBy.CLIENT else if (failed) SocketClosedPayloadClosedBy.NETWORK else SocketClosedPayloadClosedBy.SERVER,
                     (observedAt - (openedAt ?: observedAt)).toDouble(),
-                    will_reconnect = willReconnect)), timestamp)
+                    will_reconnect = willReconnect,
+                    // JS parity (socketEnded): the socket's traffic and the transport state at close.
+                    extra = buildJsonObject {
+                        wasClean?.let { put("was_clean", it) }
+                        put("frames_sent", framesSent)
+                        put("frames_received", framesReceived)
+                        lastFrameReceivedAt?.let { put("since_last_received_ms", (observedAt - it).coerceAtLeast(0)) }
+                        lastFrameSentAt?.let { put("since_last_sent_ms", (observedAt - it).coerceAtLeast(0)) }
+                        bufferedBytes?.let { put("buffered_amount", it) }
+                        put("online", onlineNow())
+                    })), timestamp)
             }
     }
 
@@ -1200,6 +1239,9 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
 
     fun AndroidV2Capture.signalingFrameImpl(text: String, outbound: Boolean) {
             val timestamp = clock.wallTimestamp(); val observedAt = clock.monotonicMs()
+            submit {
+                if (outbound) { framesSent++; lastFrameSentAt = observedAt } else { framesReceived++; lastFrameReceivedAt = observedAt }
+            }
             if (text.toByteArray(Charsets.UTF_8).size > MAX_SIGNALING_BYTES) {
                 dropped.incrementAndGet()
             } else {
@@ -1218,7 +1260,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                             extra = buildJsonObject {
                                 put("attempt", loginAttempts)
                                 if (result != null && result.isNotEmpty()) put("server_result", result)
-                            })), timestamp, noActiveCall = true)
+                            })), timestamp)
                     }
                     // JS parity: client_ready reports the REGED answer's params.
                     val params = result?.get("params") as? JsonObject
@@ -1262,17 +1304,20 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             val timestamp = clock.wallTimestamp()
             if (message.toByteArray(Charsets.UTF_8).size > MAX_SIGNALING_BYTES) { dropped.incrementAndGet(); return }
             val parsed = LogEntryLevel.values().firstOrNull { it.name.equals(level, ignoreCase = true) } ?: return
-            submit { runtime.observe(EventPayload.Logs(LogEntry(parsed, LogCategory.GENERAL, message)), timestamp, noActiveCall = true) }
+            submit { runtime.observe(EventPayload.Logs(LogEntry(parsed, V2LogCategories.categorize(parsed, message), message)), timestamp) }
     }
 
     fun AndroidV2Capture.rpcFailedImpl(id: String?, code: Int?, message: String, willRetry: Boolean) {
-            val timestamp = clock.wallTimestamp()
+            val timestamp = clock.wallTimestamp(); val observedAt = clock.monotonicMs()
             submit {
                 if (id == null || id != loginRpcId) return@submit
                 loginRpcId = null
                 runtime.observe(EventPayload.LoginFailed(LoginFailedPayload(loginMethod, reconnect,
                     CodedErrorInfo("LoginError", message.take(MAX_SIGNALING_BYTES), "LOGIN_FAILED", server_code = code?.toString()),
-                    will_retry = willRetry)), timestamp, noActiveCall = true)
+                    will_retry = willRetry, extra = buildJsonObject {
+                        put("attempt", loginAttempts)
+                        loginAt?.let { put("duration_ms", (observedAt - it).coerceAtLeast(0)) }
+                    })), timestamp)
             }
     }
 
@@ -1281,10 +1326,20 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             submit {
                 val next = if (background) AppState.BACKGROUND else AppState.FOREGROUND
                 if (appState != next) {
-                    runtime.observe(EventPayload.AppStateChanged(AppStateChangedPayload(next, appState)), timestamp, noActiveCall = true)
+                    runtime.observe(EventPayload.AppStateChanged(AppStateChangedPayload(next, appState,
+                        extra = buildJsonObject { put("trigger", if (background) "on_stop" else "on_start") })), timestamp)
                     appState = next
                 }
             }
+    }
+
+    /**
+     * JS parity: the state at attach is the baseline, not a change (JS reads it at creation
+     * and reports transitions only). A foreground start is the runtime's default and stays
+     * silent; a background start is still reported, as it changes the sender's retry policy.
+     */
+    fun AndroidV2Capture.appStateSeedImpl(background: Boolean) {
+            submit { if (appState == null && !background) appState = AppState.FOREGROUND }
     }
 
     fun AndroidV2Capture.readyImpl() {
@@ -1316,7 +1371,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
 
     private suspend fun AndroidV2Capture.observeClientReady(timestamp: String, readyExtra: JsonObject?) {
         runtime.observe(EventPayload.ClientReady(ClientReadyPayload(reconnect, null, false, null,
-            calls.values.map { it.lease.callId }, extra = readyExtra)), timestamp, noActiveCall = true)
+            calls.values.map { it.lease.callId }, extra = readyExtra)), timestamp)
     }
 
     private fun AndroidV2Capture.readyElapsed(): Double? =
@@ -1331,14 +1386,14 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                 (firstSocketStartedAt ?: socketAt)?.let { (opened - it).toDouble() } },
             login_ms = elapsed,
             login_to_ready_ms = loginSucceededAt?.let { (observedAt - it).coerceAtLeast(0).toDouble() },
-            socket_attempts = socketAttempts, login_attempts = loginAttempts)), timestamp, noActiveCall = true)
+            socket_attempts = socketAttempts, login_attempts = loginAttempts)), timestamp)
     }
 
     fun AndroidV2Capture.gatewayImpl(state: String) {
             val timestamp = clock.wallTimestamp()
             submit {
                 val mapped = GatewayState.values().firstOrNull { it.name == state } ?: GatewayState.UNKNOWN
-                runtime.observe(EventPayload.GatewayState(GatewayStatePayload(mapped, state, previousGateway)), timestamp, noActiveCall = true)
+                runtime.observe(EventPayload.GatewayState(GatewayStatePayload(mapped, state, previousGateway)), timestamp)
                 previousGateway = mapped
             }
     }
@@ -1804,7 +1859,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
 
         override fun peerState(token: V2CaptureToken, kind: String, state: String) = with(CallIngressOps) { peerStateImpl(token, kind, state) }
 
-        override fun network(type: String, online: Boolean) = with(SessionIngressOps) { networkImpl(type, online) }
+        override fun network(type: String, online: Boolean, downlinkKbps: Int?) = with(SessionIngressOps) { networkImpl(type, online, downlinkKbps) }
         override fun mediaPermission(token: V2CaptureToken, granted: Boolean, afterRecovery: Boolean) = with(CallIngressOps) { mediaPermissionImpl(token, granted, afterRecovery) }
 
         override fun mediaError(token: V2CaptureToken) = with(CallIngressOps) { mediaErrorImpl(token) }
@@ -1832,7 +1887,8 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
 
         override fun socketOpened(url: String, finalUrl: String, region: String?, resumeVoiceSdkId: String?) = with(SessionIngressOps) { socketOpenedImpl(url, finalUrl, region, resumeVoiceSdkId) }
 
-        override fun socketClosed(code: Int?, reason: String?, failed: Boolean, byClient: Boolean, willReconnect: Boolean?) = with(SessionIngressOps) { socketClosedImpl(code, reason, failed, byClient, willReconnect) }
+        override fun socketClosed(code: Int?, reason: String?, failed: Boolean, byClient: Boolean, willReconnect: Boolean?,
+            wasClean: Boolean?, bufferedBytes: Long?) = with(SessionIngressOps) { socketClosedImpl(code, reason, failed, byClient, willReconnect, wasClean, bufferedBytes) }
 
         override fun signalingWriteStarted(text: String) = with(SessionIngressOps) { signalingWriteStartedImpl(text) }
 
@@ -1847,6 +1903,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         override fun iceConnectionState(token: V2CaptureToken, state: String) = with(CallIngressOps) { iceConnectionStateImpl(token, state) }
 
         override fun appState(background: Boolean) = with(SessionIngressOps) { appStateImpl(background) }
+        override fun appStateSeed(background: Boolean) = with(SessionIngressOps) { appStateSeedImpl(background) }
 
         override fun ready() = with(SessionIngressOps) { readyImpl() }
 
@@ -1985,7 +2042,10 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                 audioObserver = V2AudioDeviceObserver(client.context, sink).also { it.start() }
                 microphoneObserver = V2MicrophoneObserver(client.context, sink).also { it.start() }
                 lifecycleObserver = observer
-                androidx.lifecycle.ProcessLifecycleOwner.get().lifecycle.addObserver(observer)
+                val lifecycle = androidx.lifecycle.ProcessLifecycleOwner.get().lifecycle
+                // JS parity: the state at attach is the baseline; addObserver replays ON_START.
+                sink.appStateSeed(!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED))
+                lifecycle.addObserver(observer)
             }
         }
     }
