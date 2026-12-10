@@ -121,11 +121,33 @@ internal object V2PeerMediaReader {
                 put("active", encoding.active)
                 encoding.maxBitrateBps?.let { put("max_bitrate_bps", it) }
                 encoding.rid?.takeIf { MID.matches(it) }?.let { put("rid", it) }
-                // Numeric native priority fields do not use browser priority enum semantics.
+                // JS RTCRtpEncodingParameters priority/networkPriority (W3C enum strings).
+                // libwebrtc's networkPriority is that enum; bitratePriority is its relative
+                // weight (very-low 0.5, low 1.0, medium 2.0, high 4.0).
+                networkPriorityOf(encoding.networkPriority)?.let { put("network_priority", it) }
+                bitratePriorityOf(encoding.bitratePriority)?.let { put("priority", it) }
                 // Native adaptiveAudioPacketTime is not a measured ptime or DTX state.
             }
         }
         if (encodings.isNotEmpty()) put("encodings", JsonArray(encodings))
+    }
+
+    @Suppress("MagicNumber") // libwebrtc Priority constants and bitrate weights.
+    internal fun networkPriorityOf(value: Int): String? = when (value) {
+        0 -> "very-low"
+        1 -> "low"
+        2 -> "medium"
+        3 -> "high"
+        else -> null
+    }
+
+    @Suppress("MagicNumber") // libwebrtc Priority constants and bitrate weights.
+    internal fun bitratePriorityOf(value: Double): String? = when {
+        !value.isFinite() || value <= 0.0 -> null
+        value < 1.0 -> "very-low"
+        value < 2.0 -> "low"
+        value < 4.0 -> "medium"
+        else -> "high"
     }
 
     private fun Enum<*>.wire() = name.lowercase(Locale.ROOT).replace('_', '-')

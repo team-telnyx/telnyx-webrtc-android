@@ -2204,9 +2204,10 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                 // t027: SDK options as they exist at construction time. The login
                 // configuration (region, custom ICE servers, push provider, log
                 // level) is applied later by connect()/login(); values that are not
-                // known yet stay null/empty rather than being invented. Mapping
-                // lives in v2SdkOptions() so it cannot drift from the derivation
-                // shared with call_started options.
+                // known yet stay null/empty rather than being invented (the region
+                // reports the SDK default, auto). Mapping lives in v2SdkOptions() so it
+                // cannot drift from the derivation shared with call_started options.
+                // raw_client_options: the construction-time client options, sanitized.
                 val options = v2SdkOptions()
                 runtime.observe(EventPayload.SdkCreationStarted(SdkCreationStartedPayload(
                     SdkOptions(login = options.login, debug = false, login_type = SdkOptionsLoginType.SIP_CREDENTIALS,
@@ -2218,7 +2219,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                         push_when_active = null, early_sdp_answer = null, media_permissions_recovery = null,
                         ice_servers = options.iceServers, custom_ice_servers = options.customIceServers,
                         push_provider = SdkOptionsPushProvider.NONE, log_level = options.logLevel,
-                        telemetry_enabled = config.enabled), buildJsonObject {},
+                        telemetry_enabled = config.enabled), V2RawClientOptions.of(client),
                     extra = startupExtra(buildJsonObject {
                         put("options_phase", "constructor_before_login_configuration")
                     })
@@ -2253,8 +2254,9 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
     /**
      * t027: SDK options as they exist at construction time. Only construction-time
      * state is read (no credentials, no tokens, no SDP); login-applied values
-     * (region, custom ICE servers, push provider, log level) are unknown until
-     * connect()/login() runs and stay at their honest null/empty defaults.
+     * (custom ICE servers, push provider, log level) are unknown until
+     * connect()/login() runs and stay at their honest null/empty defaults. The region
+     * is the SDK default (Region.AUTO, as TelnyxConfig) until a login configures one.
      */
     private fun v2SdkOptions(): SdkOptionsSnapshot {
         // JS options.ice_servers: the effective plan a call uses (defaults included), with
@@ -2266,7 +2268,9 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             .distinctBy { it.url }
         return SdkOptionsSnapshot(
             login = null, // login configuration is applied by a later authenticate(); null is honest here
-            region = client.v2ConfiguredRegion ?: client.v2RegionHint,
+            // JS options.region: before login configuration the SDK default (TelnyxConfig Region.AUTO) applies.
+            region = client.v2ConfiguredRegion ?: client.v2RegionHint
+                ?: com.telnyx.webrtc.sdk.model.Region.AUTO.value,
             iceServers = servers,
             customIceServers = client.providedTurn != null || client.providedStun != null,
             logLevel = mapToSdkLogLevel(Logger.currentLevel),

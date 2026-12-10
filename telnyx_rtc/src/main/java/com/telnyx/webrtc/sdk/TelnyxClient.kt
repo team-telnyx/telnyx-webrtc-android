@@ -3793,6 +3793,29 @@ class TelnyxClient private constructor(
         }
     }
 
+    /**
+     * JS parity (VertoHandler ClientReady -> _checkGateway): every client_ready, a reconnect's
+     * included, polls gatewayState, so a reconnect during a call reports
+     * gateway_check_started/succeeded and gateway_state on that call. Observation only, and only
+     * while call reporting is on: the answer never touches registration, timers or errors
+     * (see [onGatewayStateResponseConfirmed]).
+     */
+    private fun requestGatewayObservation() {
+        if (callReportV2 == null) return
+        val rpcId = UUID.randomUUID().toString()
+        v2ObservedGatewayRpcId = rpcId
+        socket.send(
+            SendingMessageBody(
+                id = rpcId,
+                method = SocketMethod.GATEWAY_STATE.methodName,
+                params = StateParams(state = null)
+            )
+        )
+    }
+
+    /** The outstanding observation-only gateway poll sent by [requestGatewayObservation]. */
+    @Volatile private var v2ObservedGatewayRpcId: String? = null
+
     /** Current outstanding gateway-RPC publication, guarded like the login commit. */
     private data class PendingGatewayState(val rpcId: String, val socket: TxSocket, val epoch: Long, val generation: Int)
 
@@ -3811,6 +3834,11 @@ class TelnyxClient private constructor(
         gatewayState: String,
         sessionId: String?,
     ) {
+        if (responseId != null && responseId == v2ObservedGatewayRpcId) {
+            v2ObservedGatewayRpcId = null
+            callReportV2?.gateway(gatewayState, "result")
+            return
+        }
         val correlated = synchronized(this) {
             val published = v2PendingGateway
             val ok = published != null && responseId == published.rpcId &&
@@ -4114,6 +4142,7 @@ class TelnyxClient private constructor(
                 // the gateway state poll happens after the first login only).
                 // This is where client_ready/session_timings are emitted for a
                 // successful reconnect, restoring the metrics-acceptance context.
+                requestGatewayObservation()
                 onClientReadySessionConfirmed()
             }
         } else {

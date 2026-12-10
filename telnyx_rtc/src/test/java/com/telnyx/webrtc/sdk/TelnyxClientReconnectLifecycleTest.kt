@@ -311,6 +311,55 @@ class TelnyxClientReconnectLifecycleTest : BaseTest() {
     }
 
     @Test
+    fun `a reconnect client ready polls the gateway as an observation only`() {
+        val ingress = mockk<CallReportV2Ingress>(relaxed = true)
+        client.callReportV2 = ingress
+        setField("waitingForReg", false)
+        every { reconnectSocket.isLoggedIn } returns true
+        val sent = mutableListOf<Any?>()
+        every { reconnectSocket.send(captureNullable(sent)) } just Runs
+
+        val m = TelnyxClient::class.java.getDeclaredMethod("onClientReady", JsonObject::class.java)
+        m.isAccessible = true
+        m.invoke(client, JsonObject().apply { addProperty("voice_sdk_id", "voice-current") })
+
+        // JS parity: VertoHandler ClientReady -> _checkGateway on every client_ready.
+        val poll = sent.filterIsInstance<com.telnyx.webrtc.sdk.verto.send.SendingMessageBody>()
+            .single { it.method == "telnyx_rtc.gatewayState" }
+        verify(exactly = 1) { ingress.ready() }
+
+        val gw = TelnyxClient::class.java.declaredMethods.first {
+            it.name.startsWith("onGatewayStateResponseConfirmed") &&
+                it.parameterTypes.contentEquals(
+                    arrayOf(TxSocket::class.java, String::class.java, String::class.java, String::class.java))
+        }
+        gw.isAccessible = true
+        gw.invoke(client, reconnectSocket, poll.id, "NOREG", "sess-1")
+
+        verify(exactly = 1) { ingress.gateway("NOREG", "result") }
+        // Observation only: no registration/readiness/error side effects.
+        verify(exactly = 1) { ingress.ready() }
+        assertEquals(false, fieldOf("waitingForReg"))
+        assertEquals(null, fieldOf("v2ObservedGatewayRpcId"))
+    }
+
+    @Test
+    fun `no gateway observation poll without call reporting`() {
+        client.callReportV2 = null
+        setField("waitingForReg", false)
+        every { reconnectSocket.isLoggedIn } returns true
+        val sent = mutableListOf<Any?>()
+        every { reconnectSocket.send(captureNullable(sent)) } just Runs
+
+        val m = TelnyxClient::class.java.getDeclaredMethod("onClientReady", JsonObject::class.java)
+        m.isAccessible = true
+        m.invoke(client, JsonObject())
+
+        assertTrue(sent.filterIsInstance<com.telnyx.webrtc.sdk.verto.send.SendingMessageBody>()
+            .none { it.method == "telnyx_rtc.gatewayState" })
+    }
+
+    @Test
     fun `a newer same-socket login published at the commit barrier supersedes the stale response`() {
         val ingress = mockk<CallReportV2Ingress>(relaxed = true)
         client.callReportV2 = ingress
