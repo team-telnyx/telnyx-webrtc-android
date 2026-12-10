@@ -57,6 +57,8 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         const val KBPS_PER_MBPS = 1000.0
         const val MAX_WARNING_EXTRA_LENGTH = 256
         val EXTRA_TIMINGS = setOf("ice_checking_ms", "peer_connecting_ms", "first_packet_sent_ms")
+        /** JS `_codecArea` extras: RTP parameters and mid travel on call_codec_changed. */
+        val CODEC_AREA_KEYS = setOf("send_parameters", "receive_parameters", "mid")
         val PEER_STATE_KINDS = listOf("signaling_state", "ice_gathering_state", "ice_connection_state", "peer_connection_state")
         val PEER_STATE_KEYS = mapOf("signaling_state" to "signaling_state", "ice_gathering_state" to "ice_gathering_state",
             "ice_connection_state" to "ice_connection_state", "peer_connection_state" to "connection_state")
@@ -119,6 +121,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         var legId: String? = null, var providerSessionId: String? = null,
         var localEnd: Boolean? = null, var timingsSent: Boolean = false,
         var peerMedia: V2PeerMedia? = null, var media: CallMediaChangedPayload? = null, var mediaPairId: String? = null,
+        var rtpParametersSent: JsonObject? = null,
         var iceGeneration: Int = 1, var remoteIceGeneration: Int = 1, var localUfrag: String? = null, var remoteUfrag: String? = null,
         var gatheringStartedAt: Long? = null, var remoteDescriptionAt: Long? = null,
         val candidates: MutableSet<String> = mutableSetOf(),
@@ -329,6 +332,13 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                         put("ice_candidate_pool_size", configuration.candidatePoolSize)
                         put("ice_server_count", configuration.iceServerCount)
                         put("sdp_semantics", "unified-plan"); put("bundle_policy", "max-compat")
+                        configuration.rtcpMuxPolicy?.let { put("rtcp_mux_policy", it) }
+                        val servers = configuration.iceServers.mapNotNull { (url, hasCredential) ->
+                            V2NativeMedia.iceServerUrl(url)?.let { safe ->
+                                buildJsonObject { put("url", safe); put("has_credential", hasCredential) }
+                            }
+                        }
+                        if (servers.isNotEmpty()) put("ice_servers", JsonArray(servers))
                     })
                 })), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
             }
@@ -345,17 +355,21 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                 if (merged == previous) return@submit
                 call.peerMedia = merged
                 val groups = mapOf("peer_state" to listOf("peer"),
-                    "rtp_parameters" to listOf("send_parameters", "receive_parameters", "transceiver_direction", "transceiver_current_direction", "mid"),
+                    "rtp_parameters" to listOf("transceiver_direction", "transceiver_current_direction"),
                     "remote_track" to listOf("remote_track"), "input_device" to listOf("native_input_track"))
                     .filter { (_, keys) -> keys.any { merged.extra[it] != previous?.extra?.get(it) } }.keys
-                val extra = buildJsonObject {
-                    merged.extra.forEach { (key, value) -> put(key, value) }
-                    if (groups.isNotEmpty()) put("changed", JsonArray(groups.map { JsonPrimitive(it) }))
+                val changed = listOfNotNull(MediaChange.SENDING.takeIf { merged.sending != previous?.sending },
+                    MediaChange.INPUT_DEVICE.takeIf { merged.input != previous?.input })
+                if (groups.isNotEmpty() || changed.isNotEmpty()) {
+                    val extra = buildJsonObject {
+                        merged.extra.filterKeys { it !in CODEC_AREA_KEYS }.forEach { (key, value) -> put(key, value) }
+                        if (groups.isNotEmpty()) put("changed", JsonArray(groups.map { JsonPrimitive(it) }))
+                    }
+                    runtime.observe(EventPayload.CallMediaChanged(CallMediaChangedPayload(changed = changed,
+                        sending = merged.sending, input_device = merged.input, extra = extra)), timestamp, call.lease,
+                        telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
                 }
-                runtime.observe(EventPayload.CallMediaChanged(CallMediaChangedPayload(
-                    changed = listOfNotNull(MediaChange.SENDING.takeIf { merged.sending != previous?.sending }, MediaChange.INPUT_DEVICE.takeIf { merged.input != previous?.input }),
-                    sending = merged.sending, input_device = merged.input, extra = extra)), timestamp, call.lease,
-                    telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
+                emitRtpParameters(call, timestamp)
             }
     }
 
@@ -778,6 +792,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         if (changed.isNotEmpty() || extraChanges.isNotEmpty()) observeMedia(call, media, previous, changed, extra, timestamp)
         if (pairId != null) call.mediaPairId = pairId
         call.media = retainLatestMedia(media, previous)
+        emitRtpParameters(call, timestamp)
         if (media.dtls_state == CallMediaChangedPayloadDtlsState.CONNECTED) {
             call.timings.putIfAbsent("dtls_connected_ms", (observedAt - call.began).toDouble())
             maybeEmitTimings(call, timestamp)
@@ -807,6 +822,21 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             media.extra?.forEach { (key, value) -> put(key, value) }
             put("changed", JsonArray(extraChanges.map { JsonPrimitive(it) }))
         }
+    }
+
+    /**
+     * JS `_codecArea`: call_codec_changed carries the codecs plus the sender/receiver RTP parameters
+     * and mid in extra. The parameters wait for the first stats codec (a codec record needs one) and
+     * are re-sent only when they change.
+     */
+    private suspend fun AndroidV2Capture.emitRtpParameters(call: Capture, timestamp: String) {
+        val media = call.media?.takeIf { it.codec_in != null || it.codec_out != null }
+        val rtp = JsonObject(call.peerMedia?.extra.orEmpty().filterKeys { it in CODEC_AREA_KEYS })
+        if (media == null || rtp.isEmpty() || rtp == call.rtpParametersSent) return
+        call.rtpParametersSent = rtp
+        runtime.observe(EventPayload.CallMediaChanged(CallMediaChangedPayload(listOf(MediaChange.CODEC),
+            codec_in = media.codec_in, codec_out = media.codec_out, target_bitrate_bps = media.target_bitrate_bps,
+            extra = rtp)), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
     }
 
     private suspend fun AndroidV2Capture.observeMedia(call: Capture, media: CallMediaChangedPayload,

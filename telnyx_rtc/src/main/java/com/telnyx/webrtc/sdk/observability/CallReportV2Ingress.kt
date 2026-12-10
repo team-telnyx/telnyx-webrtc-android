@@ -63,7 +63,9 @@ internal sealed class V2NativeFact {
     data class MicrophoneSystemMute(val muted: Boolean) : V2NativeFact()
 }
 
-internal data class V2PeerConfiguration(val relayOnly: Boolean, val candidatePoolSize: Int, val iceServerCount: Int)
+internal data class V2PeerConfiguration(val relayOnly: Boolean, val candidatePoolSize: Int, val iceServerCount: Int,
+    /** JS toIceServerInfo: one (url, has_credential) per URL; credentials are never carried. */
+    val iceServers: List<Pair<String, Boolean>> = emptyList(), val rtcpMuxPolicy: String? = null)
 
 /** t027: optional measured facts that tripped a warning; null fields stay null (honest unmeasured). */
 internal data class V2WarningMeasurement(val metric: String?, val value: Double?, val threshold: Double?)

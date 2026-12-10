@@ -966,7 +966,12 @@ internal class Peer(
         )
 
         v2CaptureToken?.let { client.callReportV2?.peerConfiguration(it,
-            com.telnyx.webrtc.sdk.observability.V2PeerConfiguration(forceRelayCandidate, config.iceCandidatePoolSize, iceServer.size)) }
+            com.telnyx.webrtc.sdk.observability.V2PeerConfiguration(forceRelayCandidate, config.iceCandidatePoolSize, iceServer.size,
+                iceServers = iceServer.flatMap { server ->
+                    val hasCredential = !server.password.isNullOrEmpty()
+                    server.urls.orEmpty().map { it to hasCredential }
+                },
+                rtcpMuxPolicy = config.rtcpMuxPolicy?.name?.lowercase(java.util.Locale.ROOT))) }
         return peerConnectionFactory.createPeerConnection(config, observer).also {
             if (it != null) reportV2Timing("peer_setup_complete_ms")
         }

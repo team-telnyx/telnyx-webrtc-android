@@ -54,6 +54,9 @@ internal object V2NativeMedia {
 
     private val leadingScheme = Regex("^[A-Za-z][A-Za-z0-9+.\\-]*:(//)?")
 
+    /** An ICE server URL as JS reports it (stripUrlCredentials), bounded. */
+    fun iceServerUrl(url: String): String? = safeUrl(url)
+
     private fun safeUrl(url: String): String? =
         stripUrlCredentials(url.trim()).takeIf { it.isNotEmpty() }?.take(MAX_URL_LENGTH)
 
@@ -76,6 +79,9 @@ internal object V2NativeMedia {
         word?.toLongOrNull()?.toDouble()?.takeIf { it.isFinite() && it >= 0.0 && it <= max }
 
     @Suppress("ReturnCount") // Reject malformed candidate components without manufacturing values.
+    private val CANDIDATE_EXTRA_ATTRS = listOf("generation" to "candidate_generation",
+        "network-id" to "network_id", "network-cost" to "network_cost")
+
     fun candidate(sdp: String, remote: Boolean, generation: Int, serverUrl: String? = null,
         adapterType: PeerConnection.AdapterType? = null): IceCandidatePayload? {
         val words = sdp.removePrefix("a=").trim().split(Regex("\\s+"))
@@ -100,7 +106,19 @@ internal object V2NativeMedia {
             port = sdpNumber(words.getOrNull(CANDIDATE_PORT_INDEX), MAX_PORT),
             url = serverUrl?.let(::safeUrl),
             side = if (remote) IceCandidatePayloadSide.REMOTE else IceCandidatePayloadSide.LOCAL,
-            ice_generation = generation.toDouble(), component = component)
+            ice_generation = generation.toDouble(), component = component,
+            extra = candidateExtra(words))
+    }
+
+    /** JS candidate extra: the SDP's generation, network-id and network-cost attributes, when numeric. */
+    private fun candidateExtra(words: List<String>): JsonObject? {
+        val attrs = (CANDIDATE_CORE_FIELDS until words.size - 1).associate { words[it] to words[it + 1] }
+        val extra = buildJsonObject {
+            CANDIDATE_EXTRA_ATTRS.forEach { (attr, key) ->
+                attrs[attr]?.toLongOrNull()?.takeIf { it in 0..MAX_PRIORITY.toLong() }?.let { put(key, it) }
+            }
+        }
+        return extra.takeIf { it.isNotEmpty() }
     }
 
     fun snapshot(report: RTCStatsReport): CallMediaChangedPayload {

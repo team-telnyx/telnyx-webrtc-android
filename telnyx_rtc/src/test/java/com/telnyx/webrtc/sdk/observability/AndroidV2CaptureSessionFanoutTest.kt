@@ -273,6 +273,69 @@ class AndroidV2CaptureSessionFanoutTest {
         } finally { capture.shutdown() }
     }
 
+    @Test fun `RTP parameters travel on the codec area once a codec is known`() = runBlocking {
+        val client = client("codec-area"); val capture = AndroidV2Capture(client)
+        try {
+            val sink = client.callReportV2!!
+            val token = V2CaptureToken()
+            sink.started(token, "x-1", false, false, true, options)
+            val rtp = buildJsonObject {
+                put("peer", buildJsonObject { put("signaling_state", "stable") })
+                put("send_parameters", buildJsonObject { put("rtcp_reduced_size", false) })
+                put("mid", "0")
+            }
+            sink.peerMedia(token, V2PeerMedia(true, null, rtp))
+            assertTrue(params(capture.capturedFrames()).named("call_media_changed").map { it.payload() }.none { (it["extra"] as? JsonObject)?.containsKey("send_parameters") == true })
+            val inbound = mockk<com.telnyx.webrtc.lib.RTCStats>().also {
+                every { it.id } returns "in"; every { it.type } returns "inbound-rtp"
+                every { it.members } returns mapOf("kind" to "audio", "packetsReceived" to 5.0, "codecId" to "c")
+            }
+            val codec = mockk<com.telnyx.webrtc.lib.RTCStats>().also {
+                every { it.id } returns "c"; every { it.type } returns "codec"
+                every { it.members } returns mapOf("mimeType" to "audio/opus", "clockRate" to 48000L, "payloadType" to 111L)
+            }
+            val report = mockk<com.telnyx.webrtc.lib.RTCStatsReport>().also {
+                every { it.statsMap } returns mapOf("in" to inbound, "c" to codec)
+            }
+            sink.stats(token, report)
+            sink.stats(token, report)
+            val codecArea = params(capture.capturedFrames()).named("call_media_changed").map { it.payload() }.filter { (it["extra"] as? JsonObject)?.containsKey("send_parameters") == true }
+            assertEquals(1, codecArea.size)
+            assertEquals(listOf("codec"), codecArea.single()["changed"]!!.jsonArray.map { it.jsonPrimitive.content })
+            assertEquals("audio/opus", codecArea.single()["codec_in"]!!.jsonObject["mime_type"]!!.jsonPrimitive.content)
+            assertEquals("0", codecArea.single()["extra"]!!.jsonObject["mid"]!!.jsonPrimitive.content)
+        } finally { capture.shutdown() }
+    }
+
+    @Test fun `peer configuration carries ice servers without credentials and the rtcp mux policy`() = runBlocking {
+        val client = client("peer-config"); val capture = AndroidV2Capture(client)
+        try {
+            val sink = client.callReportV2!!
+            val token = V2CaptureToken()
+            sink.started(token, "x-1", false, false, true, options)
+            sink.peerConfiguration(token, V2PeerConfiguration(false, 0, 2,
+                listOf("turn:user:secret@turn.example.com:3478?transport=tcp" to true, "stun:stun.example.com:3478" to false),
+                "require"))
+            val config = params(capture.capturedFrames()).named("call_media_changed").single()
+                .extra()["peer_configuration"]!!.jsonObject
+            assertEquals("require", config["rtcp_mux_policy"]!!.jsonPrimitive.content)
+            val servers = config["ice_servers"]!!.jsonArray.map { it.jsonObject }
+            assertEquals(listOf(true, false), servers.map { it["has_credential"]!!.jsonPrimitive.boolean })
+            assertFalse(servers.any { "secret" in it["url"]!!.jsonPrimitive.content })
+        } finally { capture.shutdown() }
+    }
+
+    @Test fun `ice candidates carry the JS generation and network attributes in extra`() {
+        val candidate = V2NativeMedia.candidate(
+            "candidate:1 1 udp 2122260223 10.0.0.1 5000 typ host generation 2 ufrag ab network-id 3 network-cost 10",
+            false, 1)!!
+        val extra = candidate.extra!!
+        assertEquals(2L, extra["candidate_generation"]!!.jsonPrimitive.long)
+        assertEquals(3L, extra["network_id"]!!.jsonPrimitive.long)
+        assertEquals(10L, extra["network_cost"]!!.jsonPrimitive.long)
+        assertNull(V2NativeMedia.candidate("candidate:1 1 udp 2122260223 10.0.0.1 5000 typ host", false, 1)!!.extra)
+    }
+
     @Test fun `log lines are categorized like the JS SDK`() {
         fun cat(level: LogEntryLevel, message: String) = V2LogCategories.categorize(level, message)
         assertEquals(LogCategory.ICE_CANDIDATE_ERROR, cat(LogEntryLevel.ERROR, "ICE candidate error 701"))
