@@ -547,11 +547,16 @@ class TelnyxClient private constructor(
      * @param code The registry error code (e.g. [TelnyxErrorRegistry] 45004).
      * @param customMessage Optional override for the registry's default message.
      */
-    internal fun emitError(code: Int, customMessage: String? = null, token: com.telnyx.webrtc.sdk.observability.V2CaptureToken? = null) {
+    internal fun emitError(
+        code: Int,
+        customMessage: String? = null,
+        token: com.telnyx.webrtc.sdk.observability.V2CaptureToken? = null,
+        recordV2: Boolean = true
+    ) {
         val baseError = TelnyxErrorRegistry.get(code) ?: TelnyxErrorRegistry.get(TelnyxErrorCode.UNEXPECTED_ERROR.code)!!
         val finalError = if (customMessage != null) baseError.copy(message = customMessage) else baseError
         // Observe at the source, never from the replaying app flow or legacy response.
-        runCatching { callReportV2?.error(finalError, token) }
+        if (recordV2) runCatching { callReportV2?.error(finalError, token) }
         _errorFlow.tryEmit(finalError)
         emitSocketResponse(SocketResponse.error(finalError.message, code))
     }
@@ -4279,9 +4284,13 @@ class TelnyxClient private constructor(
         synchronized(this) {
             if (v2TimerEpoch == epoch) {
                 callNotOngoing()
+                // Each recovering call already recorded its own 45003 and ended network_lost
+                // (102); a second, call-less fatal 45003 for the same give-up would land after
+                // call_ended. The app still receives the client-level error unchanged.
                 emitError(
                     TelnyxErrorCode.RECONNECTION_EXHAUSTED.code,
-                    "Reconnection timeout after ${RECONNECT_TIMEOUT / TIMEOUT_DIVISOR} seconds"
+                    "Reconnection timeout after ${RECONNECT_TIMEOUT / TIMEOUT_DIVISOR} seconds",
+                    recordV2 = victims.isEmpty()
                 ) // RECONNECTION_EXHAUSTED
             }
         }

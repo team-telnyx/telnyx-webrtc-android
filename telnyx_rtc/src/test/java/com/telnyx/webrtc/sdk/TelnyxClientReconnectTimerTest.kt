@@ -171,10 +171,26 @@ class TelnyxClientReconnectTimerTest : BaseTest() {
         // the captured victim gets its per-call teardown exactly once and is detached
         verify(exactly = 1) { victimCall.setReconnectionTimeout() }
         assertTrue("the victim is detached from the session", !client.calls.containsKey(victimId))
-        // the global reset/error still fire for the owning expiry
+        // the global reset still fires; the client-level 45003 is not re-recorded in V2 because
+        // the victim call already recorded its own give-up (no fatal error after call_ended)
         verify(exactly = 1) { reconnectSocket.callNotOngoing() }
-        verify(exactly = 1) { ingress.error(any(), any()) }
+        verify(exactly = 0) { ingress.error(any(), any()) }
         assertTrue("the owning expiry clears its timer", fieldOf("reconnectTimeOutJob") == null)
+    }
+
+    @Test
+    fun `reconnection timeout without calls still records the client-level 45003`() {
+        val ingress = mockk<CallReportV2Ingress>(relaxed = true)
+        client.callReportV2 = ingress
+        setField("reconnecting", true)
+        setField("credentialSessionConfig", credentialConfig())
+        armReconnectionTimer()
+        val job = fieldOf("reconnectTimeOutJob") as? Job
+        val epoch = fieldOf("v2TimerEpoch") as? Long ?: -1L
+
+        fireReconnectionTimeoutIfOwned(job, epoch)
+
+        verify(exactly = 1) { ingress.error(match { it.code == 45003 }, null) }
     }
 
     @Test
