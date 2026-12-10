@@ -94,7 +94,7 @@ class AndroidV2CaptureTest {
             assertEquals("recovering", ended["last_state"]!!.jsonPrimitive.content)
             val states = events.filter { it["name"]!!.jsonPrimitive.content == "call_state" }
                 .map { it["payload"]!!.jsonObject.let { p -> "${p["previous_state"]?.jsonPrimitive?.content}->${p["state"]!!.jsonPrimitive.content}" } }
-            assertEquals(listOf("new->active", "active->recovering", "new->recovering", "recovering->active"), states)
+            assertEquals(listOf("new->new", "new->ringing", "ringing->active", "active->recovering", "new->recovering", "recovering->active"), states)
             val order = events.map { it["name"]!!.jsonPrimitive.content }
             assertTrue(order.indexOf("call_ended") < order.lastIndexOf("call_started"))
             assertTrue(events.filter { it["name"]!!.jsonPrimitive.content in setOf("call_started", "call_state", "call_ended") }

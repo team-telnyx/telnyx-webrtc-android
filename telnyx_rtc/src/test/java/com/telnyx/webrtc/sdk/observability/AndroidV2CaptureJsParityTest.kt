@@ -74,13 +74,14 @@ class AndroidV2CaptureJsParityTest {
         } finally { capture.shutdown() }
     }
 
-    @Test fun `inbound calls still report ringing and get no synthetic new`() = runBlocking {
+    // JS: every call is constructed at new (BaseCall setState(New)), then an invite rings.
+    @Test fun `inbound calls start at new and ring from the invite`() = runBlocking {
         val client = client("inbound-ringing"); val capture = AndroidV2Capture(client)
         try {
             val sink = client.callReportV2!!; val token = V2CaptureToken()
             sink.started(token, "in-call", true, false, true, options)
             sink.state(token, CallState.RINGING)
-            assertEquals(listOf("new->ringing"), params(capture.capturedFrames()).statePath())
+            assertEquals(listOf("new->new", "new->ringing"), params(capture.capturedFrames()).statePath())
         } finally { capture.shutdown() }
     }
 

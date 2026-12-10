@@ -55,6 +55,9 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         /** RFC 6455 1006: the connection closed without a close frame (browser code for a failed connect). */
         const val WEBSOCKET_ABNORMAL_CLOSURE = 1006.0
         const val KBPS_PER_MBPS = 1000.0
+        val PEER_STATE_KINDS = listOf("signaling_state", "ice_gathering_state", "ice_connection_state", "peer_connection_state")
+        val PEER_STATE_KEYS = mapOf("signaling_state" to "signaling_state", "ice_gathering_state" to "ice_gathering_state",
+            "ice_connection_state" to "ice_connection_state", "peer_connection_state" to "connection_state")
         const val MAX_PROVIDER_ID_LENGTH = 128
         const val MAX_CANDIDATE_LENGTH = 4096
         const val MAX_CANDIDATES_PER_DESCRIPTION = 256
@@ -129,7 +132,10 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         // FIX4: the call was still recovering a network loss when it became terminal.
         var recoveryExhausted: Boolean = false,
         // E5 (JS sdk:media-error): the SDK ended this call because the microphone was denied.
-        var mediaFailed: Boolean = false)
+        var mediaFailed: Boolean = false,
+        // W37 (JS call_state.extra): the last observed peer states (JS readPeerStates) and when
+        // the previous call_state went out.
+        val peerStates: MutableMap<String, String> = mutableMapOf(), var lastStateAt: Long? = null)
     private var login = LoginType.SIP_CREDENTIALS
     private var loginMethod: LoginMethod = LoginMethod.SipCredentials("")
     private var readyAttempt = -1.0
@@ -354,6 +360,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             submit {
                 val call = calls[token] ?: return@submit
                 if (kind == "ice_gathering_state" && state == "GATHERING") call.gatheringStartedAt = observedAt
+                if (kind in PEER_STATE_KINDS) call.peerStates[kind] = jsPeerState(state)
                 runtime.observe(EventPayload.CallMediaChanged(CallMediaChangedPayload(emptyList(), extra = buildJsonObject {
                     put(kind, state.lowercase(Locale.ROOT))
                     put("changed", buildJsonArray { add(if (kind == "remote_track") "remote_track" else "peer_state") })
@@ -415,10 +422,16 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                     put("ice_servers_configured_count", options.configuredIceServerCount.toDouble())
                 })), timestamp, capture.lease)
                 // JS parity (E1): an outbound call's state path starts at new (previous new).
-                if (!inbound && !reattach) runtime.observe(EventPayload.CallState(CallStatePayload(CallState.NEW, CallState.NEW)), timestamp, capture.lease)
+                // JS parity: every non-recovered call starts at new (previous new); an inbound
+                // invite then rings (VertoHandler Invite -> setState(Ringing)).
+                if (!reattach) observeCallState(capture, CallState.NEW, CallState.NEW, timestamp, began)
+                if (inbound && !reattach) {
+                    observeCallState(capture, CallState.RINGING, CallState.NEW, timestamp, began)
+                    capture.state = CallState.RINGING
+                }
                 if (recovered != null) {
                     // JS parity: the reattached segment starts in recovery, then goes active.
-                    runtime.observe(EventPayload.CallState(CallStatePayload(CallState.RECOVERING, CallState.NEW)), timestamp, capture.lease)
+                    observeCallState(capture, CallState.RECOVERING, CallState.NEW, timestamp, began)
                     capture.state = CallState.RECOVERING
                     capture.answered = true
                 }
@@ -431,7 +444,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
      */
     private suspend fun AndroidV2Capture.endRecoveredSegment(call: Capture, endedAt: Long, timestamp: String) {
         if (call.state != CallState.RECOVERING) {
-            runtime.observe(EventPayload.CallState(CallStatePayload(CallState.RECOVERING, call.state)), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
+            observeCallState(call, CallState.RECOVERING, call.state, timestamp, endedAt)
             call.state = CallState.RECOVERING
         }
         val totals = runtime.callTotals(call.lease) ?: return
@@ -469,10 +482,10 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                 if (observeTerminalState(call, state, timestamp)) return@submit
                 // Terminal teardown may race a delayed nonterminal callback.
                 if (call.terminal != null) return@submit
-                val mapped = mapCallState(state, call.inbound)
+                val mapped = mapCallState(state, call.inbound) ?: return@submit
                 // JS: a late reply never moves an outbound call from trying back to requesting.
                 if (mapped == call.state || (mapped == CallState.REQUESTING && call.state == CallState.TRYING)) return@submit
-                runtime.observe(EventPayload.CallState(CallStatePayload(mapped, call.state)), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
+                observeCallState(call, mapped, call.state, timestamp, observedAt)
                 call.state = mapped
                 if (mapped == CallState.ACTIVE) callAnsweredNow(call, observedAt, timestamp)
             }
@@ -490,19 +503,41 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
     private suspend fun AndroidV2Capture.observeTerminal(call: Capture, state: NativeCallState, timestamp: String): Boolean {
         if (call.terminal == null) {
             call.terminal = state
-            runtime.observe(EventPayload.CallState(CallStatePayload(CallState.HANGUP, call.state)), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
+            observeCallState(call, CallState.HANGUP, call.state, timestamp)
         }
         return true
     }
 
     // JS parity (E1): ringing is inbound-only; an outbound invite in flight is requesting.
-    private fun mapCallState(state: NativeCallState, inbound: Boolean): CallState = when (state) {
+    // An inbound call rings from call_started and answers from answer_called (W37): its
+    // native connecting/ringing callbacks never move it back to requesting.
+    private fun mapCallState(state: NativeCallState, inbound: Boolean): CallState? = when (state) {
         NativeCallState.ACTIVE -> CallState.ACTIVE
         NativeCallState.HELD -> CallState.HELD
-        NativeCallState.RINGING -> if (inbound) CallState.RINGING else CallState.REQUESTING
         is NativeCallState.RECONNECTING, is NativeCallState.DROPPED, NativeCallState.RENEGOTIATING -> CallState.RECOVERING
-        else -> CallState.REQUESTING
+        else -> if (inbound) null else CallState.REQUESTING
     }
+
+    /**
+     * JS `CallTelemetry.onState`: every call_state carries since_call_started_ms,
+     * since_previous_state_ms (after the first) and the peer states known at that moment.
+     */
+    suspend fun AndroidV2Capture.observeCallState(call: Capture, state: CallState, previous: CallState?,
+                                                          timestamp: String, at: Long = clock.monotonicMs()) {
+        val extra = buildJsonObject {
+            put("since_call_started_ms", (at - call.began).coerceAtLeast(0).toDouble())
+            call.lastStateAt?.let { put("since_previous_state_ms", (at - it).coerceAtLeast(0).toDouble()) }
+            if (call.peerStates.isNotEmpty()) put("peer", buildJsonObject {
+                PEER_STATE_KINDS.forEach { kind -> call.peerStates[kind]?.let { put(PEER_STATE_KEYS.getValue(kind), it) } }
+            })
+        }
+        call.lastStateAt = at
+        runtime.observe(EventPayload.CallState(CallStatePayload(state, previous, extra)), timestamp, call.lease,
+            telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
+    }
+
+    // Browser spelling of the native enum (HAVE_LOCAL_OFFER -> have-local-offer).
+    private fun jsPeerState(state: String) = state.lowercase(Locale.ROOT).replace('_', '-')
 
     private suspend fun AndroidV2Capture.callAnsweredNow(call: Capture, observedAt: Long, timestamp: String) {
         call.answered = true
@@ -547,6 +582,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             val parsed = CallMediaChangedPayloadIceState.values().firstOrNull { it.name.equals(state, ignoreCase = true) } ?: return
             submit {
                 val call = calls[token] ?: return@submit
+                call.peerStates["ice_connection_state"] = jsPeerState(state)
                 runtime.observe(EventPayload.CallMediaChanged(CallMediaChangedPayload(
                     changed = listOf(MediaChange.ICE_STATE), ice_state = parsed)), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
             }
@@ -558,6 +594,11 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             submit {
                 val call = calls[token] ?: return@submit
                 call.timings.putIfAbsent(field, (observedAt - call.began).toDouble())
+                val answering = call.inbound && call.terminal == null && call.state == CallState.RINGING
+                if (answering && field == "answer_called_ms") {
+                    observeCallState(call, CallState.ANSWERING, CallState.RINGING, timestamp, observedAt)
+                    call.state = CallState.ANSWERING
+                }
                 maybeEmitTimings(call, timestamp)
             }
     }
@@ -575,7 +616,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             val totals = runtime.callTotals(call.lease) ?: return@submit
             emitTimings(call, timestamp, complete = false)
             // JS parity: hangup -> destroy, then call_ended (BaseCall setState(Destroy) -> _finalize).
-            runtime.observe(EventPayload.CallState(CallStatePayload(CallState.DESTROY, CallState.HANGUP)), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
+            observeCallState(call, CallState.DESTROY, CallState.HANGUP, timestamp, closedAt)
             val payload = callEndedPayload(call, totals.toCallTotals(), closedAt, finalSnapshot != null)
             runtime.observe(EventPayload.CallEnded(payload), timestamp, lease = call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
         }
@@ -1283,7 +1324,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         val call = callId?.let { id ->
             calls.values.firstOrNull { it.lease.callId == id && !it.inbound && it.terminal == null && it.state == CallState.REQUESTING }
         } ?: return
-        runtime.observe(EventPayload.CallState(CallStatePayload(CallState.TRYING, CallState.REQUESTING)), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
+        with(CallIngressOps) { observeCallState(call, CallState.TRYING, CallState.REQUESTING, timestamp) }
         call.state = CallState.TRYING
     }
 

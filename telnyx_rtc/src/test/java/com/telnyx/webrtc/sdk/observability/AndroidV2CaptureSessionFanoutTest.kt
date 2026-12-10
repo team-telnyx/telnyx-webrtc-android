@@ -147,6 +147,36 @@ class AndroidV2CaptureSessionFanoutTest {
         } finally { capture.shutdown() }
     }
 
+    @Test fun `inbound call rings, answers and carries state timing and peer extras`() = runBlocking {
+        val clock = SteppingClock(10_000)
+        val client = client("inbound"); val capture = AndroidV2Capture(client, clock = clock)
+        try {
+            val sink = client.callReportV2!!
+            val token = V2CaptureToken()
+            sink.started(token, "in-1", true, false, true, options)
+            sink.state(token, com.telnyx.webrtc.sdk.model.CallState.CONNECTING) // native, before answer: no requesting
+            clock.nowMs = 13_000
+            sink.timing(token, "answer_called_ms")
+            sink.peerState(token, "signaling_state", "HAVE_REMOTE_OFFER")
+            sink.iceConnectionState(token, "CONNECTED")
+            sink.peerState(token, "peer_connection_state", "CONNECTED")
+            sink.state(token, com.telnyx.webrtc.sdk.model.CallState.CONNECTING)
+            clock.nowMs = 13_400
+            sink.state(token, com.telnyx.webrtc.sdk.model.CallState.ACTIVE)
+            val states = params(capture.capturedFrames()).named("call_state").map { it.payload() }
+            assertEquals(listOf("new>new", "new>ringing", "ringing>answering", "answering>active"),
+                states.map { "${it["previous_state"]!!.jsonPrimitive.content}>${it["state"]!!.jsonPrimitive.content}" })
+            val active = states.last()["extra"]!!.jsonObject
+            assertEquals(3_400.0, active["since_call_started_ms"]!!.jsonPrimitive.double, 0.0)
+            assertEquals(400.0, active["since_previous_state_ms"]!!.jsonPrimitive.double, 0.0)
+            val peer = active["peer"]!!.jsonObject
+            assertEquals("have-remote-offer", peer["signaling_state"]!!.jsonPrimitive.content)
+            assertEquals("connected", peer["ice_connection_state"]!!.jsonPrimitive.content)
+            assertEquals("connected", peer["connection_state"]!!.jsonPrimitive.content)
+            assertFalse(states.first()["extra"]!!.jsonObject.containsKey("since_previous_state_ms"))
+        } finally { capture.shutdown() }
+    }
+
     @Test fun `log lines are categorized like the JS SDK`() {
         fun cat(level: LogEntryLevel, message: String) = V2LogCategories.categorize(level, message)
         assertEquals(LogCategory.ICE_CANDIDATE_ERROR, cat(LogEntryLevel.ERROR, "ICE candidate error 701"))
