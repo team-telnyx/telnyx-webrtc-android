@@ -209,6 +209,8 @@ class AndroidV2CaptureMediaTest {
             val ends = params(capture.capturedFrames()).filter { it["name"]!!.jsonPrimitive.content == "call_ended" }
             assertEquals(listOf("rejected", "cancelled", "local_hangup", "remote_hangup", "remote_hangup"),
                 ends.map { it["payload"]!!.jsonObject["end_reason"]!!.jsonPrimitive.content })
+            assertEquals(listOf(null, null, "app:call.hangup", "remote:telnyx_rtc.bye", null),
+                ends.map { it["payload"]!!.jsonObject["extra"]?.jsonObject?.get("hangup_initiator")?.jsonPrimitive?.content })
         } finally { capture.shutdown() }
     }
     @Test fun `candidate signaled is optional local eligibility not accepted-write transition`() = runBlocking {

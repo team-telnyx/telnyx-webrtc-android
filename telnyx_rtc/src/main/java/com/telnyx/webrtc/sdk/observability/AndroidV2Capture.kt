@@ -541,7 +541,16 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             // Reconnection gave up on a recovering call: network_lost with Q.850 102
             // (RECOVERY_ON_TIMER_EXPIRE) instead of a generic failure.
             val exhausted = call.recoveryExhausted && call.terminal is NativeCallState.ERROR
-            val payload = CallEndedPayload(if (exhausted) CallEndReason.NETWORK_LOST else endReasonFor(call, termination),
+            val endReason = if (exhausted) CallEndReason.NETWORK_LOST else endReasonFor(call, termination)
+            // JS parity: who ended it. Only the unambiguous cases; missed/declined/cancelled stay
+            // untouched while those are open spec questions.
+            val initiator = when {
+                exhausted -> "sdk:reconnection-timeout"
+                endReason == CallEndReason.LOCAL_HANGUP -> "app:call.hangup"
+                endReason == CallEndReason.REMOTE_HANGUP && call.answered -> "remote:telnyx_rtc.bye"
+                else -> null
+            }
+            val payload = CallEndedPayload(endReason,
                 cause = if (exhausted) "RECOVERY_ON_TIMER_EXPIRE" else termination?.cause,
                 cause_code = if (exhausted) CAUSE_CODE_RECOVERY_ON_TIMER_EXPIRE.toDouble() else termination?.causeCode?.toDouble(),
                 sip_code = termination?.sipCode?.toDouble(), sip_reason = termination?.sipReason, last_state = call.state,
@@ -549,7 +558,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                 talk_ms = call.answeredAt?.let { (closedAt - it).toDouble() }, metrics_samples = call.samples.toDouble(), totals = totals.toCallTotals(),
                 extra = buildJsonObject {
                     put("final_stats_source", if (finalSnapshot != null) "before_peer_disposal" else "last_observed_snapshot_timeout")
-                    if (exhausted) put("hangup_initiator", "sdk:reconnection-timeout")
+                    initiator?.let { put("hangup_initiator", it) }
                 })
             runtime.observe(EventPayload.CallEnded(payload), timestamp, lease = call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
         }
