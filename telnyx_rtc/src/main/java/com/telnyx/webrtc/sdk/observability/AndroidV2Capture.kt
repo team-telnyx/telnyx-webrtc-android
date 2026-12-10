@@ -122,6 +122,8 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         var localEnd: Boolean? = null, var timingsSent: Boolean = false,
         var peerMedia: V2PeerMedia? = null, var media: CallMediaChangedPayload? = null, var mediaPairId: String? = null,
         var rtpParametersSent: JsonObject? = null,
+        // JS _audioArea: app mute (SDK setMuteState), the last audio record sent, the initial input announce.
+        var muted: Boolean? = null, var audioAreaSent: CallMediaChangedPayload? = null, var inputAnnounced: Boolean = false,
         var iceGeneration: Int = 1, var remoteIceGeneration: Int = 1, var localUfrag: String? = null, var remoteUfrag: String? = null,
         var gatheringStartedAt: Long? = null, var remoteDescriptionAt: Long? = null,
         val candidates: MutableSet<String> = mutableSetOf(),
@@ -313,8 +315,11 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                     if (ended) InputDeviceReadyState.ENDED else InputDeviceReadyState.LIVE) }
                 val measuredInputCount = deviceCount { it.input }
                 call.measuredInputDeviceCount = measuredInputCount ?: call.measuredInputDeviceCount
+                // JS: the device in use when the call starts is announced once with initial = true.
+                val initial = (!call.inputAnnounced).takeIf { it }
+                call.inputAnnounced = true
                 runtime.observe(EventPayload.InputDeviceChanged(DeviceChangedPayload(DeviceInfo("call-microphone", "microphone"),
-                    device_count = measuredInputCount)), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
+                    device_count = measuredInputCount, initial = initial)), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
                 runtime.observe(EventPayload.CallMediaChanged(CallMediaChangedPayload(listOf(MediaChange.INPUT_DEVICE), input_device = input,
                     input_device_count = measuredInputCount)), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
             }
@@ -351,7 +356,8 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                 val call = calls[token] ?: return@submit
                 val previous = call.peerMedia
                 val merged = media.copy(sending = media.sending ?: previous?.sending, input = media.input ?: previous?.input,
-                    extra = JsonObject(previous?.extra.orEmpty() + media.extra))
+                    extra = JsonObject(previous?.extra.orEmpty() + media.extra),
+                    inputSettings = media.inputSettings ?: previous?.inputSettings)
                 if (merged == previous) return@submit
                 call.peerMedia = merged
                 val groups = mapOf("peer_state" to listOf("peer"),
@@ -360,7 +366,16 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                     .filter { (_, keys) -> keys.any { merged.extra[it] != previous?.extra?.get(it) } }.keys
                 val changed = listOfNotNull(MediaChange.SENDING.takeIf { merged.sending != previous?.sending },
                     MediaChange.INPUT_DEVICE.takeIf { merged.input != previous?.input })
-                if (groups.isNotEmpty() || changed.isNotEmpty()) {
+                if (merged.sending != null) {
+                    // JS areas: peer-connection states on call_peer_state_changed, the rest on call_audio_changed.
+                    if (merged.extra["peer"] != previous?.extra?.get("peer")) {
+                        runtime.observe(EventPayload.CallMediaChanged(CallMediaChangedPayload(emptyList(), extra = buildJsonObject {
+                            merged.extra["peer"]?.let { put("peer", it) }
+                            put("changed", buildJsonArray { add("peer_state") })
+                        })), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
+                    }
+                    emitAudioArea(call, timestamp)
+                } else if (groups.isNotEmpty() || changed.isNotEmpty()) {
                     val extra = buildJsonObject {
                         merged.extra.filterKeys { it !in CODEC_AREA_KEYS }.forEach { (key, value) -> put(key, value) }
                         if (groups.isNotEmpty()) put("changed", JsonArray(groups.map { JsonPrimitive(it) }))
@@ -380,6 +395,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             submit {
                 val call = calls[token] ?: return@submit
                 if (kind == "ice_gathering_state" && state == "GATHERING") call.gatheringStartedAt = observedAt
+                val prior = call.peerStates[kind]?.takeIf { it != jsPeerState(state) }
                 if (kind in PEER_STATE_KINDS) call.peerStates[kind] = jsPeerState(state)
                 if (call.peerConnections == 0) call.peerConnections = 1
                 // JS TIMING_MARKS: ice-gathering-completed and the telemetry's cr2-peer-connecting.
@@ -389,10 +405,15 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                     else -> null
                 }
                 mark?.let { call.timings.putIfAbsent(it, (observedAt - call.began).toDouble()) }
-                runtime.observe(EventPayload.CallMediaChanged(CallMediaChangedPayload(emptyList(), extra = buildJsonObject {
-                    put(kind, state.lowercase(Locale.ROOT))
-                    put("changed", buildJsonArray { add(if (kind == "remote_track") "remote_track" else "peer_state") })
-                })), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
+                val connection = kind == "peer_connection_state"
+                runtime.observe(EventPayload.CallMediaChanged(CallMediaChangedPayload(emptyList(),
+                    peer_connection_state = jsPeerState(state).takeIf { connection },
+                    previous_peer_connection_state = prior.takeIf { connection },
+                    extra = buildJsonObject {
+                        put(kind, state.lowercase(Locale.ROOT))
+                        if (kind == "ice_connection_state") prior?.let { put("previous_ice_connection_state", it) }
+                        put("changed", buildJsonArray { add(if (kind == "remote_track") "remote_track" else "peer_state") })
+                    })), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
             }
     }
 
@@ -462,6 +483,11 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                     observeCallState(capture, CallState.RECOVERING, CallState.NEW, timestamp, began)
                     capture.state = CallState.RECOVERING
                     capture.answered = true
+                }
+                // JS: the output in use when the call starts, announced once with initial = true.
+                outputDevice?.let { device ->
+                    runtime.observe(EventPayload.OutputDeviceChanged(DeviceChangedPayload(DeviceInfo(device.id, device.label),
+                        device_count = capture.measuredOutputDeviceCount, initial = true)), timestamp, capture.lease)
                 }
             }
     }
@@ -625,11 +651,15 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             val observedAt = clock.monotonicMs()
             submit {
                 val call = calls[token] ?: return@submit
+                val previous = call.peerStates["ice_connection_state"]?.let { prior ->
+                    CallMediaChangedPayloadIceState.values().firstOrNull { it.name.equals(prior.replace('-', '_'), ignoreCase = true) }
+                }?.takeIf { it != parsed }
                 call.peerStates["ice_connection_state"] = jsPeerState(state)
                 // JS cr2-ice-checking (a telemetry extra).
                 if (state.equals("CHECKING", ignoreCase = true)) call.timings.putIfAbsent("ice_checking_ms", (observedAt - call.began).toDouble())
                 runtime.observe(EventPayload.CallMediaChanged(CallMediaChangedPayload(
-                    changed = listOf(MediaChange.ICE_STATE), ice_state = parsed)), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
+                    changed = listOf(MediaChange.ICE_STATE), ice_state = parsed, previous_ice_state = previous)), timestamp, call.lease,
+                    telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
             }
     }
 
@@ -829,6 +859,33 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
     }
 
     /**
+     * JS `_audioArea`: call_audio_changed carries sending, the app mute (SDK setMuteState, else a
+     * disabled track), the negotiated direction and the applied input processing; the requested
+     * direction, the input ready state and the remote track go in extra. Sent when any of it changes.
+     */
+    suspend fun AndroidV2Capture.emitAudioArea(call: Capture, timestamp: String) {
+        val media = call.peerMedia
+        val sending = media?.sending ?: return
+        val input = media.extra["native_input_track"] as? JsonObject
+        val trackDisabled = (input?.get("enabled") as? JsonPrimitive)?.booleanOrNull?.not()
+        val record = CallMediaChangedPayload(listOf(MediaChange.SENDING), sending = sending, input_device = media.input,
+            muted = call.muted ?: trackDisabled,
+            direction = (media.extra["transceiver_current_direction"] as? JsonPrimitive)?.contentOrNull,
+            input_settings = media.inputSettings,
+            extra = buildJsonObject {
+                media.extra["transceiver_direction"]?.let { put("requested_direction", it) }
+                input?.get("ready_state")?.let { put("input_ready_state", it) }
+                media.extra["remote_track"]?.let { put("remote_track", it) }
+            })
+        val sent = call.audioAreaSent
+        if (record == sent) return
+        call.audioAreaSent = record
+        val changed = listOfNotNull(MediaChange.SENDING, MediaChange.INPUT_DEVICE.takeIf { media.input != sent?.input_device })
+        runtime.observe(EventPayload.CallMediaChanged(record.copy(changed = changed)), timestamp, call.lease,
+            telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
+    }
+
+    /**
      * JS `_codecArea`: call_codec_changed carries the codecs plus the sender/receiver RTP parameters
      * and mid in extra. The parameters wait for the first stats codec (a codec record needs one) and
      * are re-sent only when they change.
@@ -847,7 +904,9 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         previous: CallMediaChangedPayload?, changed: List<MediaChange>, extra: JsonObject, timestamp: String) {
         val payload = media.copy(changed = changed, extra = extra,
             previous_local_candidate = previous?.local_candidate.takeIf { MediaChange.CANDIDATE_PAIR in changed },
-            previous_remote_candidate = previous?.remote_candidate.takeIf { MediaChange.CANDIDATE_PAIR in changed })
+            previous_remote_candidate = previous?.remote_candidate.takeIf { MediaChange.CANDIDATE_PAIR in changed },
+            previous_ice_state = previous?.ice_state?.takeIf { MediaChange.ICE_STATE in changed && it != media.ice_state },
+            previous_dtls_state = previous?.dtls_state?.takeIf { MediaChange.DTLS_STATE in changed && it != media.dtls_state })
         runtime.observe(EventPayload.CallMediaChanged(payload), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
     }
 
@@ -1889,6 +1948,8 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                 if (token != null && call == null) return@submit
                 if (fact is V2NativeFact.MicrophoneMuteSet && call != null) {
                     runtime.observe(micMuteChanged(fact), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
+                    call.muted = fact.muted
+                    with(CallIngressOps) { emitAudioArea(call, timestamp) }
                 }
                 // Native-only facts use canonical logs with structured details, not invented V2 events.
                 runtime.observe(EventPayload.Logs(LogEntry(LogEntryLevel.INFO, LogCategory.MEDIA,

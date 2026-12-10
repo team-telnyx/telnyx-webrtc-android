@@ -5,15 +5,19 @@ import com.telnyx.webrtc.lib.MediaStreamTrack
 import com.telnyx.webrtc.lib.PeerConnection
 import com.telnyx.webrtc.lib.RtpParameters
 import com.telnyx.webrtc.lib.RtpTransceiver
+import com.telnyx.webrtc.mobile.shared.observability.contract.v2.AudioInputSettings
 import com.telnyx.webrtc.mobile.shared.observability.contract.v2.InputDevice
 import kotlinx.serialization.json.*
 import java.util.Locale
 
 /** Getter-only snapshot. Caller must serialize these getters against native peer disposal. */
-internal data class V2PeerMedia(val sending: Boolean?, val input: InputDevice?, val extra: JsonObject)
+internal data class V2PeerMedia(val sending: Boolean?, val input: InputDevice?, val extra: JsonObject,
+    /** The audio processing applied to the microphone source (JS input_settings). */
+    val inputSettings: AudioInputSettings? = null)
 
 internal object V2PeerMediaReader {
-    fun snapshot(peer: PeerConnection, localTrack: AudioTrack?, transceiver: RtpTransceiver? = null): V2PeerMedia? {
+    fun snapshot(peer: PeerConnection, localTrack: AudioTrack?, transceiver: RtpTransceiver? = null,
+        inputSettings: AudioInputSettings? = null): V2PeerMedia? {
         // Never enumerate peer.transceivers: that getter disposes cached Java wrappers.
         // The SDK supplies its current audio transceiver inside its existing lookup/iteration.
         val sender = attempt { transceiver?.sender }
@@ -28,7 +32,7 @@ internal object V2PeerMediaReader {
             remoteTrack(receiver)
             localInputTrack(localTrack)
         }
-        return if (extra.isEmpty() && sending == null) null else V2PeerMedia(sending, null, extra)
+        return if (extra.isEmpty() && sending == null) null else V2PeerMedia(sending, null, extra, inputSettings)
     }
 
     private fun JsonObjectBuilder.connectionStates(peer: PeerConnection) {

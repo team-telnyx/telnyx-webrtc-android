@@ -514,6 +514,9 @@ internal class Peer(
     internal val isDisposed = AtomicBoolean(false)
     private val v2PeerSnapshotLock = Any()
 
+    /** The audio processing applied to the microphone source, for the V2 audio area. */
+    @Volatile private var v2InputSettings: com.telnyx.webrtc.mobile.shared.observability.contract.v2.AudioInputSettings? = null
+
     /**
      * Serialises native reads of [peerConnection] against `dispose()` (VSUP-324).
      *
@@ -1020,6 +1023,10 @@ internal class Peer(
             ))
         }
 
+        v2InputSettings = com.telnyx.webrtc.mobile.shared.observability.contract.v2.AudioInputSettings(
+            auto_gain_control = effectiveConstraints.autoGainControl,
+            echo_cancellation = effectiveConstraints.echoCancellation,
+            noise_suppression = effectiveConstraints.noiseSuppression)
         val audioSource: AudioSource = peerConnectionFactory.createAudioSource(audioMediaConstraints)
         localAudioTrack = peerConnectionFactory.createAudioTrack(
             AUDIO_LOCAL_TRACK_ID,
@@ -1492,7 +1499,7 @@ internal class Peer(
         sink: com.telnyx.webrtc.sdk.observability.CallReportV2Ingress, transceiver: RtpTransceiver?) {
         if (isDisposed.get()) return
         peerConnection?.let { connection ->
-            com.telnyx.webrtc.sdk.observability.V2PeerMediaReader.snapshot(connection, localAudioTrack, transceiver)?.let {
+            com.telnyx.webrtc.sdk.observability.V2PeerMediaReader.snapshot(connection, localAudioTrack, transceiver, v2InputSettings)?.let {
                 sink.peerMedia(token, it)
             }
         }

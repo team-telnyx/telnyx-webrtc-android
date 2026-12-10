@@ -336,6 +336,138 @@ class AndroidV2CaptureSessionFanoutTest {
         assertNull(V2NativeMedia.candidate("candidate:1 1 udp 2122260223 10.0.0.1 5000 typ host", false, 1)!!.extra)
     }
 
+    @Test fun `audio area carries mute, direction and applied input settings apart from the peer area`() = runBlocking {
+        val client = client("audio-area"); val capture = AndroidV2Capture(client)
+        try {
+            val sink = client.callReportV2!!
+            val token = V2CaptureToken()
+            sink.started(token, "x-1", false, false, true, options)
+            val extra = buildJsonObject {
+                put("peer", buildJsonObject { put("signaling_state", "stable") })
+                put("transceiver_direction", "sendrecv"); put("transceiver_current_direction", "sendrecv")
+                put("native_input_track", buildJsonObject { put("enabled", true); put("ready_state", "live") })
+            }
+            val settings = com.telnyx.webrtc.mobile.shared.observability.contract.v2.AudioInputSettings(
+                auto_gain_control = true, echo_cancellation = true, noise_suppression = false)
+            sink.peerMedia(token, V2PeerMedia(true, null, extra, settings))
+            sink.peerMedia(token, V2PeerMedia(true, null, extra, settings))
+            sink.nativeFact(V2NativeFact.MicrophoneMuteSet(true), token)
+            val media = params(capture.capturedFrames()).named("call_media_changed").map { it.payload() }
+            val audio = media.filter { it["changed"]!!.jsonArray.any { c -> c.jsonPrimitive.content == "sending" } }
+            assertEquals(2, audio.size)
+            assertEquals(false, audio[0]["muted"]!!.jsonPrimitive.boolean)
+            assertEquals(true, audio[1]["muted"]!!.jsonPrimitive.boolean)
+            assertEquals("sendrecv", audio[0]["direction"]!!.jsonPrimitive.content)
+            assertEquals(false, audio[0]["input_settings"]!!.jsonObject["noise_suppression"]!!.jsonPrimitive.boolean)
+            assertEquals("sendrecv", audio[0]["extra"]!!.jsonObject["requested_direction"]!!.jsonPrimitive.content)
+            assertEquals("live", audio[0]["extra"]!!.jsonObject["input_ready_state"]!!.jsonPrimitive.content)
+            assertFalse(audio[0]["extra"]!!.jsonObject.containsKey("peer"))
+            val peer = media.filter { (it["extra"] as? JsonObject)?.get("changed")?.jsonArray?.map { c -> c.jsonPrimitive.content } == listOf("peer_state") }
+            assertEquals(1, peer.size)
+        } finally { capture.shutdown() }
+    }
+
+    @Test fun `peer state records carry the previous ice and connection states`() = runBlocking {
+        val client = client("prev-states"); val capture = AndroidV2Capture(client)
+        try {
+            val sink = client.callReportV2!!
+            val token = V2CaptureToken()
+            sink.started(token, "x-1", false, false, true, options)
+            sink.iceConnectionState(token, "CHECKING")
+            sink.iceConnectionState(token, "CONNECTED")
+            sink.peerState(token, "peer_connection_state", "CONNECTING")
+            sink.peerState(token, "peer_connection_state", "CONNECTED")
+            val media = params(capture.capturedFrames()).named("call_media_changed").map { it.payload() }
+            val ice = media.filter { it.containsKey("ice_state") }
+            assertNull(ice[0]["previous_ice_state"])
+            assertEquals("checking", ice[1]["previous_ice_state"]!!.jsonPrimitive.content)
+            val connection = media.filter { it.containsKey("peer_connection_state") }
+            assertEquals(listOf("connecting", "connected"), connection.map { it["peer_connection_state"]!!.jsonPrimitive.content })
+            assertNull(connection[0]["previous_peer_connection_state"])
+            assertEquals("connecting", connection[1]["previous_peer_connection_state"]!!.jsonPrimitive.content)
+        } finally { capture.shutdown() }
+    }
+
+    @Test fun `devices in use at call start are announced as initial`() = runBlocking {
+        val client = client("initial-devices"); val capture = AndroidV2Capture(client)
+        try {
+            val sink = client.callReportV2!!
+            sink.outputDevice(V2AudioDevice("speaker", "Speaker", false))
+            val token = V2CaptureToken()
+            sink.started(token, "x-1", false, false, true, options)
+            sink.inputTrack(token, true, muted = false)
+            sink.inputTrack(token, true, muted = true)
+            val frames = params(capture.capturedFrames())
+            val output = frames.named("output_device_changed").filter { it.callId() == "x-1" }
+            assertEquals(true, output.single().payload()["initial"]!!.jsonPrimitive.boolean)
+            val input = frames.named("input_device_changed").map { it.payload() }
+            assertEquals(2, input.size)
+            assertEquals(true, input[0]["initial"]!!.jsonPrimitive.boolean)
+            assertNull(input[1]["initial"])
+        } finally { capture.shutdown() }
+    }
+
+    @Test fun `the new audio, peer and codec records encode as typed protobuf and round trip`() = runBlocking {
+        val client = client("proto-0211"); val capture = AndroidV2Capture(client)
+        try {
+            val sink = client.callReportV2!!
+            val token = V2CaptureToken()
+            sink.started(token, "x-1", false, false, true, options)
+            sink.iceConnectionState(token, "CHECKING")
+            sink.iceConnectionState(token, "CONNECTED")
+            sink.peerState(token, "peer_connection_state", "CONNECTING")
+            sink.peerState(token, "peer_connection_state", "CONNECTED")
+            val extra = buildJsonObject {
+                put("transceiver_current_direction", "sendrecv"); put("mid", "0")
+                put("send_parameters", buildJsonObject { put("rtcp_reduced_size", false) })
+                put("native_input_track", buildJsonObject { put("enabled", true); put("ready_state", "live") })
+            }
+            sink.peerMedia(token, V2PeerMedia(true, null, extra,
+                com.telnyx.webrtc.mobile.shared.observability.contract.v2.AudioInputSettings(echo_cancellation = true)))
+            val inbound = mockk<com.telnyx.webrtc.lib.RTCStats>().also {
+                every { it.id } returns "in"; every { it.type } returns "inbound-rtp"
+                every { it.members } returns mapOf("kind" to "audio", "packetsReceived" to 5.0, "codecId" to "c")
+            }
+            val codec = mockk<com.telnyx.webrtc.lib.RTCStats>().also {
+                every { it.id } returns "c"; every { it.type } returns "codec"
+                every { it.members } returns mapOf("mimeType" to "audio/opus", "clockRate" to 48000L, "payloadType" to 111L)
+            }
+            sink.stats(token, mockk<com.telnyx.webrtc.lib.RTCStatsReport>().also {
+                every { it.statsMap } returns mapOf("in" to inbound, "c" to codec)
+            })
+            val hits = mutableSetOf<String>()
+            params(capture.capturedFrames()).named("call_media_changed").forEach { frame ->
+                val event = com.telnyx.webrtc.mobile.shared.observability.contract.v2.V2Json.codec.decodeFromJsonElement(
+                    com.telnyx.webrtc.mobile.shared.observability.contract.v2.ClientEvent.serializer(), frame)
+                val proto = com.telnyx.webrtc.mobile.shared.observability.proto.ClientEventProtoMapper.toProto(event)
+                assertTrue("typed encode failed for ${frame.payload()}: $proto",
+                    proto is com.telnyx.webrtc.mobile.shared.observability.proto.ProtoMappingResult.Mapped)
+                val bytes = (proto as com.telnyx.webrtc.mobile.shared.observability.proto.ProtoMappingResult.Mapped).value.encode()
+                val back = CallReportV2ProtobufTestSupport.telemetryNotification(bytes)!!["params"]!!.jsonObject
+                val payload = back.payload()
+                when {
+                    payload["previous_ice_state"] != null -> {
+                        hits += "ice"; assertEquals("checking", payload["previous_ice_state"]!!.jsonPrimitive.content)
+                    }
+                    // Peer-area records (extra.changed) decode their typed states back into extra.
+                    (payload["extra"] as? JsonObject)?.get("previous_peer_connection_state") != null -> {
+                        hits += "connection"
+                        assertEquals("connecting", payload["extra"]!!.jsonObject["previous_peer_connection_state"]!!.jsonPrimitive.content)
+                    }
+                    payload["input_settings"] != null -> {
+                        hits += "audio"
+                        assertEquals("sendrecv", payload["direction"]!!.jsonPrimitive.content)
+                        assertEquals(true, payload["input_settings"]!!.jsonObject["echo_cancellation"]!!.jsonPrimitive.boolean)
+                    }
+                    payload["codec_in"] != null && (payload["extra"] as? JsonObject)?.containsKey("send_parameters") == true -> {
+                        hits += "codec"; assertEquals("0", payload["extra"]!!.jsonObject["mid"]!!.jsonPrimitive.content)
+                    }
+                }
+            }
+            assertEquals(setOf("ice", "connection", "audio", "codec"), hits)
+        } finally { capture.shutdown() }
+    }
+
     @Test fun `log lines are categorized like the JS SDK`() {
         fun cat(level: LogEntryLevel, message: String) = V2LogCategories.categorize(level, message)
         assertEquals(LogCategory.ICE_CANDIDATE_ERROR, cat(LogEntryLevel.ERROR, "ICE candidate error 701"))
