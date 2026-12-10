@@ -1057,7 +1057,10 @@ internal class Peer(
         v2InputSettings = com.telnyx.webrtc.mobile.shared.observability.contract.v2.AudioInputSettings(
             auto_gain_control = effectiveConstraints.autoGainControl,
             echo_cancellation = effectiveConstraints.echoCancellation,
-            noise_suppression = effectiveConstraints.noiseSuppression)
+            noise_suppression = effectiveConstraints.noiseSuppression,
+            sample_rate = com.telnyx.webrtc.sdk.observability.V2AudioInputFormat.sampleRateHz(
+                client.context.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager)?.toDouble(),
+            channel_count = com.telnyx.webrtc.sdk.observability.V2AudioInputFormat.CHANNEL_COUNT.toDouble())
         val audioSource: AudioSource = peerConnectionFactory.createAudioSource(audioMediaConstraints)
         localAudioTrack = peerConnectionFactory.createAudioTrack(
             AUDIO_LOCAL_TRACK_ID,

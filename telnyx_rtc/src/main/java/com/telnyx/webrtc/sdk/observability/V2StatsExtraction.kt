@@ -30,7 +30,29 @@ internal object V2StatsExtraction {
             if (prefix == "pair") pairId = stat.id
             collectNumericMembers(stat, prefix, numbers)
         }
+        sumPairCounters(reports, numbers)
         return V2StatsSnapshot(numbers, pairId, pairChanges(reports))
+    }
+
+    /**
+     * Pair counters the KMP reducer totals from `pairs.<field>` (call_ended totals pair_*, ice_*): the sum over
+     * every candidate-pair row, not only the selected pair (KMP docs/call-report-v2/reference/stats.ts PAIR_COUNTERS,
+     * tests/fixtures/v2-stats/README.md "pairs.* is the sum across candidate-pair reports"). Absent stays absent.
+     */
+    internal val PAIR_COUNTERS = listOf(
+        "requestsSent", "responsesReceived", "bytesSent", "bytesReceived", "packetsSent", "packetsReceived",
+        "packetsDiscardedOnSend", "bytesDiscardedOnSend", "requestsReceived", "responsesSent", "consentRequestsSent",
+    )
+
+    private fun sumPairCounters(reports: Collection<com.telnyx.webrtc.lib.RTCStats>,
+        numbers: MutableMap<String, Double>) {
+        for (stat in reports) {
+            if (stat.type != "candidate-pair") continue
+            for (field in PAIR_COUNTERS) {
+                val value = (stat.members[field] as? Number)?.toDouble()?.takeIf { it.isFinite() } ?: continue
+                numbers["pairs.$field"] = (numbers["pairs.$field"] ?: 0.0) + value
+            }
+        }
     }
 
     private fun selectedPairId(reports: Collection<com.telnyx.webrtc.lib.RTCStats>): String? {
