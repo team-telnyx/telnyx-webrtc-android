@@ -768,7 +768,7 @@ class TelnyxClient private constructor(
      * handed frames before the transport is closed or the network is blocked again.
      *
      * This is a drain plus linger, not an acknowledged flush: the shared reporting runtime
-     * (telnyx-shared-module 0.2.9) exposes no acknowledgement or in-flight count —
+     * (telnyx-shared-module 0.2.10) exposes no acknowledgement or in-flight count —
      * `runtime.snapshot()` carries only pending/dropped/queued-byte counters and the
      * transport-ws protocol has no per-frame acks — so a returned true means the records left
      * the local queue and lingered, never that the server received them.
