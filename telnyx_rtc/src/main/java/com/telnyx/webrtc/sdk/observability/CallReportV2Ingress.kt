@@ -148,7 +148,8 @@ internal interface CallReportV2Ingress {
     fun gatewayCheckResult(id: String, state: String) {}
     fun gatewayCheckFailed(id: String, message: String, willRetry: Boolean) {}
     fun providerIds(token: V2CaptureToken, legId: String?, sessionId: String?) {}
-    fun termination(token: V2CaptureToken, local: Boolean) {}
+    // [sipCallId]: the remote BYE's sip_call_id (JS BaseCall.hangup params.sip_call_id).
+    fun termination(token: V2CaptureToken, local: Boolean, sipCallId: String? = null) {}
     /** signaled is JS-style eligibility at observation time, not socket/server acceptance. */
     fun candidate(token: V2CaptureToken, sdp: String, remote: Boolean, ufrag: String? = null, signaled: Boolean? = null,
         serverUrl: String? = null, adapterType: PeerConnection.AdapterType? = null) {}

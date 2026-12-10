@@ -55,6 +55,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         /** RFC 6455 1006: the connection closed without a close frame (browser code for a failed connect). */
         const val WEBSOCKET_ABNORMAL_CLOSURE = 1006.0
         const val KBPS_PER_MBPS = 1000.0
+        val EXTRA_TIMINGS = setOf("ice_checking_ms", "peer_connecting_ms", "first_packet_sent_ms")
         val PEER_STATE_KINDS = listOf("signaling_state", "ice_gathering_state", "ice_connection_state", "peer_connection_state")
         val PEER_STATE_KEYS = mapOf("signaling_state" to "signaling_state", "ice_gathering_state" to "ice_gathering_state",
             "ice_connection_state" to "ice_connection_state", "peer_connection_state" to "connection_state")
@@ -135,7 +136,11 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         var mediaFailed: Boolean = false,
         // W37 (JS call_state.extra): the last observed peer states (JS readPeerStates) and when
         // the previous call_state went out.
-        val peerStates: MutableMap<String, String> = mutableMapOf(), var lastStateAt: Long? = null)
+        val peerStates: MutableMap<String, String> = mutableMapOf(), var lastStateAt: Long? = null,
+        // W37 (JS call_ended.extra): peers seen, emitted candidates, the peer states at hangup
+        // and the remote BYE's sip_call_id.
+        var peerConnections: Int = 0, var localCandidates: Int = 0, var remoteCandidates: Int = 0,
+        var hangupPeer: JsonObject? = null, var sipCallId: String? = null)
     private var login = LoginType.SIP_CREDENTIALS
     private var loginMethod: LoginMethod = LoginMethod.SipCredentials("")
     private var readyAttempt = -1.0
@@ -361,6 +366,14 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                 val call = calls[token] ?: return@submit
                 if (kind == "ice_gathering_state" && state == "GATHERING") call.gatheringStartedAt = observedAt
                 if (kind in PEER_STATE_KINDS) call.peerStates[kind] = jsPeerState(state)
+                if (call.peerConnections == 0) call.peerConnections = 1
+                // JS TIMING_MARKS: ice-gathering-completed and the telemetry's cr2-peer-connecting.
+                val mark = when {
+                    kind == "ice_gathering_state" && state == "COMPLETE" -> "all_ice_candidates_gathered_ms"
+                    kind == "peer_connection_state" && state == "CONNECTING" -> "peer_connecting_ms"
+                    else -> null
+                }
+                mark?.let { call.timings.putIfAbsent(it, (observedAt - call.began).toDouble()) }
                 runtime.observe(EventPayload.CallMediaChanged(CallMediaChangedPayload(emptyList(), extra = buildJsonObject {
                     put(kind, state.lowercase(Locale.ROOT))
                     put("changed", buildJsonArray { add(if (kind == "remote_track") "remote_track" else "peer_state") })
@@ -503,6 +516,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
     private suspend fun AndroidV2Capture.observeTerminal(call: Capture, state: NativeCallState, timestamp: String): Boolean {
         if (call.terminal == null) {
             call.terminal = state
+            call.hangupPeer = peerStatesJson(call)
             observeCallState(call, CallState.HANGUP, call.state, timestamp)
         }
         return true
@@ -527,13 +541,15 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         val extra = buildJsonObject {
             put("since_call_started_ms", (at - call.began).coerceAtLeast(0).toDouble())
             call.lastStateAt?.let { put("since_previous_state_ms", (at - it).coerceAtLeast(0).toDouble()) }
-            if (call.peerStates.isNotEmpty()) put("peer", buildJsonObject {
-                PEER_STATE_KINDS.forEach { kind -> call.peerStates[kind]?.let { put(PEER_STATE_KEYS.getValue(kind), it) } }
-            })
+            peerStatesJson(call)?.let { put("peer", it) }
         }
         call.lastStateAt = at
         runtime.observe(EventPayload.CallState(CallStatePayload(state, previous, extra)), timestamp, call.lease,
             telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
+    }
+
+    private fun peerStatesJson(call: Capture): JsonObject? = call.peerStates.takeIf { it.isNotEmpty() }?.let { states ->
+        buildJsonObject { PEER_STATE_KINDS.forEach { kind -> states[kind]?.let { put(PEER_STATE_KEYS.getValue(kind), it) } } }
     }
 
     // Browser spelling of the native enum (HAVE_LOCAL_OFFER -> have-local-offer).
@@ -559,6 +575,10 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                 if ((snapshot.numbers["in.packetsReceived"] ?: 0.0) > 0) {
                     call.timings.putIfAbsent("first_packet_received_ms", (sampled - call.began).toDouble())
                 }
+                // JS extra.first_packet_sent_ms: the first stats sample with outbound packets.
+                if ((snapshot.numbers["out.packetsSent"] ?: 0.0) > 0) {
+                    call.timings.putIfAbsent("first_packet_sent_ms", (sampled - call.began).toDouble())
+                }
                 // t027: full media snapshots keep the latest measured device counts so the
                 // report's latest row never loses them to a transient device-change event.
                 // t029: the retained label is the latest known output selection — an OS-wide
@@ -580,9 +600,12 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
     fun AndroidV2Capture.iceConnectionStateImpl(token: V2CaptureToken, state: String) {
             val timestamp = clock.wallTimestamp()
             val parsed = CallMediaChangedPayloadIceState.values().firstOrNull { it.name.equals(state, ignoreCase = true) } ?: return
+            val observedAt = clock.monotonicMs()
             submit {
                 val call = calls[token] ?: return@submit
                 call.peerStates["ice_connection_state"] = jsPeerState(state)
+                // JS cr2-ice-checking (a telemetry extra).
+                if (state.equals("CHECKING", ignoreCase = true)) call.timings.putIfAbsent("ice_checking_ms", (observedAt - call.began).toDouble())
                 runtime.observe(EventPayload.CallMediaChanged(CallMediaChangedPayload(
                     changed = listOf(MediaChange.ICE_STATE), ice_state = parsed)), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
             }
@@ -642,6 +665,15 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             extra = buildJsonObject {
                 put("final_stats_source", if (finalStats) "before_peer_disposal" else "last_observed_snapshot_timeout")
                 hangupInitiator(call, endReason, exhausted)?.let { put("hangup_initiator", it) }
+                call.sipCallId?.let { put("sip_call_id", it) }
+                call.hangupPeer?.let { put("peer", it) }
+                put("peer_connections", call.peerConnections.toDouble())
+                put("ice_restarts", (call.iceGeneration - 1).coerceAtLeast(0).toDouble())
+                put("local_candidates", call.localCandidates.toDouble())
+                put("remote_candidates", call.remoteCandidates.toDouble())
+                // Android getStats has no failure path (callback only): no interval is lost.
+                put("stats_failures", 0.0)
+                put("final_stats", finalStats)
             })
     }
 
@@ -658,6 +690,8 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
     private suspend fun AndroidV2Capture.peerReplacedWhileLive(call: Capture): Boolean {
         if (call.terminal != null) return false
         runtime.peerReplaced(call.lease)
+        call.peerConnections = maxOf(call.peerConnections, 1) + 1
+        call.peerStates.clear()
         call.iceGeneration++; call.remoteIceGeneration++
         call.localUfrag = null; call.remoteUfrag = null; call.candidates.clear()
         call.gatheringStartedAt = null; call.remoteDescriptionAt = null
@@ -724,6 +758,8 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         val key = (if (remote) "remote:" else "local:") + fingerprint
         if (call.candidates.size >= MAX_CANDIDATES_PER_CALL || !call.candidates.add(key)) return
         runtime.observe(EventPayload.IceCandidate(candidate), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
+        if (call.peerConnections == 0) call.peerConnections = 1
+        if (remote) call.remoteCandidates++ else call.localCandidates++
     }
 
 
@@ -792,7 +828,13 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
     suspend fun AndroidV2Capture.emitTimings(call: Capture, timestamp: String, complete: Boolean) {
         if (call.timingsSent) return
         call.timingsSent = true
-        val json = buildJsonObject { put("complete", complete); call.timings.forEach { (field, elapsed) -> put(field, elapsed) } }
+        val (extras, fields) = call.timings.entries.partition { it.key in EXTRA_TIMINGS }
+        val json = buildJsonObject {
+            put("complete", complete)
+            fields.forEach { (field, elapsed) -> put(field, elapsed) }
+            // JS: the telemetry's own marks are call_timings extras, not schema fields.
+            if (extras.isNotEmpty()) put("extra", buildJsonObject { extras.forEach { (field, elapsed) -> put(field, elapsed) } })
+        }
         val payload = V2Json.codec.decodeFromJsonElement(CallTimingsPayload.serializer(), json)
         runtime.observe(EventPayload.CallTimings(payload), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
     }
@@ -1883,8 +1925,11 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             }
         }
 
-        override fun termination(token: V2CaptureToken, local: Boolean) = submit {
-            calls[token]?.let { if (it.localEnd == null) it.localEnd = local }
+        override fun termination(token: V2CaptureToken, local: Boolean, sipCallId: String?) = submit {
+            calls[token]?.let {
+                if (it.localEnd == null) it.localEnd = local
+                if (!sipCallId.isNullOrBlank()) it.sipCallId = sipCallId.take(MAX_PROVIDER_ID_LENGTH)
+            }
         }
 
         override fun candidate(token: V2CaptureToken, sdp: String, remote: Boolean, ufrag: String?, signaled: Boolean?,

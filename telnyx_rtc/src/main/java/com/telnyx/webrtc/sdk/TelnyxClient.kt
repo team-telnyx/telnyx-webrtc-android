@@ -4479,7 +4479,8 @@ class TelnyxClient private constructor(
             val appFacingCallId = appCallId(callId)
             val byeCall = calls[callId]
             byeCall?.apply {
-                callReportV2?.termination(v2CaptureToken, local = false)
+                callReportV2?.termination(v2CaptureToken, local = false,
+                    sipCallId = params.get("sip_call_id")?.takeUnless { it.isJsonNull }?.asString)
                 val terminationReason = CallTerminationReason(
                     cause = cause,
                     causeCode = causeCode,

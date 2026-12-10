@@ -177,6 +177,56 @@ class AndroidV2CaptureSessionFanoutTest {
         } finally { capture.shutdown() }
     }
 
+    @Test fun `call timings carry gathering complete and the JS telemetry extras`() = runBlocking {
+        val clock = SteppingClock(20_000)
+        val client = client("timings"); val capture = AndroidV2Capture(client, clock = clock)
+        try {
+            val sink = client.callReportV2!!
+            val token = V2CaptureToken()
+            sink.started(token, "t-1", false, false, true, options)
+            clock.nowMs = 20_300; sink.iceConnectionState(token, "CHECKING")
+            clock.nowMs = 20_350; sink.peerState(token, "peer_connection_state", "CONNECTING")
+            clock.nowMs = 20_500; sink.peerState(token, "ice_gathering_state", "COMPLETE")
+            clock.nowMs = 20_900
+            sink.state(token, com.telnyx.webrtc.sdk.model.CallState.DONE(null)); sink.peerClosing(token, null)
+            val timings = params(capture.capturedFrames()).named("call_timings").single().payload()
+            assertEquals(500.0, timings["all_ice_candidates_gathered_ms"]!!.jsonPrimitive.double, 0.0)
+            val extra = timings["extra"]!!.jsonObject
+            assertEquals(300.0, extra["ice_checking_ms"]!!.jsonPrimitive.double, 0.0)
+            assertEquals(350.0, extra["peer_connecting_ms"]!!.jsonPrimitive.double, 0.0)
+            assertFalse(timings.containsKey("ice_checking_ms"))
+        } finally { capture.shutdown() }
+    }
+
+    @Test fun `call ended carries the JS peer, candidate and sip call id extras`() = runBlocking {
+        val client = client("ended"); val capture = AndroidV2Capture(client)
+        try {
+            val sink = client.callReportV2!!
+            val token = V2CaptureToken()
+            sink.started(token, "e-1", false, false, true, options)
+            sink.peerState(token, "signaling_state", "STABLE")
+            sink.peerState(token, "peer_connection_state", "CONNECTED")
+            sink.candidate(token, "candidate:1 1 udp 2122260223 192.168.1.2 54321 typ host generation 0", false, "u1", true, null, null)
+            sink.candidate(token, "candidate:2 1 udp 1686052607 85.1.2.3 54321 typ srflx raddr 192.168.1.2 rport 54321 generation 0", false, "u1", true, null, null)
+            sink.candidate(token, "candidate:3 1 udp 2122260223 10.0.0.9 40000 typ host generation 0", true, "r1", null, null, null)
+            sink.termination(token, local = false, sipCallId = "abc123@sip.telnyx.com")
+            sink.state(token, com.telnyx.webrtc.sdk.model.CallState.DONE(null))
+            sink.peerState(token, "peer_connection_state", "CLOSED") // after hangup: not in extra.peer
+            sink.peerClosing(token, null)
+            val extra = params(capture.capturedFrames()).named("call_ended").single().extra()
+            assertEquals("abc123@sip.telnyx.com", extra["sip_call_id"]!!.jsonPrimitive.content)
+            assertEquals(1.0, extra["peer_connections"]!!.jsonPrimitive.double, 0.0)
+            assertEquals(0.0, extra["ice_restarts"]!!.jsonPrimitive.double, 0.0)
+            assertEquals(2.0, extra["local_candidates"]!!.jsonPrimitive.double, 0.0)
+            assertEquals(1.0, extra["remote_candidates"]!!.jsonPrimitive.double, 0.0)
+            assertEquals(0.0, extra["stats_failures"]!!.jsonPrimitive.double, 0.0)
+            assertFalse(extra["final_stats"]!!.jsonPrimitive.boolean)
+            val peer = extra["peer"]!!.jsonObject
+            assertEquals("stable", peer["signaling_state"]!!.jsonPrimitive.content)
+            assertEquals("connected", peer["connection_state"]!!.jsonPrimitive.content)
+        } finally { capture.shutdown() }
+    }
+
     @Test fun `log lines are categorized like the JS SDK`() {
         fun cat(level: LogEntryLevel, message: String) = V2LogCategories.categorize(level, message)
         assertEquals(LogCategory.ICE_CANDIDATE_ERROR, cat(LogEntryLevel.ERROR, "ICE candidate error 701"))
