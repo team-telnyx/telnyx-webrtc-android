@@ -1106,6 +1106,7 @@ class TelnyxClient private constructor(
                 setMuteState(true)
             }
 
+            observeV2MicrophonePermission()
             // Start local audio capture with provided constraints before creating answer
             peerConnection?.startLocalAudioCapture(audioConstraints)
             
@@ -1514,6 +1515,7 @@ class TelnyxClient private constructor(
             beginV2Capture(inbound = false, callerName = callerName, callerNumber = callerNumber,
                 destinationNumber = destinationNumber, clientState = clientState,
                 customHeaders = customHeaders, preferredCodecs = preferredCodecs)
+            observeV2MicrophonePermission()
             updateCallState(CallState.RINGING)
 
             // Notify debug data collector that a new call has started
@@ -5198,6 +5200,7 @@ class TelnyxClient private constructor(
                 customHeaders = params.get("dialogParams")?.asJsonObject
                     ?.get("custom_headers")?.asJsonArray?.toCustomHeaders()?.associate { it.name to it.value })
             bindV2ProviderIds(v2CaptureToken, params)
+            observeV2MicrophonePermission()
 
             // A recovery reattach is still the same call, so retain all previously collected
             // report data. A cold-start push attach initializes a report here instead.

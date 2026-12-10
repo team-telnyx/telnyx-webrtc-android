@@ -157,6 +157,8 @@ internal interface CallReportV2Ingress {
     fun peerMedia(token: V2CaptureToken, media: V2PeerMedia) {}
     fun peerState(token: V2CaptureToken, kind: String, state: String) {}
     fun network(type: String, online: Boolean) {}
+    /** JS `media_permission`: the microphone permission answer for one call attempt. */
+    fun mediaPermission(token: V2CaptureToken, granted: Boolean, afterRecovery: Boolean = false) {}
     fun nativeFact(fact: V2NativeFact, token: V2CaptureToken? = null) {}
     fun error(error: com.telnyx.webrtc.sdk.model.TelnyxError, token: V2CaptureToken?) {}
     fun warning(warning: com.telnyx.webrtc.sdk.model.TelnyxWarning, token: V2CaptureToken?,

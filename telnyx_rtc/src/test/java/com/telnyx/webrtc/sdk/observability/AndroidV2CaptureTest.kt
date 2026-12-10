@@ -114,6 +114,27 @@ class AndroidV2CaptureTest {
             assertEquals("sdk:reconnection-timeout", ended["extra"]!!.jsonObject["hangup_initiator"]!!.jsonPrimitive.content)
         } finally { capture.shutdown() }
     }
+    @Test fun `media_permission is call scoped and carries the denial`() = runBlocking {
+        val client = client("media-permission"); val capture = AndroidV2Capture(client)
+        try {
+            val sink = client.callReportV2!!; val token = V2CaptureToken()
+            sink.started(token, "mic-call", true, false, true, options)
+            sink.mediaPermission(token, granted = true)
+            sink.mediaPermission(token, granted = false)
+            sink.mediaPermission(V2CaptureToken(), granted = true)
+            val events = params(capture.capturedFrames()).filter { it["name"]!!.jsonPrimitive.content == "media_permission" }
+            assertEquals(2, events.size)
+            events.forEach { assertEquals("mic-call", it["ids"]!!.jsonObject["call_id"]!!.jsonPrimitive.content) }
+            val (granted, denied) = events.map { it["payload"]!!.jsonObject }
+            assertEquals("microphone", granted["kind"]!!.jsonPrimitive.content)
+            assertTrue(granted["granted"]!!.jsonPrimitive.boolean)
+            assertFalse(granted["after_recovery"]!!.jsonPrimitive.boolean)
+            assertFalse(granted.containsKey("error"))
+            assertFalse(denied["granted"]!!.jsonPrimitive.boolean)
+            assertEquals("MEDIA_MICROPHONE_PERMISSION_DENIED", denied["error"]!!.jsonObject["name"]!!.jsonPrimitive.content)
+            assertEquals("42001", denied["error"]!!.jsonObject["code"]!!.jsonPrimitive.content)
+        } finally { capture.shutdown() }
+    }
     private class SteppingClock(var nowMs: Long) : V2Clock {
         override fun monotonicMs() = nowMs
         override fun wallTimestamp() = "2026-11-11T00:00:00.000Z"

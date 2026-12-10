@@ -123,6 +123,23 @@ data class Call(
                 preferredCodecs = preferredCodecs?.map { it.v2PreferredCodecName() },
                 useStereo = if (inbound) null else false))
     }
+    /**
+     * JS parity (`media_permission`): records the microphone permission answer once per call
+     * attempt (including each recovery reattach), before the answering/requesting transition.
+     * A denial also raises MEDIA_MICROPHONE_PERMISSION_DENIED on this call.
+     */
+    internal fun observeV2MicrophonePermission() {
+        val granted = context.checkSelfPermission(
+            android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        client.callReportV2?.mediaPermission(v2CaptureToken, granted)
+        // The denial is recorded as an error on this call's report only (JS parity). It is not
+        // pushed to errorFlow/socketResponse: the call is still being created at this point and
+        // apps treat a call-less socket error as a session failure (E5 sample UI reset).
+        if (!granted) com.telnyx.webrtc.sdk.model.TelnyxErrorRegistry
+            .get(TelnyxErrorCode.MEDIA_MICROPHONE_PERMISSION_DENIED.code)
+            ?.let { runCatching { client.callReportV2?.error(it, v2CaptureToken) } }
+    }
+
     internal var peerConnection: Peer? = null
 
     /** Immutable ICE mode captured when this call is created. */

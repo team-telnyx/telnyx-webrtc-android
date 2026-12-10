@@ -5,6 +5,7 @@ import com.telnyx.webrtc.lib.PeerConnection
 import com.telnyx.webrtc.lib.RTCStatsReport
 import com.telnyx.webrtc.sdk.TelnyxClient
 import com.telnyx.webrtc.sdk.model.TelnyxErrorCode
+import com.telnyx.webrtc.sdk.model.TelnyxErrorRegistry
 import com.telnyx.webrtc.sdk.model.CallState as NativeCallState
 import com.telnyx.webrtc.sdk.telnyx_rtc.BuildConfig
 import com.telnyx.webrtc.sdk.utilities.Logger
@@ -424,6 +425,17 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         runtime.observe(EventPayload.CallEnded(payload), timestamp, lease = call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
     }
 
+
+    fun AndroidV2Capture.mediaPermissionImpl(token: V2CaptureToken, granted: Boolean, afterRecovery: Boolean) {
+            val timestamp = clock.wallTimestamp()
+            submit {
+                val call = calls[token] ?: return@submit
+                runtime.observe(EventPayload.MediaPermission(MediaPermissionPayload(MediaPermissionKind.MICROPHONE, granted, afterRecovery,
+                    error = if (granted) null else TelnyxErrorRegistry.get(TelnyxErrorCode.MEDIA_MICROPHONE_PERMISSION_DENIED.code)
+                        ?.let { ErrorInfo(it.name, it.message, it.code.toString()) })),
+                    timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
+            }
+    }
 
     fun AndroidV2Capture.stateImpl(token: V2CaptureToken, state: NativeCallState) {
             val timestamp = clock.wallTimestamp()
@@ -1749,6 +1761,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         override fun peerState(token: V2CaptureToken, kind: String, state: String) = with(CallIngressOps) { peerStateImpl(token, kind, state) }
 
         override fun network(type: String, online: Boolean) = with(SessionIngressOps) { networkImpl(type, online) }
+        override fun mediaPermission(token: V2CaptureToken, granted: Boolean, afterRecovery: Boolean) = with(CallIngressOps) { mediaPermissionImpl(token, granted, afterRecovery) }
 
         override fun started(token: V2CaptureToken, callId: String, inbound: Boolean, reattach: Boolean, trickle: Boolean, options: V2CaptureOptions) = with(CallIngressOps) { startedImpl(token, callId, inbound, reattach, trickle, options) }
 
