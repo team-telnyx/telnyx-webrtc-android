@@ -93,6 +93,19 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         // t029: hard cap on playout observations per call (lifetime, retained across peer
         // replacement) so alternating observations can never emit every tick indefinitely.
         const val PLAYOUT_OBSERVATION_CAP = 6
+        /**
+         * JS call_started.extra: the configured server count, the effective ICE servers (url and whether a
+         * credential exists, never the credential) and whether the device was online when the call started.
+         */
+        fun callStartedExtra(options: V2CaptureOptions, online: Boolean?): JsonObject = buildJsonObject {
+            put("ice_servers_configured_count", options.configuredIceServerCount.toDouble())
+            if (options.iceServers.isNotEmpty()) put("ice_servers", buildJsonArray {
+                options.iceServers.take(MAX_ICE_SERVERS).forEach { (url, credential) ->
+                    add(buildJsonObject { put("url", url.take(MAX_DETAIL_LENGTH)); put("has_credential", credential) })
+                }
+            })
+            online?.let { put("online", it) }
+        }
     }
     // t029: startup provenance. The facts must be held from construction: the creation
     // events are enqueued by the constructor before any caller can observe them, so the
@@ -288,7 +301,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
 
 
     fun AndroidV2Capture.candidateImpl(token: V2CaptureToken, sdp: String, remote: Boolean, ufrag: String?, signaled: Boolean?,
-            serverUrl: String?, adapterType: PeerConnection.AdapterType?, line: V2CandidateLine) {
+            serverUrl: String?, adapterType: PeerConnection.AdapterType?, line: V2CandidateLine? = null) {
             if (sdp.length > MAX_CANDIDATE_LENGTH) return
             val timestamp = clock.wallTimestamp()
             val observedAt = clock.monotonicMs()
@@ -480,16 +493,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                 sdk_options = v2CallSdkOptions(),
                 // t029: the configured server-URL count stays separate from the effective
                 // count in ice_servers_count (provenance, not the runtime peer state).
-                extra = buildJsonObject {
-                    put("ice_servers_configured_count", options.configuredIceServerCount.toDouble())
-                    // JS call_started.extra.ice_servers: urls and whether a credential exists, never the credential.
-                    if (options.iceServers.isNotEmpty()) put("ice_servers", buildJsonArray {
-                        options.iceServers.take(MAX_ICE_SERVERS).forEach { (url, credential) ->
-                            add(buildJsonObject { put("url", url.take(MAX_DETAIL_LENGTH)); put("has_credential", credential) })
-                        }
-                    })
-                    previousNetwork?.let { put("online", it.second) }
-                })), timestamp, capture.lease)
+                extra = callStartedExtra(options, previousNetwork?.second))), timestamp, capture.lease)
                 // JS parity (E1): an outbound call's state path starts at new (previous new).
                 // JS parity: every non-recovered call starts at new (previous new); an inbound
                 // invite then rings (VertoHandler Invite -> setState(Ringing)).
@@ -641,7 +645,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             if (!sink.collectsStats()) return
             val sampled = clock.monotonicMs()
             val timestamp = clock.wallTimestamp()
-            val snapshot = extract(report)
+            val snapshot = V2StatsExtraction.extract(report)
             val media = V2NativeMedia.snapshot(report)
             submit {
                 val call = calls[token] ?: return@submit
@@ -702,7 +706,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
     fun AndroidV2Capture.peerClosingImpl(token: V2CaptureToken, report: RTCStatsReport?) {
             val closedAt = clock.monotonicMs()
             val timestamp = clock.wallTimestamp()
-            val finalSnapshot = report?.let { extract(it) }
+            val finalSnapshot = report?.let { V2StatsExtraction.extract(it) }
             submit {
             val call = calls[token] ?: return@submit
             if (peerReplacedWhileLive(call)) return@submit
@@ -999,57 +1003,6 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
     }
 
 
-    fun AndroidV2Capture.reportPrefix(stat: com.telnyx.webrtc.lib.RTCStats, selectedPair: String?): String? = when {
-        stat.type == "candidate-pair" -> "pair".takeIf { stat.id == selectedPair }
-        stat.type == "transport" -> "tr"
-        // JS parity: media-playout rows qualify without a kind/mediaType member (the JS
-        // collector takes every media-playout row); the audio gate below would drop them.
-        stat.type == "media-playout" -> "play"
-        stat.members["kind"] != "audio" && stat.members["mediaType"] != "audio" -> null
-        else -> mapOf("media-playout" to "play", "media-source" to "src", "inbound-rtp" to "in",
-            "outbound-rtp" to "out", "remote-inbound-rtp" to "rin", "remote-outbound-rtp" to "rout")[stat.type]
-    }
-
-
-    fun AndroidV2Capture.extract(report: RTCStatsReport): V2StatsSnapshot {
-        val numbers = mutableMapOf<String, Double>()
-        var pairId: String? = null
-        val reports = report.statsMap.values
-        val selectedPair = selectedPairId(reports)
-        for (stat in reports) {
-            val prefix = reportPrefix(stat, selectedPair) ?: continue
-            if (prefix == "pair") pairId = stat.id
-            collectNumericMembers(stat, prefix, numbers)
-        }
-        return V2StatsSnapshot(numbers, pairId, pairChanges(reports))
-    }
-
-    private fun selectedPairId(reports: Collection<com.telnyx.webrtc.lib.RTCStats>): String? {
-        val byTransport = reports.firstOrNull {
-            it.type == "transport" && it.members["selectedCandidatePairId"] is String
-        }?.members?.get("selectedCandidatePairId") as? String
-        return byTransport ?: selectedPairFallbackId(reports)
-    }
-
-    private fun selectedPairFallbackId(reports: Collection<com.telnyx.webrtc.lib.RTCStats>): String? {
-        val bySelected = reports.firstOrNull { it.type == "candidate-pair" && it.members["selected"] == true }?.id
-        return bySelected ?: reports.firstOrNull {
-            it.type == "candidate-pair" && it.members["nominated"] == true && it.members["state"] == "succeeded"
-        }?.id
-    }
-
-    private fun collectNumericMembers(stat: com.telnyx.webrtc.lib.RTCStats, prefix: String,
-        numbers: MutableMap<String, Double>) {
-        stat.members.forEach { (key, value) ->
-            val number = (value as? Number)?.toDouble()
-            if (number != null && number.isFinite()) numbers["$prefix.$key"] = number
-        }
-    }
-
-    private fun pairChanges(reports: Collection<com.telnyx.webrtc.lib.RTCStats>): Double? {
-        return reports.firstOrNull { it.type == "transport" }?.members
-            ?.get("selectedCandidatePairChanges")?.let { (it as? Number)?.toDouble()?.takeIf { value -> value.isFinite() } }
-    }
 
     }
 
