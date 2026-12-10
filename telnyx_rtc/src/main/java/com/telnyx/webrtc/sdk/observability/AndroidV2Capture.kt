@@ -467,7 +467,10 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             cause_code = CAUSE_CODE_NORMAL_CLEARING.toDouble(), last_state = call.state,
             answered = call.answered, duration_ms = (endedAt - call.began).toDouble(),
             talk_ms = call.answeredAt?.let { (endedAt - it).toDouble() }, metrics_samples = call.samples.toDouble(), totals = totals.toCallTotals(),
-            extra = buildJsonObject { put("hangup_initiator", "sdk:attach-recovery"); put("final_stats_source", "last_observed_snapshot") })
+            extra = buildJsonObject {
+                put("hangup_initiator", "sdk:attach-recovery"); put("final_stats_source", "last_observed_snapshot")
+                totals.toCallEndedExtra()?.forEach { (key, value) -> put(key, value) }
+            })
         runtime.observe(EventPayload.CallEnded(payload), timestamp, lease = call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
     }
 
@@ -641,13 +644,14 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             emitTimings(call, timestamp, complete = false)
             // JS parity: hangup -> destroy, then call_ended (BaseCall setState(Destroy) -> _finalize).
             observeCallState(call, CallState.DESTROY, CallState.HANGUP, timestamp, closedAt)
-            val payload = callEndedPayload(call, totals.toCallTotals(), closedAt, finalSnapshot != null)
+            val payload = callEndedPayload(call, totals.toCallTotals(), closedAt, finalSnapshot != null,
+                totals.toCallEndedExtra())
             runtime.observe(EventPayload.CallEnded(payload), timestamp, lease = call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
         }
     }
 
     private fun callEndedPayload(call: Capture, totals: com.telnyx.webrtc.mobile.shared.observability.contract.v2.CallTotals,
-        closedAt: Long, finalStats: Boolean): CallEndedPayload {
+        closedAt: Long, finalStats: Boolean, totalsExtra: JsonObject? = null): CallEndedPayload {
         val termination = (call.terminal as? NativeCallState.DONE)?.reason
         // Reconnection gave up on a recovering call: network_lost with Q.850 102
         // (RECOVERY_ON_TIMER_EXPIRE) instead of a generic failure.
@@ -675,6 +679,8 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                 // Android getStats has no failure path (callback only): no interval is lost.
                 put("stats_failures", 0.0)
                 put("final_stats", finalStats)
+                // JS buildTotals: the reducer's totals beyond the contract go to extra.totals.
+                totalsExtra?.forEach { (key, value) -> put(key, value) }
             })
     }
 

@@ -250,6 +250,29 @@ class AndroidV2CaptureSessionFanoutTest {
         } finally { capture.shutdown() }
     }
 
+    @Test fun `call ended keeps the reducer's extended totals under extra totals`() = runBlocking {
+        val client = client("totals"); val capture = AndroidV2Capture(client)
+        try {
+            val sink = client.callReportV2!!
+            val token = V2CaptureToken()
+            sink.started(token, "x-1", false, false, true, options)
+            val inbound = mockk<com.telnyx.webrtc.lib.RTCStats>().also {
+                every { it.id } returns "in"; every { it.type } returns "inbound-rtp"
+                every { it.members } returns mapOf("kind" to "audio", "packetsReceived" to 50.0,
+                    "headerBytesReceived" to 600.0, "insertedSamplesForDeceleration" to 7.0)
+            }
+            val report = mockk<com.telnyx.webrtc.lib.RTCStatsReport>().also { every { it.statsMap } returns mapOf("in" to inbound) }
+            sink.state(token, com.telnyx.webrtc.sdk.model.CallState.DONE(null))
+            sink.peerClosing(token, report)
+            val ended = params(capture.capturedFrames()).named("call_ended").single().payload()
+            assertEquals(50.0, ended["totals"]!!.jsonObject["in_packets"]!!.jsonPrimitive.double, 0.0)
+            val extended = ended["extra"]!!.jsonObject["totals"]!!.jsonObject
+            assertEquals(600.0, extended["in_header_bytes"]!!.jsonPrimitive.double, 0.0)
+            assertEquals(7.0, extended["in_inserted_samples"]!!.jsonPrimitive.double, 0.0)
+            assertFalse(ended["totals"]!!.jsonObject.containsKey("in_header_bytes"))
+        } finally { capture.shutdown() }
+    }
+
     @Test fun `log lines are categorized like the JS SDK`() {
         fun cat(level: LogEntryLevel, message: String) = V2LogCategories.categorize(level, message)
         assertEquals(LogCategory.ICE_CANDIDATE_ERROR, cat(LogEntryLevel.ERROR, "ICE candidate error 701"))
