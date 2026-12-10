@@ -71,7 +71,7 @@ class V2StartupMediaTest {
             put("devices", V2StartupMedia.deviceList(listOf(V2AudioDevice("android:1:input", "microphone", true))))
             put("rtp_capabilities", V2StartupMedia.capabilities(mapOf("audio_receive" to capabilities())))
         }
-        val capture = AndroidV2Capture(client, startupMedia = { media })
+        val capture = AndroidV2Capture(client, constructing = true, startupMedia = { media })
         try {
             client.callReportV2!!.creationFinished(12)
             val frame = capture.capturedFrames().map { Json.parseToJsonElement(it).jsonObject.getValue("params").jsonObject }

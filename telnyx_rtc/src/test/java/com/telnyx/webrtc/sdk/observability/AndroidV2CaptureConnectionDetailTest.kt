@@ -35,6 +35,13 @@ class AndroidV2CaptureConnectionDetailTest {
     private fun JsonObject.payload() = this["payload"]!!.jsonObject
     private fun JsonObject.extra() = payload()["extra"]!!.jsonObject
 
+    /** The typed protobuf decodes whole numbers without a fraction (1.0 -> 1): compare numbers numerically. */
+    private fun norm(e: JsonElement): JsonElement = when (e) {
+        is JsonObject -> JsonObject(e.mapValues { norm(it.value) })
+        is JsonArray -> JsonArray(e.map { norm(it) })
+        is JsonPrimitive -> if (e.isString) e else e.doubleOrNull?.let { JsonPrimitive(it) } ?: e
+    }
+
     /** Encodes one captured frame as the typed protobuf and decodes it back like the server. */
     private fun roundTrip(frame: JsonObject): JsonObject {
         val event = V2Json.codec.decodeFromJsonElement(ClientEvent.serializer(), frame)
@@ -77,7 +84,7 @@ class AndroidV2CaptureConnectionDetailTest {
             // The typed protobuf keeps every new extra field.
             for (name in listOf("login_started", "gateway_check_started", "gateway_check_succeeded", "gateway_state")) {
                 val back = roundTrip(events.named(name).first())
-                assertEquals(name, events.named(name).first().extra(), back.extra())
+                assertEquals(name, norm(events.named(name).first().extra()), norm(back.extra()))
             }
         } finally { capture.shutdown() }
     }
@@ -111,7 +118,7 @@ class AndroidV2CaptureConnectionDetailTest {
             assertNull(remote["extra"]!!.jsonObject["ice_gathering_state"])
             assertEquals(1, remote["extra"]!!.jsonObject["network_id"]!!.jsonPrimitive.int)
             val frame = params(capture.capturedFrames()).named("ice_candidate").first()
-            assertEquals(frame.extra(), roundTrip(frame).extra())
+            assertEquals(norm(frame.extra()), norm(roundTrip(frame).extra()))
             assertEquals("tls", roundTrip(frame).payload()["relay_protocol"]!!.jsonPrimitive.content)
         } finally { capture.shutdown() }
     }
@@ -133,7 +140,7 @@ class AndroidV2CaptureConnectionDetailTest {
             assertTrue(listed.all { it.keys == setOf("url", "has_credential") })
             assertFalse(started.toString().contains("password", ignoreCase = true))
             assertEquals(true, started.extra()["online"]!!.jsonPrimitive.boolean)
-            assertEquals(started.extra(), roundTrip(started).extra())
+            assertEquals(norm(started.extra()), norm(roundTrip(started).extra()))
         } finally { capture.shutdown() }
     }
 }

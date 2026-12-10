@@ -129,10 +129,10 @@ class IceRenegotiationTest : BaseTest() {
         verify(exactly = 0) { sink.candidate(any(), any(), true, any()) }
         every { mockPeerConnection.addIceCandidate(candidate) } returns true
         peer.addIceCandidate(candidate)
-        verify(exactly = 1) { sink.candidate(token, candidate.sdp, true, null) }
+        verify(exactly = 1) { sink.candidate(token, candidate.sdp, true, null, sdpMid = "audio", sdpMLineIndex = 0) }
         peer.peerConnection = null
         peer.addIceCandidate(candidate)
-        verify(exactly = 1) { sink.candidate(token, candidate.sdp, true, null) }
+        verify(exactly = 1) { sink.candidate(token, candidate.sdp, true, null, sdpMid = "audio", sdpMLineIndex = 0) }
         peer.peerConnection = mockPeerConnection
     }
 
@@ -152,7 +152,7 @@ class IceRenegotiationTest : BaseTest() {
             observer.captured.onIceCandidate(candidate)
             verify(exactly = 1) {
                 sink.candidate(token, candidate.sdp, false, any(), if (trickle) true else null,
-                    null, PeerConnection.AdapterType.UNKNOWN)
+                    null, PeerConnection.AdapterType.UNKNOWN, "audio", 0)
             }
         }
     }
