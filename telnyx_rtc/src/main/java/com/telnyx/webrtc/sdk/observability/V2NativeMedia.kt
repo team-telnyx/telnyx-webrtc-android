@@ -78,10 +78,10 @@ internal object V2NativeMedia {
     private fun sdpNumber(word: String?, max: Double): Double? =
         word?.toLongOrNull()?.toDouble()?.takeIf { it.isFinite() && it >= 0.0 && it <= max }
 
-    @Suppress("ReturnCount") // Reject malformed candidate components without manufacturing values.
     private val CANDIDATE_EXTRA_ATTRS = listOf("generation" to "candidate_generation",
         "network-id" to "network_id", "network-cost" to "network_cost")
 
+    @Suppress("ReturnCount") // Reject malformed candidate components without manufacturing values.
     fun candidate(sdp: String, remote: Boolean, generation: Int, serverUrl: String? = null,
         adapterType: PeerConnection.AdapterType? = null): IceCandidatePayload? {
         val words = sdp.removePrefix("a=").trim().split(Regex("\\s+"))

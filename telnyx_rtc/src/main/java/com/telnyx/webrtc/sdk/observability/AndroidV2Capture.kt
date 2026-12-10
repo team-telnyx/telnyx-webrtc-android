@@ -581,6 +581,16 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
     }
 
 
+    private fun recordFirstPackets(call: Capture, numbers: Map<String, Double>, sampled: Long) {
+        if ((numbers["in.packetsReceived"] ?: 0.0) > 0) {
+            call.timings.putIfAbsent("first_packet_received_ms", (sampled - call.began).toDouble())
+        }
+        // JS extra.first_packet_sent_ms: the first stats sample with outbound packets.
+        if ((numbers["out.packetsSent"] ?: 0.0) > 0) {
+            call.timings.putIfAbsent("first_packet_sent_ms", (sampled - call.began).toDouble())
+        }
+    }
+
     fun AndroidV2Capture.statsImpl(token: V2CaptureToken, report: RTCStatsReport) {
             if (!sink.collectsStats()) return
             val sampled = clock.monotonicMs()
@@ -590,13 +600,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             submit {
                 val call = calls[token] ?: return@submit
                 observePlayout(call, report, timestamp)
-                if ((snapshot.numbers["in.packetsReceived"] ?: 0.0) > 0) {
-                    call.timings.putIfAbsent("first_packet_received_ms", (sampled - call.began).toDouble())
-                }
-                // JS extra.first_packet_sent_ms: the first stats sample with outbound packets.
-                if ((snapshot.numbers["out.packetsSent"] ?: 0.0) > 0) {
-                    call.timings.putIfAbsent("first_packet_sent_ms", (sampled - call.began).toDouble())
-                }
+                recordFirstPackets(call, snapshot.numbers, sampled)
                 // t027: full media snapshots keep the latest measured device counts so the
                 // report's latest row never loses them to a transient device-change event.
                 // t029: the retained label is the latest known output selection — an OS-wide
