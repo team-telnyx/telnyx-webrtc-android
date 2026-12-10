@@ -209,7 +209,8 @@ class AndroidV2CaptureMediaTest {
             val ends = params(capture.capturedFrames()).filter { it["name"]!!.jsonPrimitive.content == "call_ended" }
             assertEquals(listOf("rejected", "cancelled", "local_hangup", "remote_hangup", "remote_hangup"),
                 ends.map { it["payload"]!!.jsonObject["end_reason"]!!.jsonPrimitive.content })
-            assertEquals(listOf(null, null, "app:call.hangup", "remote:telnyx_rtc.bye", null),
+            // JS parity (E1): every remote bye names its initiator, answered or not.
+            assertEquals(listOf(null, null, "app:call.hangup", "remote:telnyx_rtc.bye", "remote:telnyx_rtc.bye"),
                 ends.map { it["payload"]!!.jsonObject["extra"]?.jsonObject?.get("hangup_initiator")?.jsonPrimitive?.content })
         } finally { capture.shutdown() }
     }

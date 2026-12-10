@@ -128,7 +128,7 @@ data class Call(
      * attempt (including each recovery reattach), before the answering/requesting transition.
      * A denial also raises MEDIA_MICROPHONE_PERMISSION_DENIED on this call.
      */
-    internal fun observeV2MicrophonePermission() {
+    internal fun observeV2MicrophonePermission(): Boolean {
         val granted = context.checkSelfPermission(
             android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED
         client.callReportV2?.mediaPermission(v2CaptureToken, granted)
@@ -138,6 +138,7 @@ data class Call(
         if (!granted) com.telnyx.webrtc.sdk.model.TelnyxErrorRegistry
             .get(TelnyxErrorCode.MEDIA_MICROPHONE_PERMISSION_DENIED.code)
             ?.let { runCatching { client.callReportV2?.error(it, v2CaptureToken) } }
+        return granted
     }
 
     internal var peerConnection: Peer? = null

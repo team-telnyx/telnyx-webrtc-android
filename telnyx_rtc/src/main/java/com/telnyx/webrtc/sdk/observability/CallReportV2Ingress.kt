@@ -159,6 +159,8 @@ internal interface CallReportV2Ingress {
     fun network(type: String, online: Boolean) {}
     /** JS `media_permission`: the microphone permission answer for one call attempt. */
     fun mediaPermission(token: V2CaptureToken, granted: Boolean, afterRecovery: Boolean = false) {}
+    /** JS `sdk:media-error`: the SDK ended this call because it could not capture the microphone. */
+    fun mediaError(token: V2CaptureToken) {}
     fun nativeFact(fact: V2NativeFact, token: V2CaptureToken? = null) {}
     fun error(error: com.telnyx.webrtc.sdk.model.TelnyxError, token: V2CaptureToken?) {}
     fun warning(warning: com.telnyx.webrtc.sdk.model.TelnyxWarning, token: V2CaptureToken?,

@@ -1498,6 +1498,7 @@ class TelnyxClient private constructor(
         // Trickle ICE is session-wide: read the value configured on the client
         // (set at login via CredentialConfig/TokenConfig, or through setUseTrickleIce()).
         val inviteUseTrickleIce = useTrickleIce
+        var micGranted = true
 
         // Start latency tracking for outbound call
         latencyTracker.startCallTracking(inviteCallId, isOutbound = true, useTrickleIce = inviteUseTrickleIce)
@@ -1515,7 +1516,10 @@ class TelnyxClient private constructor(
             beginV2Capture(inbound = false, callerName = callerName, callerNumber = callerNumber,
                 destinationNumber = destinationNumber, clientState = clientState,
                 customHeaders = customHeaders, preferredCodecs = preferredCodecs)
-            observeV2MicrophonePermission()
+            // JS parity (E5): a denied microphone is a getUserMedia failure. The call never
+            // sends its invite and ends failed (sdk:media-error) once the app holds it.
+            micGranted = observeV2MicrophonePermission()
+            if (!micGranted) return@apply
             updateCallState(CallState.RINGING)
 
             // Notify debug data collector that a new call has started
@@ -1590,7 +1594,28 @@ class TelnyxClient private constructor(
             client.playRingBackTone()
         }
         this.addToCalls(inviteCall)
+        if (!micGranted) endCallOnMicrophoneDenied(inviteCall)
         return inviteCall
+    }
+
+    /**
+     * JS parity (E5, `sdk:media-error`): an outbound call whose microphone permission is denied
+     * never sends its invite. It ends right after [newInvite] returns, so the app sees an
+     * ordinary end (BYE + DONE, USER_BUSY/17 like JS pre-answer) of a call it already holds,
+     * never a call-less session error. The report records 42001 and end_reason failed.
+     */
+    private fun endCallOnMicrophoneDenied(deniedCall: Call) {
+        Handler(Looper.getMainLooper()).post {
+            val signalingCallId = deniedCall.currentSignalingCallId()
+            if (calls[signalingCallId] !== deniedCall) return@post // the app already ended it
+            callReportV2?.mediaError(deniedCall.v2CaptureToken)
+            val reason = CallTerminationReason(cause = CauseCode.USER_BUSY.name, causeCode = CauseCode.USER_BUSY.code)
+            emitSocketResponse(SocketResponse.messageReceived(ReceivedMessageBody(SocketMethod.BYE.methodName,
+                ByeResponse(callId = appCallId(signalingCallId), cause = reason.cause, causeCode = reason.causeCode))))
+            deniedCall.updateCallState(CallState.DONE(reason))
+            removeFromCalls(signalingCallId)
+            latencyTracker.cancelCallTracking(deniedCall.callId)
+        }
     }
 
 

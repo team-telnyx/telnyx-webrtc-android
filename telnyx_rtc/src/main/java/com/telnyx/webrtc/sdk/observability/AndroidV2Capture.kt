@@ -67,6 +67,13 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         const val CAUSE_CODE_ORIGINATOR_CANCEL = 487
         const val CAUSE_CODE_NORMAL_CLEARING = 16
         const val CAUSE_CODE_RECOVERY_ON_TIMER_EXPIRE = 102
+        // JS hangup initiators (webrtc-telemetry-js call.ts mapEndReason / BaseCall.ts).
+        const val INITIATOR_REMOTE_BYE = "remote:telnyx_rtc.bye"
+        const val INITIATOR_MEDIA_ERROR = "sdk:media-error"
+        // The server's reply to telnyx_rtc.invite (JS: Requesting -> Trying).
+        const val INVITE_ACCEPTED_MESSAGE = "CALL CREATED"
+        // Every remote-BYE outcome of endReasonFor (JS: initiator remote:telnyx_rtc.bye).
+        val REMOTE_BYE_END_REASONS = setOf(CallEndReason.REMOTE_HANGUP, CallEndReason.BUSY, CallEndReason.NO_ANSWER)
         const val MISSED_FAILED_SIP_CODE_MIN = 400
         // One delivery, one complete push context: the retained known contexts stay bounded.
         const val MAX_KNOWN_PUSH_CONTEXTS = 32
@@ -117,7 +124,9 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         var playoutEmissions: Int = 0,
         var playoutCapNoticed: Boolean = false,
         // FIX4: the call was still recovering a network loss when it became terminal.
-        var recoveryExhausted: Boolean = false)
+        var recoveryExhausted: Boolean = false,
+        // E5 (JS sdk:media-error): the SDK ended this call because the microphone was denied.
+        var mediaFailed: Boolean = false)
     private var login = LoginType.SIP_CREDENTIALS
     private var loginMethod: LoginMethod = LoginMethod.SipCredentials("")
     private var readyAttempt = -1.0
@@ -397,6 +406,8 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                 extra = buildJsonObject {
                     put("ice_servers_configured_count", options.configuredIceServerCount.toDouble())
                 })), timestamp, capture.lease)
+                // JS parity (E1): an outbound call's state path starts at new (previous new).
+                if (!inbound && !reattach) runtime.observe(EventPayload.CallState(CallStatePayload(CallState.NEW, CallState.NEW)), timestamp, capture.lease)
                 if (recovered != null) {
                     // JS parity: the reattached segment starts in recovery, then goes active.
                     runtime.observe(EventPayload.CallState(CallStatePayload(CallState.RECOVERING, CallState.NEW)), timestamp, capture.lease)
@@ -437,6 +448,10 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             }
     }
 
+    fun AndroidV2Capture.mediaErrorImpl(token: V2CaptureToken) = submit {
+        calls[token]?.mediaFailed = true
+    }
+
     fun AndroidV2Capture.stateImpl(token: V2CaptureToken, state: NativeCallState) {
             val timestamp = clock.wallTimestamp()
             val observedAt = clock.monotonicMs()
@@ -446,8 +461,9 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                 if (observeTerminalState(call, state, timestamp)) return@submit
                 // Terminal teardown may race a delayed nonterminal callback.
                 if (call.terminal != null) return@submit
-                val mapped = mapCallState(state)
-                if (mapped == call.state) return@submit
+                val mapped = mapCallState(state, call.inbound)
+                // JS: a late reply never moves an outbound call from trying back to requesting.
+                if (mapped == call.state || (mapped == CallState.REQUESTING && call.state == CallState.TRYING)) return@submit
                 runtime.observe(EventPayload.CallState(CallStatePayload(mapped, call.state)), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
                 call.state = mapped
                 if (mapped == CallState.ACTIVE) callAnsweredNow(call, observedAt, timestamp)
@@ -471,10 +487,11 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         return true
     }
 
-    private fun mapCallState(state: NativeCallState): CallState = when (state) {
+    // JS parity (E1): ringing is inbound-only; an outbound invite in flight is requesting.
+    private fun mapCallState(state: NativeCallState, inbound: Boolean): CallState = when (state) {
         NativeCallState.ACTIVE -> CallState.ACTIVE
         NativeCallState.HELD -> CallState.HELD
-        NativeCallState.RINGING -> CallState.RINGING
+        NativeCallState.RINGING -> if (inbound) CallState.RINGING else CallState.REQUESTING
         is NativeCallState.RECONNECTING, is NativeCallState.DROPPED, NativeCallState.RENEGOTIATING -> CallState.RECOVERING
         else -> CallState.REQUESTING
     }
@@ -548,32 +565,45 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             calls.remove(token)
             recordFinalSnapshot(call, finalSnapshot, closedAt, timestamp)
             val totals = runtime.callTotals(call.lease) ?: return@submit
-            val termination = (call.terminal as? NativeCallState.DONE)?.reason
             emitTimings(call, timestamp, complete = false)
-            // Reconnection gave up on a recovering call: network_lost with Q.850 102
-            // (RECOVERY_ON_TIMER_EXPIRE) instead of a generic failure.
-            val exhausted = call.recoveryExhausted && call.terminal is NativeCallState.ERROR
-            val endReason = if (exhausted) CallEndReason.NETWORK_LOST else endReasonFor(call, termination)
-            // JS parity: who ended it. Only the unambiguous cases; missed/declined/cancelled stay
-            // untouched while those are open spec questions.
-            val initiator = when {
-                exhausted -> "sdk:reconnection-timeout"
-                endReason == CallEndReason.LOCAL_HANGUP -> "app:call.hangup"
-                endReason == CallEndReason.REMOTE_HANGUP && call.answered -> "remote:telnyx_rtc.bye"
-                else -> null
-            }
-            val payload = CallEndedPayload(endReason,
-                cause = if (exhausted) "RECOVERY_ON_TIMER_EXPIRE" else termination?.cause,
-                cause_code = if (exhausted) CAUSE_CODE_RECOVERY_ON_TIMER_EXPIRE.toDouble() else termination?.causeCode?.toDouble(),
-                sip_code = termination?.sipCode?.toDouble(), sip_reason = termination?.sipReason, last_state = call.state,
-                answered = call.answered, duration_ms = (closedAt - call.began).toDouble(),
-                talk_ms = call.answeredAt?.let { (closedAt - it).toDouble() }, metrics_samples = call.samples.toDouble(), totals = totals.toCallTotals(),
-                extra = buildJsonObject {
-                    put("final_stats_source", if (finalSnapshot != null) "before_peer_disposal" else "last_observed_snapshot_timeout")
-                    initiator?.let { put("hangup_initiator", it) }
-                })
+            // JS parity: hangup -> destroy, then call_ended (BaseCall setState(Destroy) -> _finalize).
+            runtime.observe(EventPayload.CallState(CallStatePayload(CallState.DESTROY, CallState.HANGUP)), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
+            val payload = callEndedPayload(call, totals.toCallTotals(), closedAt, finalSnapshot != null)
             runtime.observe(EventPayload.CallEnded(payload), timestamp, lease = call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
         }
+    }
+
+    private fun callEndedPayload(call: Capture, totals: com.telnyx.webrtc.mobile.shared.observability.contract.v2.CallTotals,
+        closedAt: Long, finalStats: Boolean): CallEndedPayload {
+        val termination = (call.terminal as? NativeCallState.DONE)?.reason
+        // Reconnection gave up on a recovering call: network_lost with Q.850 102
+        // (RECOVERY_ON_TIMER_EXPIRE) instead of a generic failure.
+        val exhausted = call.recoveryExhausted && call.terminal is NativeCallState.ERROR
+        val endReason = when {
+            exhausted -> CallEndReason.NETWORK_LOST
+            call.mediaFailed -> CallEndReason.FAILED
+            else -> endReasonFor(call, termination)
+        }
+        return CallEndedPayload(endReason,
+            cause = if (exhausted) "RECOVERY_ON_TIMER_EXPIRE" else termination?.cause,
+            cause_code = if (exhausted) CAUSE_CODE_RECOVERY_ON_TIMER_EXPIRE.toDouble() else termination?.causeCode?.toDouble(),
+            sip_code = termination?.sipCode?.toDouble(), sip_reason = termination?.sipReason, last_state = call.state,
+            answered = call.answered, duration_ms = (closedAt - call.began).toDouble(),
+            talk_ms = call.answeredAt?.let { (closedAt - it).toDouble() }, metrics_samples = call.samples.toDouble(), totals = totals,
+            extra = buildJsonObject {
+                put("final_stats_source", if (finalStats) "before_peer_disposal" else "last_observed_snapshot_timeout")
+                hangupInitiator(call, endReason, exhausted)?.let { put("hangup_initiator", it) }
+            })
+    }
+
+    // JS parity: who ended it. Every remote BYE, answered or not (E1), is remote:telnyx_rtc.bye.
+    // Local missed/declined/cancelled stay untouched while those are open spec questions.
+    private fun hangupInitiator(call: Capture, endReason: CallEndReason, exhausted: Boolean): String? = when {
+        exhausted -> "sdk:reconnection-timeout"
+        call.mediaFailed -> INITIATOR_MEDIA_ERROR
+        endReason == CallEndReason.LOCAL_HANGUP -> "app:call.hangup"
+        call.localEnd == false && endReason in REMOTE_BYE_END_REASONS -> INITIATOR_REMOTE_BYE
+        else -> null
     }
 
     private suspend fun AndroidV2Capture.peerReplacedWhileLive(call: Capture): Boolean {
@@ -1197,8 +1227,22 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                         readyParams = params
                     }
                     runtime.observe(EventPayload.SignalingMessage(SignalingMessagePayload(
-                    if (outbound) SignalingMessagePayloadDirection.SENT else SignalingMessagePayloadDirection.RECEIVED, raw)), timestamp) }
+                    if (outbound) SignalingMessagePayloadDirection.SENT else SignalingMessagePayloadDirection.RECEIVED, raw)), timestamp)
+                    inviteAccepted(outbound, raw, result, timestamp) }
             }
+    }
+
+    /** JS parity (E1): the server's invite reply moves an outbound call from requesting to trying. */
+    private suspend fun AndroidV2Capture.inviteAccepted(outbound: Boolean, raw: JsonObject, result: JsonObject?, timestamp: String) {
+        val accepted = !outbound && !raw.containsKey("error") &&
+            (result?.get("message") as? JsonPrimitive)?.contentOrNull == INVITE_ACCEPTED_MESSAGE
+        val callId = if (accepted) (result?.get("callID") as? JsonPrimitive)?.contentOrNull else null
+        // JS: only a call still requesting moves; media/answer may already have moved it on.
+        val call = callId?.let { id ->
+            calls.values.firstOrNull { it.lease.callId == id && !it.inbound && it.terminal == null && it.state == CallState.REQUESTING }
+        } ?: return
+        runtime.observe(EventPayload.CallState(CallStatePayload(CallState.TRYING, CallState.REQUESTING)), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
+        call.state = CallState.TRYING
     }
 
     fun AndroidV2Capture.isLoginSuccessResponse(outbound: Boolean, id: String?, raw: JsonObject, result: JsonObject?): Boolean =
@@ -1762,6 +1806,8 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
 
         override fun network(type: String, online: Boolean) = with(SessionIngressOps) { networkImpl(type, online) }
         override fun mediaPermission(token: V2CaptureToken, granted: Boolean, afterRecovery: Boolean) = with(CallIngressOps) { mediaPermissionImpl(token, granted, afterRecovery) }
+
+        override fun mediaError(token: V2CaptureToken) = with(CallIngressOps) { mediaErrorImpl(token) }
 
         override fun started(token: V2CaptureToken, callId: String, inbound: Boolean, reattach: Boolean, trickle: Boolean, options: V2CaptureOptions) = with(CallIngressOps) { startedImpl(token, callId, inbound, reattach, trickle, options) }
 
