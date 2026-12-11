@@ -1512,7 +1512,10 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                         readyParams = params
                     }
                     runtime.observe(EventPayload.SignalingMessage(SignalingMessagePayload(
-                    if (outbound) SignalingMessagePayloadDirection.SENT else SignalingMessagePayloadDirection.RECEIVED, raw)), timestamp)
+                    if (outbound) SignalingMessagePayloadDirection.SENT else SignalingMessagePayloadDirection.RECEIVED,
+                    // V2 parity gap #7: the telemetry copy redacts the Android push token; the
+                    // frame actually sent to the server is the untouched raw JSON.
+                    V2SignalingRedaction.sanitized(raw))), timestamp)
                     inviteAccepted(outbound, raw, result, timestamp) }
             }
     }
