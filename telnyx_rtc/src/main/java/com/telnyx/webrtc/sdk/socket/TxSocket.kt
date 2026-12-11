@@ -110,6 +110,7 @@ class TxSocket(
         providedPort: Int? = Config.TELNYX_PORT,
         pushmetaData: PushMetaData? = null,
         isCurrentConnection: () -> Boolean = { true },
+        offlineRetry: Boolean = false,
         onConnected:(Boolean) -> Unit = {}
     ): Job {
         isDestroyed = false
@@ -477,7 +478,7 @@ class TxSocket(
                     if (shouldIgnoreSocketCallback(isCurrentConnection)) return
                     connectAttemptStarted = false
                     val willRetry = listener.socketFailureWillRetry()
-                    listener.callReportV2?.socketFailed(t.javaClass.simpleName, willRetry)
+                    listener.callReportV2?.socketFailed(t.javaClass.simpleName, willRetry, offlineRetry)
                     gatewayChecks.socketLost(willRetry)
                     // t027: will_reconnect reflects the actual retry decision — the
                     // socketFailureWillRetry() policy (which already respects the

@@ -56,6 +56,10 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         const val MAX_DETAIL_LENGTH = 256
         /** RFC 6455 1006: the connection closed without a close frame (browser code for a failed connect). */
         const val WEBSOCKET_ABNORMAL_CLOSURE = 1006.0
+        /** V2 parity (#2): the offline recovery attempts report the JS session's canonical connect failure. */
+        const val SOCKET_FAILED_CONNECT_MESSAGE = "WebSocket closed before the connection was established"
+        const val WEBSOCKET_CONNECTION_FAILED_CODE = "45001"
+        const val WEBSOCKET_CONNECTION_FAILED = "WEBSOCKET_CONNECTION_FAILED"
         const val KBPS_PER_MBPS = 1000.0
         const val MAX_WARNING_EXTRA_LENGTH = 256
         val EXTRA_TIMINGS = setOf("ice_checking_ms", "peer_connecting_ms", "first_packet_sent_ms")
@@ -1250,14 +1254,19 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             }
     }
 
-    fun AndroidV2Capture.socketFailedImpl(message: String, willRetry: Boolean) {
+    fun AndroidV2Capture.socketFailedImpl(message: String, willRetry: Boolean, offlineRetry: Boolean) {
             val timestamp = clock.wallTimestamp(); val observedAt = clock.monotonicMs()
             submit {
                 if (attemptOpened || attemptFailed) return@submit
                 attemptFailed = true
-                // JS parity: a socket that never opened closes abnormally (WebSocket 1006, not clean).
+                // JS parity (#2): an offline recovery attempt reports the session's canonical
+                // connect error (code 45001, WebSocket closed before it could be established);
+                // other failures keep the observed throwable identity.
+                val errorInfo = if (offlineRetry)
+                    CodedErrorInfo("SocketError", SOCKET_FAILED_CONNECT_MESSAGE, WEBSOCKET_CONNECTION_FAILED_CODE)
+                else CodedErrorInfo("SocketError", message.take(MAX_DETAIL_LENGTH), WEBSOCKET_CONNECTION_FAILED)
                 runtime.observe(EventPayload.SocketFailed(SocketFailedPayload(
-                CodedErrorInfo("SocketError", message.take(MAX_DETAIL_LENGTH), "WEBSOCKET_CONNECTION_FAILED"),
+                errorInfo,
                 close_code = WEBSOCKET_ABNORMAL_CLOSURE, attempt = socketAttempts.coerceAtLeast(1.0),
                 will_retry = willRetry, extra = buildJsonObject {
                     put("was_clean", false)
@@ -2087,7 +2096,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
 
         override fun outputDevice(device: V2AudioDevice) = with(SessionIngressOps) { outputDeviceImpl(device) }
 
-        override fun socketFailed(message: String, willRetry: Boolean) = with(SessionIngressOps) { socketFailedImpl(message, willRetry) }
+        override fun socketFailed(message: String, willRetry: Boolean, offlineRetry: Boolean) = with(SessionIngressOps) { socketFailedImpl(message, willRetry, offlineRetry) }
 
         override fun gatewayCheckStarted(id: String) = with(SessionIngressOps) { gatewayCheckStartedImpl(id) }
 

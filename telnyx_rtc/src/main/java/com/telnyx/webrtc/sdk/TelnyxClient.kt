@@ -27,6 +27,7 @@ import com.telnyx.webrtc.sdk.model.AudioConstraints
 import com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation
 import com.telnyx.webrtc.sdk.observability.NATIVE_V2_TYPED_PUSH_SUPPORTED
 import com.telnyx.webrtc.sdk.peer.Peer
+import com.telnyx.webrtc.sdk.socket.OfflineReconnectScheduler
 import com.telnyx.webrtc.sdk.socket.TxSocket
 import com.telnyx.webrtc.sdk.socket.TxSocketListener
 import com.telnyx.webrtc.sdk.stats.DebugDataCollector
@@ -380,6 +381,13 @@ class TelnyxClient private constructor(
     private var socketConnectJob: Job? = null
     private val acceptCallJobs = ConcurrentHashMap<UUID, Job>()
     private var reconnectJob: Job? = null
+
+    // V2 parity (#2): while offline and reconnecting with live calls, the offline recovery
+    // loop keeps making real connect attempts with the JS backoff until the network returns
+    // or the reconnection timeout fires. The loop and its pending attempt job are owned by
+    // the same monitor as the reconnection timer.
+    private var offlineRecoveryLoop: OfflineReconnectScheduler? = null
+    private var offlineRecoveryLoopJob: Job? = null
 
     // JS parity (VSDK-393): token expiry warning timer — fires TOKEN_EXPIRING_SOON
     // TOKEN_EXPIRY_WARNING_SECONDS before the login_token JWT expires.
@@ -1820,6 +1828,9 @@ class TelnyxClient private constructor(
                     this@TelnyxClient.javaClass.simpleName
                 )
             )
+            // #2: the network is back — stop the offline recovery loop so the normal
+            // reconnect owns the next connect (immediately, as today).
+            stopOfflineRecoveryLoop()
             // User has been logged in
             resetGatewayCounters()
             if (shouldLaunchReconnectOnOnline()) {
@@ -1856,6 +1867,10 @@ class TelnyxClient private constructor(
 
                     // Start the reconnection timer to track timeout
                     startReconnectionTimer()
+
+                    // #2: while offline, keep making real connect attempts with the JS
+                    // backoff until the network returns or this timer fires.
+                    startOfflineRecoveryLoop()
                 } else {
                     //Network is switched here. Either from Wifi to LTE or vice-versa
                     launchReconnectJob()
@@ -1913,6 +1928,49 @@ class TelnyxClient private constructor(
             }
         }
     }
+
+    /**
+     * #2: starts the offline recovery loop (JS parity: reconnect with the JS backoff while
+     * offline instead of waiting for the connectivity callback). The loop is owned by the
+     * monitor shared with the reconnection timer, so a second offline callback while the
+     * loop is already armed is ignored.
+     */
+    private fun startOfflineRecoveryLoop() {
+        synchronized(this) {
+            if (offlineRecoveryLoop != null) {
+                return
+            }
+            val scheduler = OfflineReconnectScheduler(
+                attempt = { offlineRecoveryAttempt() },
+                stopWhen = { !reconnecting || isDeclinePushConnection },
+                schedule = { delayMs, block ->
+                    val job = clientScope.launch {
+                        delay(delayMs)
+                        block()
+                    }
+                    offlineRecoveryLoopJob?.cancel()
+                    offlineRecoveryLoopJob = job
+                },
+            )
+            offlineRecoveryLoop = scheduler
+            scheduler.start()
+        }
+        v2Logger.d(message = "Offline recovery loop started")
+    }
+
+    /** #2: stops the offline recovery loop (network back, timeout, or teardown). */
+    private fun stopOfflineRecoveryLoop() {
+        synchronized(this) {
+            offlineRecoveryLoop?.cancel()
+            offlineRecoveryLoop = null
+            offlineRecoveryLoopJob?.cancel()
+            offlineRecoveryLoopJob = null
+        }
+    }
+
+    /** #2: true while the offline recovery loop owns the connect attempts. */
+    internal fun offlineRecoveryActive(): Boolean =
+        synchronized(this) { offlineRecoveryLoop?.isRunning == true }
 
     /**
      * JS parity (VSDK-393): mirrors BaseSession._checkTokenExpiry.
@@ -2101,6 +2159,18 @@ class TelnyxClient private constructor(
             return@withContext
         }
 
+        connectRecoveringSocket(offlineRetry = false)
+    }
+
+    /**
+     * One connect cycle of a recovery loop: swap to a fresh TxSocket and connect.
+     * [offlineRetry] marks attempts driven by the offline recovery loop (#2): they do not
+     * restart the reconnection timer (it is owned by the cycle that detected the loss) and
+     * their never-opened failures report the session's canonical connect error.
+     */
+    private fun connectRecoveringSocket(offlineRetry: Boolean) {
+        val credentialConfig = credentialSessionConfig
+        val tokenConfig = tokenSessionConfig
         val generation = nextConnectionGeneration()
         val reconnectSocket = TxSocket(
             socket.host_address,
@@ -2146,7 +2216,8 @@ class TelnyxClient private constructor(
                 providedHostAddress,
                 providedPort,
                 routing.pushMetaData,
-                isCurrentConnection = { isCurrentConnectionGeneration(generation, reconnectSocket) }
+                isCurrentConnection = { isCurrentConnectionGeneration(generation, reconnectSocket) },
+                offlineRetry = offlineRetry
             ) socketConnect@ {
                 if (!isCurrentConnectionGeneration(generation, reconnectSocket)) {
                     return@socketConnect
@@ -2168,6 +2239,20 @@ class TelnyxClient private constructor(
                 call?.let { call?.socket = reconnectSocket }
             }
         }
+    }
+
+    /**
+     * One attempt of the offline recovery loop (#2): a real connect cycle on the existing
+     * TxSocket path. The reconnection timer is owned by the cycle that detected the loss
+     * and is not restarted per attempt; the reconnecting status and the call disconnect
+     * already ran when the loss was confirmed.
+     */
+    private fun offlineRecoveryAttempt() {
+        val hasRecoveryConfig = credentialSessionConfig != null || tokenSessionConfig != null
+        if (isDeclinePushConnection || !reconnecting || !hasRecoveryConfig) {
+            return
+        }
+        connectRecoveringSocket(offlineRetry = true)
     }
 
     init {
@@ -4235,6 +4320,11 @@ class TelnyxClient private constructor(
         reconnecting = false
         reconnectionRetryCounter.set(0)
         cancelReconnectionTimerUnderGuard()
+        // #2: the session registered again — stop the offline recovery loop.
+        offlineRecoveryLoop?.cancel()
+        offlineRecoveryLoop = null
+        offlineRecoveryLoopJob?.cancel()
+        offlineRecoveryLoopJob = null
     }
 
     private fun launchSocketConnect(block: suspend CoroutineScope.() -> Unit) {
@@ -4358,6 +4448,8 @@ class TelnyxClient private constructor(
         victimReporters.filterNotNull().forEach { webRTCReporter ->
             webRTCReporter.stopStats()
         }
+        // #2: the reconnection gave up — stop the offline recovery loop with the timer.
+        stopOfflineRecoveryLoop()
         // Global reset/error linearized with the ownership epoch under the same
         // monitor: both the ownership check and these (non-blocking) effects share
         // one critical section, so a newer epoch taking over is never reset and
@@ -4417,8 +4509,11 @@ class TelnyxClient private constructor(
         callReportV2?.providerIds(token, id("telnyx_leg_id"), id("telnyx_session_id"))
     }
 
-    internal fun socketFailureWillRetry(): Boolean = !socket.isLoggedIn && !reconnecting &&
-        !isDeclinePushConnection && (credentialSessionConfig != null || tokenSessionConfig != null)
+    /** #2: while the offline recovery loop owns the cycle, a failed connect still means the
+     *  loop will keep retrying (JS `will_retry` is the session's auto-reconnect state). */
+    internal fun socketFailureWillRetry(): Boolean = !socket.isLoggedIn &&
+        (!reconnecting || offlineRecoveryActive()) && !isDeclinePushConnection &&
+        (credentialSessionConfig != null || tokenSessionConfig != null)
 
     override fun onErrorReceived(jsonObject: JsonObject, errorCode: Int?) {
         @Suppress("SwallowedException")
@@ -4491,12 +4586,13 @@ class TelnyxClient private constructor(
         // retry with a jittered delay. This handles the case where a non-JSON-object
         // WebSocket payload (e.g. duplicate login response) caused a parse error
         // during the initial connect phase — instead of hanging until the 36s
-        // socket timeout, the SDK reconnects automatically.
+        // socket timeout, the SDK reconnects automatically. While the offline
+        // recovery loop owns the cycle (#2), its own backoff drives the attempts.
         val canRetryAfterParseError = socketFailureWillRetry()
 
         callReportV2?.rpcFailed(id, errorCode, errorMessage, canRetryAfterParseError)
 
-        if (canRetryAfterParseError) {
+        if (canRetryAfterParseError && !offlineRecoveryActive()) {
             val jitteredDelay = RECONNECT_AFTER_PARSE_ERROR_MIN_MS +
                 (Math.random() * RECONNECT_AFTER_PARSE_ERROR_JITTER_MS).toLong()
             v2Logger.d(message = "Scheduling reconnect after parse error in ${jitteredDelay}ms")
@@ -5534,6 +5630,8 @@ class TelnyxClient private constructor(
         nextConnectionGeneration()
         socketReconnection?.destroy()
         socketReconnection = null
+        // #2: teardown — the offline recovery loop stops with the reconnecting state.
+        stopOfflineRecoveryLoop()
         
         // Clear connection metrics on disconnect
         currentSocketConnectionMetrics = null

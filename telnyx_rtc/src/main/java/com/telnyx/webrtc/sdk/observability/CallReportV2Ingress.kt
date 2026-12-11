@@ -226,7 +226,8 @@ internal interface CallReportV2Ingress {
     fun creationFailed(errorName: String) {}
     fun devices(devices: List<V2AudioDevice>) {}
     fun outputDevice(device: V2AudioDevice) {}
-    fun socketFailed(message: String, willRetry: Boolean) {}
+    /** [offlineRetry]: the failure came from the offline recovery loop (JS canonical connect error). */
+    fun socketFailed(message: String, willRetry: Boolean, offlineRetry: Boolean = false) {}
     fun gatewayCheckStarted(id: String) {}
     /** [serverResult]: the answer's params object as JSON text (JS serverResult). */
     fun gatewayCheckResult(id: String, state: String, serverResult: String? = null) {}
