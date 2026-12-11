@@ -296,4 +296,52 @@ internal object V2NativeMedia {
             keys.any { next.extra?.get(it) != null && next.extra?.get(it) != previous?.extra?.get(it) }
         }.keys.toList()
 
+    /** The typed media changes of one stats snapshot (device facts included, t029). */
+    fun mediaChanges(next: CallMediaChangedPayload, previous: CallMediaChangedPayload?, pairChanged: Boolean): List<MediaChange> =
+        buildList {
+            addAll(changes(next, previous, pairChanged))
+            // t029: retained device facts participate in full-snapshot change detection so a
+            // measured count/label update is never swallowed by snapshot dedup, and the marker
+            // keeps the existing contract vocabulary (input_device / output_device).
+            if (outputFactsChanged(next, previous)) add(MediaChange.OUTPUT_DEVICE)
+            if (next.input_device_count != null && next.input_device_count != previous?.input_device_count) {
+                add(MediaChange.INPUT_DEVICE)
+            }
+        }
+
+    private fun outputFactsChanged(next: CallMediaChangedPayload, previous: CallMediaChangedPayload?): Boolean {
+        if (next.output_device_label != previous?.output_device_label) return true
+        return next.output_device_count != null && next.output_device_count != previous?.output_device_count
+    }
+
+    /** The extra of a media record: the snapshot extras plus the changed marker. */
+    fun mergedExtra(media: CallMediaChangedPayload, previous: CallMediaChangedPayload?,
+        extraChanges: List<String>): JsonObject {
+        if (extraChanges.isEmpty()) return media.extra ?: previous?.extra ?: JsonObject(emptyMap())
+        return buildJsonObject {
+            media.extra?.forEach { (key, value) -> put(key, value) }
+            put("changed", JsonArray(extraChanges.map { JsonPrimitive(it) }))
+        }
+    }
+
+    /** The latest media facts are retained so a full snapshot never loses a carried field. */
+    fun retainLatestMedia(media: CallMediaChangedPayload, previous: CallMediaChangedPayload?): CallMediaChangedPayload {
+        return media.copy(codec_in = media.codec_in ?: previous?.codec_in, codec_out = media.codec_out ?: previous?.codec_out,
+            local_candidate = media.local_candidate ?: previous?.local_candidate, remote_candidate = media.remote_candidate ?: previous?.remote_candidate,
+            dtls_state = media.dtls_state ?: previous?.dtls_state,
+            input_device_count = media.input_device_count ?: previous?.input_device_count,
+            output_device_count = media.output_device_count ?: previous?.output_device_count,
+            output_device_label = media.output_device_label ?: previous?.output_device_label)
+    }
+
+    /** JS ice_candidate extra: the m-line the candidate belongs to and the gathering state it arrived in. */
+    fun candidateExtra(base: JsonObject?, line: V2CandidateLine?, gathering: String?): JsonObject? {
+        val extra = buildJsonObject {
+            base?.forEach { (key, value) -> put(key, value) }
+            line?.mid?.takeIf { it.isNotBlank() }?.let { put("sdp_mid", it.take(MAX_METADATA_LENGTH)) }
+            line?.mLineIndex?.takeIf { it >= 0 }?.let { put("sdp_m_line_index", it) }
+            gathering?.let { put("ice_gathering_state", it) }
+        }
+        return extra.takeIf { it.isNotEmpty() }
+    }
 }

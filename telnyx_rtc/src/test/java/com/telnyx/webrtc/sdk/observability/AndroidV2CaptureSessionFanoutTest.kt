@@ -333,6 +333,9 @@ class AndroidV2CaptureSessionFanoutTest {
             sink.peerConfiguration(token, V2PeerConfiguration(false, 0, 2,
                 listOf("turn:user:secret@turn.example.com:3478?transport=tcp" to true, "stun:stun.example.com:3478" to false),
                 "require"))
+            // #9: the configuration snapshot is never emitted alone; it rides the typed event.
+            assertEquals(0, params(capture.capturedFrames()).named("call_media_changed").size)
+            sink.peerState(token, "peer_connection_state", "CONNECTED")
             val config = params(capture.capturedFrames()).named("call_media_changed").single()
                 .extra()["peer_configuration"]!!.jsonObject
             assertEquals("require", config["rtcp_mux_policy"]!!.jsonPrimitive.content)
@@ -369,6 +372,7 @@ class AndroidV2CaptureSessionFanoutTest {
             sink.peerMedia(token, V2PeerMedia(true, null, extra, settings))
             sink.peerMedia(token, V2PeerMedia(true, null, extra, settings))
             sink.nativeFact(V2NativeFact.MicrophoneMuteSet(true), token)
+            sink.peerState(token, "peer_connection_state", "CONNECTING")
             val media = params(capture.capturedFrames()).named("call_media_changed").map { it.payload() }
             val audio = media.filter { it["changed"]!!.jsonArray.any { c -> c.jsonPrimitive.content == "sending" } }
             assertEquals(2, audio.size)
@@ -379,8 +383,10 @@ class AndroidV2CaptureSessionFanoutTest {
             assertEquals("sendrecv", audio[0]["extra"]!!.jsonObject["requested_direction"]!!.jsonPrimitive.content)
             assertEquals("live", audio[0]["extra"]!!.jsonObject["input_ready_state"]!!.jsonPrimitive.content)
             assertFalse(audio[0]["extra"]!!.jsonObject.containsKey("peer"))
-            val peer = media.filter { (it["extra"] as? JsonObject)?.get("changed")?.jsonArray?.map { c -> c.jsonPrimitive.content } == listOf("peer_state") }
+            // #9: the peer states snapshot never emits alone; its facts ride the typed event.
+            val peer = media.filter { (it["extra"] as? JsonObject)?.containsKey("peer") == true }
             assertEquals(1, peer.size)
+            assertEquals("stable", peer.single()["extra"]!!.jsonObject["peer"]!!.jsonObject["signaling_state"]!!.jsonPrimitive.content)
         } finally { capture.shutdown() }
     }
 

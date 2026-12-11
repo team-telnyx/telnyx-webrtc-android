@@ -7,6 +7,7 @@ import com.telnyx.webrtc.lib.RtpParameters
 import com.telnyx.webrtc.lib.RtpTransceiver
 import com.telnyx.webrtc.mobile.shared.observability.contract.v2.AudioInputSettings
 import com.telnyx.webrtc.mobile.shared.observability.contract.v2.InputDevice
+import com.telnyx.webrtc.mobile.shared.observability.contract.v2.MediaChange
 import kotlinx.serialization.json.*
 import java.util.Locale
 
@@ -14,6 +15,24 @@ import java.util.Locale
 internal data class V2PeerMedia(val sending: Boolean?, val input: InputDevice?, val extra: JsonObject,
     /** The audio processing applied to the microphone source (JS input_settings). */
     val inputSettings: AudioInputSettings? = null)
+
+/** #9: a peer-media record merges with the previous one (absent fields keep the last value). */
+internal fun V2PeerMedia.mergedWith(previous: V2PeerMedia?): V2PeerMedia =
+    copy(sending = sending ?: previous?.sending, input = input ?: previous?.input,
+        extra = JsonObject(previous?.extra.orEmpty() + extra),
+        inputSettings = inputSettings ?: previous?.inputSettings)
+
+/** #9: the JS area groups this record changed (peer_state / rtp_parameters / remote_track / input_device). */
+internal fun V2PeerMedia.areaGroups(previous: V2PeerMedia?): Set<String> =
+    mapOf("peer_state" to listOf("peer"),
+        "rtp_parameters" to listOf("transceiver_direction", "transceiver_current_direction"),
+        "remote_track" to listOf("remote_track"), "input_device" to listOf("native_input_track"))
+        .filter { (_, keys) -> keys.any { extra[it] != previous?.extra?.get(it) } }.keys
+
+/** #9: the typed audio fields that changed against the previous record. */
+internal fun V2PeerMedia.typedChanges(previous: V2PeerMedia?): List<MediaChange> =
+    listOfNotNull(MediaChange.SENDING.takeIf { sending != previous?.sending },
+        MediaChange.INPUT_DEVICE.takeIf { input != previous?.input })
 
 internal object V2PeerMediaReader {
     fun snapshot(peer: PeerConnection, localTrack: AudioTrack?, transceiver: RtpTransceiver? = null,

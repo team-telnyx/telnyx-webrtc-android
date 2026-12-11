@@ -61,9 +61,6 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         val EXTRA_TIMINGS = setOf("ice_checking_ms", "peer_connecting_ms", "first_packet_sent_ms")
         /** JS `_codecArea` extras: RTP parameters and mid travel on call_codec_changed. */
         val CODEC_AREA_KEYS = setOf("send_parameters", "receive_parameters", "mid")
-        val PEER_STATE_KINDS = listOf("signaling_state", "ice_gathering_state", "ice_connection_state", "peer_connection_state")
-        val PEER_STATE_KEYS = mapOf("signaling_state" to "signaling_state", "ice_gathering_state" to "ice_gathering_state",
-            "ice_connection_state" to "ice_connection_state", "peer_connection_state" to "connection_state")
         const val MAX_PROVIDER_ID_LENGTH = 128
         const val MAX_ICE_SERVERS = 8
         const val MAX_CANDIDATE_LENGTH = 4096
@@ -154,6 +151,11 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         // t029: lifetime emission counters for the hard cap (retained across peer replacement).
         var playoutEmissions: Int = 0,
         var playoutCapNoticed: Boolean = false,
+        // #9: the last EMITTED call_peer_state_changed typed tuple (JS `_lastPeer`) and the
+        // snapshot facts stashed from suppressed extra-only records, merged into the next
+        // emitted peer-state event's extra (that event's own keys win).
+        var peerStateTuple: V2PeerStateTuple? = null,
+        var peerStateExtraStash: JsonObject? = null,
         // FIX4: the call was still recovering a network loss when it became terminal.
         var recoveryExhausted: Boolean = false,
         // E5 (JS sdk:media-error): the SDK ended this call because the microphone was denied.
@@ -356,22 +358,9 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             val timestamp = clock.wallTimestamp()
             submit {
                 val call = calls[token] ?: return@submit
-                runtime.observe(EventPayload.CallMediaChanged(CallMediaChangedPayload(emptyList(), extra = buildJsonObject {
-                    put("changed", buildJsonArray { add("configuration") })
-                    put("peer_configuration", buildJsonObject {
-                        put("ice_transport_policy", if (configuration.relayOnly) "relay" else "all")
-                        put("ice_candidate_pool_size", configuration.candidatePoolSize)
-                        put("ice_server_count", configuration.iceServerCount)
-                        put("sdp_semantics", "unified-plan"); put("bundle_policy", "max-compat")
-                        configuration.rtcpMuxPolicy?.let { put("rtcp_mux_policy", it) }
-                        val servers = configuration.iceServers.mapNotNull { (url, hasCredential) ->
-                            V2NativeMedia.iceServerUrl(url)?.let { safe ->
-                                buildJsonObject { put("url", safe); put("has_credential", hasCredential) }
-                            }
-                        }
-                        if (servers.isNotEmpty()) put("ice_servers", JsonArray(servers))
-                    })
-                })), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
+                // #9: a configuration snapshot carries no typed tuple change: its facts are
+                // always stashed and ride the next emitted peer-state event.
+                call.stashPeerStateExtra(V2PeerStateDedupe.peerConfigurationExtra(configuration))
             }
     }
 
@@ -381,24 +370,17 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             submit {
                 val call = calls[token] ?: return@submit
                 val previous = call.peerMedia
-                val merged = media.copy(sending = media.sending ?: previous?.sending, input = media.input ?: previous?.input,
-                    extra = JsonObject(previous?.extra.orEmpty() + media.extra),
-                    inputSettings = media.inputSettings ?: previous?.inputSettings)
+                val merged = media.mergedWith(previous)
                 if (merged == previous) return@submit
                 call.peerMedia = merged
-                val groups = mapOf("peer_state" to listOf("peer"),
-                    "rtp_parameters" to listOf("transceiver_direction", "transceiver_current_direction"),
-                    "remote_track" to listOf("remote_track"), "input_device" to listOf("native_input_track"))
-                    .filter { (_, keys) -> keys.any { merged.extra[it] != previous?.extra?.get(it) } }.keys
-                val changed = listOfNotNull(MediaChange.SENDING.takeIf { merged.sending != previous?.sending },
-                    MediaChange.INPUT_DEVICE.takeIf { merged.input != previous?.input })
+                val groups = merged.areaGroups(previous)
+                val changed = merged.typedChanges(previous)
                 if (merged.sending != null) {
                     // JS areas: peer-connection states on call_peer_state_changed, the rest on call_audio_changed.
                     if (merged.extra["peer"] != previous?.extra?.get("peer")) {
-                        runtime.observe(EventPayload.CallMediaChanged(CallMediaChangedPayload(emptyList(), extra = buildJsonObject {
-                            merged.extra["peer"]?.let { put("peer", it) }
-                            put("changed", buildJsonArray { add("peer_state") })
-                        })), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
+                        // #9: the peer states snapshot carries no typed tuple change: its facts
+                        // are always stashed for the next emitted peer-state event.
+                        call.stashPeerStateExtra(V2PeerStateDedupe.peerStatesSnapshotExtra(merged))
                     }
                     emitAudioArea(call, timestamp)
                 } else if (groups.isNotEmpty() || changed.isNotEmpty()) {
@@ -406,45 +388,77 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                         merged.extra.filterKeys { it !in CODEC_AREA_KEYS }.forEach { (key, value) -> put(key, value) }
                         if (groups.isNotEmpty()) put("changed", JsonArray(groups.map { JsonPrimitive(it) }))
                     }
-                    runtime.observe(EventPayload.CallMediaChanged(CallMediaChangedPayload(changed = changed,
-                        sending = merged.sending, input_device = merged.input, extra = extra)), timestamp, call.lease,
-                        telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
+                    // #9: a groups-only peer_state record carries no typed field: always stash.
+                    if (changed.isEmpty() && groups == setOf("peer_state")) {
+                        call.stashPeerStateExtra(extra)
+                    } else {
+                        runtime.observe(EventPayload.CallMediaChanged(CallMediaChangedPayload(changed = changed,
+                            sending = merged.sending, input_device = merged.input, extra = extra)),
+                            timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
+                    }
                 }
                 emitRtpParameters(call, timestamp)
             }
     }
 
 
-    fun AndroidV2Capture.peerStateImpl(token: V2CaptureToken, kind: String, state: String) {
-            val timestamp = clock.wallTimestamp()
+    fun AndroidV2Capture.peerStateImpl(token: V2CaptureToken, kind: String, state: String) {            val timestamp = clock.wallTimestamp()
             val observedAt = clock.monotonicMs()
             submit {
                 val call = calls[token] ?: return@submit
                 if (kind == "ice_gathering_state" && state == "GATHERING") call.gatheringStartedAt = observedAt
-                val prior = call.peerStates[kind]?.takeIf { it != jsPeerState(state) }
-                if (kind in PEER_STATE_KINDS) call.peerStates[kind] = jsPeerState(state)
+                val prior = call.peerStates[kind]?.takeIf { it != V2PeerStateDedupe.jsPeerState(state) }
+                val peerStateKind = kind in V2PeerStateDedupe.PEER_STATE_KINDS
+                if (peerStateKind) {
+                    call.peerStates[kind] = V2PeerStateDedupe.jsPeerState(state)
+                    // #1: retained across peer replacement for the attach-recovery call_ended.
+                    call.retainedPeerStates[kind] = V2PeerStateDedupe.jsPeerState(state)
+                }
                 if (call.peerConnections == 0) call.peerConnections = 1
-                peerTimingMark(kind, state)?.let { call.timings.putIfAbsent(it, (observedAt - call.began).toDouble()) }
-                val connection = kind == "peer_connection_state"
-                runtime.observe(EventPayload.CallMediaChanged(CallMediaChangedPayload(emptyList(),
-                    peer_connection_state = jsPeerState(state).takeIf { connection },
-                    previous_peer_connection_state = prior.takeIf { connection },
-                    extra = peerStateExtra(kind, state, prior))),
-                    timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
+                V2PeerStateDedupe.peerTimingMark(kind, state)?.let { call.timings.putIfAbsent(it, (observedAt - call.began).toDouble()) }
+                val extra = V2PeerStateDedupe.peerStateExtra(kind, state, prior)
+                // #9: only a typed peer_connection_state change may emit call_peer_state_changed;
+                // every snapshot record's facts are stashed for the next typed event.
+                when {
+                    kind == "peer_connection_state" ->
+                        emitConnectionState(call, V2PeerStateDedupe.jsPeerState(state), prior, extra, timestamp)
+                    peerStateKind -> call.stashPeerStateExtra(extra)
+                    else -> runtime.observe(EventPayload.CallMediaChanged(CallMediaChangedPayload(emptyList(),
+                        extra = extra)), timestamp, call.lease,
+                        telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
+                }
             }
     }
 
-    /** JS TIMING_MARKS: ice-gathering-completed and the telemetry's cr2-peer-connecting. */
-    private fun peerTimingMark(kind: String, state: String): String? = when {
-        kind == "ice_gathering_state" && state == "COMPLETE" -> "all_ice_candidates_gathered_ms"
-        kind == "peer_connection_state" && state == "CONNECTING" -> "peer_connecting_ms"
-        else -> null
+    /** #9: the typed peer_connection_state record emits iff the typed tuple changed; otherwise
+     * its extra facts are stashed for the next emitted peer-state event. */
+    private suspend fun AndroidV2Capture.emitConnectionState(call: Capture, state: String, prior: String?,
+                                                             extra: JsonObject, timestamp: String) {
+        val tuple = V2PeerStateDedupe.peerStateTupleOf(call.peerStates)
+        if (call.peerStateTuple != null && tuple == call.peerStateTuple) {
+            call.stashPeerStateExtra(extra)
+            return
+        }
+        call.peerStateTuple = tuple
+        runtime.observe(EventPayload.CallMediaChanged(CallMediaChangedPayload(emptyList(),
+            peer_connection_state = state, previous_peer_connection_state = prior,
+            extra = call.takePeerStateStash(extra))),
+            timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
     }
 
-    private fun peerStateExtra(kind: String, state: String, prior: String?): JsonObject = buildJsonObject {
-        put(kind, state.lowercase(Locale.ROOT))
-        if (kind == "ice_connection_state") prior?.let { put("previous_ice_connection_state", it) }
-        put("changed", buildJsonArray { add(if (kind == "remote_track") "remote_track" else "peer_state") })
+    // #9: the typed call_peer_state_changed tuple is owned by V2PeerStateDedupe (JS `_peerArea`):
+    // a record without a typed tuple change is stashed, never emitted.
+
+    /** #9: stash this suppressed peer-state record's extra facts (its `changed` marker is not a fact). */
+    private fun Capture.stashPeerStateExtra(extra: JsonObject?) {
+        peerStateExtraStash = V2PeerStateDedupe.stashFacts(peerStateExtraStash, extra)
+    }
+
+    /** #9: merge the stashed snapshot facts into an emitted peer-state event's extra (its own keys win). */
+    private fun Capture.takePeerStateStash(own: JsonObject?): JsonObject {
+        val extra = V2PeerStateDedupe.mergedPeerStateExtra(peerStateExtraStash, own)
+        peerStateExtraStash = null
+        return extra
     }
 
 
@@ -530,17 +544,14 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             call.state = CallState.RECOVERING
         }
         val totals = runtime.callTotals(call.lease) ?: return
+        call.hangupPeer = V2PeerStateDedupe.peerStatesJson(call.retainedPeerStates) ?: call.hangupPeer
         emitTimings(call, timestamp, complete = false)
-        val payload = CallEndedPayload(CallEndReason.NETWORK_LOST, cause = "NORMAL_CLEARING",
-            cause_code = CAUSE_CODE_NORMAL_CLEARING.toDouble(), last_state = call.state,
-            answered = call.answered, duration_ms = (endedAt - call.began).toDouble(),
-            talk_ms = call.answeredAt?.let { (endedAt - it).toDouble() }, metrics_samples = call.samples.toDouble(), totals = totals.toCallTotals(),
-            extra = buildJsonObject {
-                put("hangup_initiator", "sdk:attach-recovery"); put("final_stats_source", "last_observed_snapshot")
-                totals.toCallEndedExtra()?.forEach { (key, value) -> put(key, value) }
-            })
-        runtime.observe(EventPayload.CallEnded(payload), timestamp, lease = call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
+        runtime.observe(EventPayload.CallEnded(callEndedPayload(call,
+            withRtcpRttFallback(call, totals.toCallTotals()), endedAt, finalStats = false,
+            totals.toCallEndedExtra(), recoveryInitiator = "sdk:attach-recovery")),
+            timestamp, lease = call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
     }
+
 
 
     fun AndroidV2Capture.mediaPermissionImpl(token: V2CaptureToken, granted: Boolean, afterRecovery: Boolean) {
@@ -620,12 +631,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
     }
 
-    private fun peerStatesJson(call: Capture): JsonObject? = call.peerStates.takeIf { it.isNotEmpty() }?.let { states ->
-        buildJsonObject { PEER_STATE_KINDS.forEach { kind -> states[kind]?.let { put(PEER_STATE_KEYS.getValue(kind), it) } } }
-    }
-
-    // Browser spelling of the native enum (HAVE_LOCAL_OFFER -> have-local-offer).
-    private fun jsPeerState(state: String) = state.lowercase(Locale.ROOT).replace('_', '-')
+    private fun peerStatesJson(call: Capture): JsonObject? = V2PeerStateDedupe.peerStatesJson(call.peerStates)
 
     private suspend fun AndroidV2Capture.callAnsweredNow(call: Capture, observedAt: Long, timestamp: String) {
         call.answered = true
@@ -682,11 +688,18 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                 val previous = call.peerStates["ice_connection_state"]?.let { prior ->
                     CallMediaChangedPayloadIceState.values().firstOrNull { it.name.equals(prior.replace('-', '_'), ignoreCase = true) }
                 }?.takeIf { it != parsed }
-                call.peerStates["ice_connection_state"] = jsPeerState(state)
+                call.peerStates["ice_connection_state"] = V2PeerStateDedupe.jsPeerState(state)
+                // #1: retained across peer replacement for the attach-recovery call_ended.
+                call.retainedPeerStates["ice_connection_state"] = V2PeerStateDedupe.jsPeerState(state)
                 // JS cr2-ice-checking (a telemetry extra).
                 if (state.equals("CHECKING", ignoreCase = true)) call.timings.putIfAbsent("ice_checking_ms", (observedAt - call.began).toDouble())
+                // #9: a repeat callback carries no new typed tuple, so it is suppressed.
+                val tuple = V2PeerStateDedupe.peerStateTupleOf(call.peerStates, ice = V2PeerStateDedupe.jsPeerState(state))
+                if (call.peerStateTuple != null && tuple == call.peerStateTuple) return@submit
+                call.peerStateTuple = tuple
                 runtime.observe(EventPayload.CallMediaChanged(CallMediaChangedPayload(
-                    changed = listOf(MediaChange.ICE_STATE), ice_state = parsed, previous_ice_state = previous)), timestamp, call.lease,
+                    changed = listOf(MediaChange.ICE_STATE), ice_state = parsed, previous_ice_state = previous,
+                    extra = call.takePeerStateStash(null))), timestamp, call.lease,
                     telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
             }
     }
@@ -775,12 +788,26 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         runtime.peerReplaced(call.lease)
         call.peerConnections = maxOf(call.peerConnections, 1) + 1
         call.peerStates.clear()
+        // #9: facts stashed for a replaced peer are stale; the typed tuple memory follows
+        // JS `_lastSent` and is intentionally kept across the replacement.
+        call.peerStateExtraStash = null
         call.iceGeneration++; call.remoteIceGeneration++
         call.localUfrag = null; call.remoteUfrag = null; call.candidates.clear()
         call.gatheringStartedAt = null; call.remoteDescriptionAt = null
         call.media = null; call.mediaPairId = null; call.peerMedia = null
         call.playoutObservation = null
         return true
+    }
+
+
+    /** #1: the runtime reducer drops the RTCP facts on peer replacement; the last observed value stays. */
+    private fun withRtcpRttFallback(call: Capture, typedTotals: com.telnyx.webrtc.mobile.shared.observability.contract.v2.CallTotals):
+        com.telnyx.webrtc.mobile.shared.observability.contract.v2.CallTotals {
+        val averageMs = call.lastRtcpRttTotalSeconds?.takeIf { it.isFinite() }
+            ?.let { total -> call.lastRtcpRttMeasurements?.takeIf { it.isFinite() && it != 0.0 }
+                ?.let { kotlin.math.round(total / it * MS_PER_SECOND) } }
+        return typedTotals.copy(
+            rtcp_rtt_avg_ms = typedTotals.rtcp_rtt_avg_ms ?: averageMs?.takeIf { it.isFinite() && it >= 0.0 })
     }
 
     private suspend fun AndroidV2Capture.recordFinalSnapshot(call: Capture, finalSnapshot: V2StatsSnapshot?,
@@ -836,7 +863,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         // Preserve the first observation only: never invent a second false→true candidate occurrence.
         val candidate = parsed.copy(signaled = signaled.takeUnless { remote },
             since_gathering_started_ms = sinceMs?.toDouble()?.takeIf { it >= 0 && it.isFinite() },
-            extra = candidateExtra(parsed.extra, line, call.peerStates["ice_gathering_state"].takeUnless { remote }))
+            extra = V2NativeMedia.candidateExtra(parsed.extra, line, call.peerStates["ice_gathering_state"].takeUnless { remote }))
         val fingerprint = java.security.MessageDigest.getInstance("SHA-256").digest(sdp.removePrefix("a=").trim().split(Regex("\\s+")).take(V2NativeMedia.CANDIDATE_CORE_FIELDS).joinToString(" ").toByteArray())
             .joinToString("") { "%02x".format(it) }
         val key = (if (remote) "remote:" else "local:") + fingerprint
@@ -847,25 +874,14 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
     }
 
 
-    /** JS ice_candidate extra: the m-line the candidate belongs to and the gathering state it arrived in. */
-    private fun candidateExtra(base: JsonObject?, line: V2CandidateLine?, gathering: String?): JsonObject? {
-        val extra = buildJsonObject {
-            base?.forEach { (key, value) -> put(key, value) }
-            line?.mid?.takeIf { it.isNotBlank() }?.let { put("sdp_mid", it.take(MAX_DETAIL_LENGTH)) }
-            line?.mLineIndex?.takeIf { it >= 0 }?.let { put("sdp_m_line_index", it) }
-            gathering?.let { put("ice_gathering_state", it) }
-        }
-        return extra.takeIf { it.isNotEmpty() }
-    }
-
     suspend fun AndroidV2Capture.emitMedia(call: Capture, media: CallMediaChangedPayload, timestamp: String, observedAt: Long, pairId: String?) {
         val previous = call.media
-        val changed = mediaChanges(call, media, previous, pairId)
+        val changed = V2NativeMedia.mediaChanges(media, previous, pairId != null && pairId != call.mediaPairId)
         val extraChanges = V2NativeMedia.extraChanges(media, previous)
-        val extra = mergedExtra(media, previous, extraChanges)
-        if (changed.isNotEmpty() || extraChanges.isNotEmpty()) observeMedia(call, media, previous, changed, extra, timestamp)
+        val extra = V2NativeMedia.mergedExtra(media, previous, extraChanges)
+        emitMediaRecord(call, media, previous, changed, extraChanges, extra, timestamp)
         if (pairId != null) call.mediaPairId = pairId
-        call.media = retainLatestMedia(media, previous)
+        call.media = V2NativeMedia.retainLatestMedia(media, previous)
         emitRtpParameters(call, timestamp)
         if (media.dtls_state == CallMediaChangedPayloadDtlsState.CONNECTED) {
             call.timings.putIfAbsent("dtls_connected_ms", (observedAt - call.began).toDouble())
@@ -873,30 +889,39 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         }
     }
 
-    private fun AndroidV2Capture.mediaChanges(call: Capture, media: CallMediaChangedPayload,
-        previous: CallMediaChangedPayload?, pairId: String?): MutableList<MediaChange> {
-        val changed = V2NativeMedia.changes(media, previous, pairId != null && pairId != call.mediaPairId).toMutableList()
-        // t029: retained device facts participate in full-snapshot change detection so a
-        // measured count/label update is never swallowed by snapshot dedup, and the marker
-        // keeps the existing contract vocabulary (input_device / output_device).
-        if (outputFactsChanged(media, previous)) changed.add(MediaChange.OUTPUT_DEVICE)
-        if (media.input_device_count != null && media.input_device_count != previous?.input_device_count) changed.add(MediaChange.INPUT_DEVICE)
-        return changed
-    }
-
-    private fun outputFactsChanged(media: CallMediaChangedPayload, previous: CallMediaChangedPayload?): Boolean {
-        if (media.output_device_label != previous?.output_device_label) return true
-        return media.output_device_count != null && media.output_device_count != previous?.output_device_count
-    }
-
-    private fun mergedExtra(media: CallMediaChangedPayload, previous: CallMediaChangedPayload?,
-        extraChanges: List<String>): JsonObject {
-        if (extraChanges.isEmpty()) return media.extra ?: previous?.extra ?: JsonObject(emptyMap())
-        return buildJsonObject {
-            media.extra?.forEach { (key, value) -> put(key, value) }
-            put("changed", JsonArray(extraChanges.map { JsonPrimitive(it) }))
+    /** #9: only a record that maps to call_peer_state_changed takes part in the tuple dedupe:
+     * a pure ICE/DTLS record emits once per typed tuple change (its facts otherwise stashed),
+     * while codec / candidate-pair records are emitted unchanged. */
+    private suspend fun AndroidV2Capture.emitMediaRecord(call: Capture, media: CallMediaChangedPayload,
+        previous: CallMediaChangedPayload?, changed: List<MediaChange>, extraChanges: List<String>,
+        extra: JsonObject, timestamp: String) {
+        val tuple = V2PeerStateDedupe.peerStateTupleForMedia(call.peerStates, media, previous)
+        when {
+            V2PeerStateDedupe.isPeerStateRecord(changed, extraChanges) && changed.isNotEmpty() ->
+                emitTypedPeerState(call, media, previous, changed, tuple, extra, timestamp)
+            V2PeerStateDedupe.isPeerStateRecord(changed, extraChanges) -> call.stashPeerStateExtra(extra)
+            changed.any { it == MediaChange.ICE_STATE || it == MediaChange.DTLS_STATE } -> {
+                call.peerStateTuple = tuple
+                observeMedia(call, media, previous, changed, call.takePeerStateStash(extra), timestamp)
+            }
+            changed.isNotEmpty() || extraChanges.isNotEmpty() ->
+                observeMedia(call, media, previous, changed, extra, timestamp)
         }
     }
+
+    /** #9: a record with a typed ICE/DTLS change emits iff the typed tuple changed; otherwise
+     * its extra facts are stashed for the next emitted peer-state event. */
+    private suspend fun AndroidV2Capture.emitTypedPeerState(call: Capture, media: CallMediaChangedPayload,
+        previous: CallMediaChangedPayload?, changed: List<MediaChange>, tuple: V2PeerStateTuple,
+        extra: JsonObject, timestamp: String) {
+        if (call.peerStateTuple != null && tuple == call.peerStateTuple) {
+            call.stashPeerStateExtra(extra)
+            return
+        }
+        call.peerStateTuple = tuple
+        observeMedia(call, media, previous, changed, call.takePeerStateStash(extra), timestamp)
+    }
+
 
     /**
      * JS `_audioArea`: call_audio_changed carries sending, the app mute (SDK setMuteState, else a
@@ -953,15 +978,6 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             previous_ice_state = previous?.ice_state?.takeIf { MediaChange.ICE_STATE in changed && it != media.ice_state },
             previous_dtls_state = previous?.dtls_state?.takeIf { MediaChange.DTLS_STATE in changed && it != media.dtls_state })
         runtime.observe(EventPayload.CallMediaChanged(payload), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
-    }
-
-    private fun retainLatestMedia(media: CallMediaChangedPayload, previous: CallMediaChangedPayload?): CallMediaChangedPayload {
-        return media.copy(codec_in = media.codec_in ?: previous?.codec_in, codec_out = media.codec_out ?: previous?.codec_out,
-            local_candidate = media.local_candidate ?: previous?.local_candidate, remote_candidate = media.remote_candidate ?: previous?.remote_candidate,
-            dtls_state = media.dtls_state ?: previous?.dtls_state,
-            input_device_count = media.input_device_count ?: previous?.input_device_count,
-            output_device_count = media.output_device_count ?: previous?.output_device_count,
-            output_device_label = media.output_device_label ?: previous?.output_device_label)
     }
 
 
