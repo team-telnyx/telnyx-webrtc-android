@@ -118,11 +118,71 @@ internal object V2PeerStateDedupe {
         put("changed", buildJsonArray { add("peer_state") })
     }
 
-    /** True for a record that maps to call_peer_state_changed: pure ICE/DTLS states or a peer_state-only extra. */
+    /** True for a record that maps to call_peer_state_changed: pure ICE/DTLS states, or an untyped
+     *  snapshot whose extra changes include peer_state (it is stashed, never emitted on its own). */
     fun isPeerStateRecord(changed: List<MediaChange>, extraChanges: List<String>): Boolean = when {
-        changed.isEmpty() -> extraChanges.singleOrNull() == "peer_state"
+        changed.isEmpty() -> "peer_state" in extraChanges
         else -> changed.all { it == MediaChange.ICE_STATE || it == MediaChange.DTLS_STATE } &&
             extraChanges.all { it == "peer_state" }
+    }
+
+    /** #9: a peer-media record with no typed change whose only area groups are peer_state and
+     *  input_device is a creation snapshot: its facts are stashed for the next typed event. */
+    fun isPeerStateSnapshot(changed: List<MediaChange>, groups: Set<String>): Boolean =
+        changed.isEmpty() && "peer_state" in groups && groups.all { it == "peer_state" || it == "input_device" }
+
+    /** #9: the shared KMP CallMediaSplitter media groups, as the typed changes that list them. */
+    private enum class MediaGroup(val changes: Set<MediaChange>) {
+        CODEC(setOf(MediaChange.CODEC)),
+        CANDIDATE_PAIR(setOf(MediaChange.CANDIDATE_PAIR)),
+        PEER_STATE(setOf(MediaChange.ICE_STATE, MediaChange.DTLS_STATE)),
+        AUDIO(setOf(MediaChange.SENDING, MediaChange.INPUT_DEVICE, MediaChange.OUTPUT_DEVICE, MediaChange.ECHO));
+
+        companion object {
+            fun of(change: MediaChange): MediaGroup? = entries.firstOrNull { change in it.changes }
+        }
+    }
+
+    /**
+     * #9: the shared KMP 0.2.11 CallMediaSplitter splits a record whose typed changes span more
+     * than one media group into one record per group with data, listed or not; an unlisted group's
+     * split record keeps its fields with an empty `changed` and rides the `extra.changed` marker,
+     * which the mapper turns into a typed-field-less event. Android folds the unlisted groups'
+     * typed fields away instead so only the listed groups carry data.
+     */
+    fun withoutUnlistedGroups(media: CallMediaChangedPayload, changed: List<MediaChange>): CallMediaChangedPayload {
+        val listed = changed.mapNotNull { MediaGroup.of(it) }.toSet()
+        if (listed.size <= 1) return media
+        fun keep(group: MediaGroup) = group in listed
+        return media.copy(
+            codec_in = media.codec_in.takeIf { keep(MediaGroup.CODEC) },
+            codec_out = media.codec_out.takeIf { keep(MediaGroup.CODEC) },
+            target_bitrate_bps = media.target_bitrate_bps.takeIf { keep(MediaGroup.CODEC) },
+            local_candidate = media.local_candidate.takeIf { keep(MediaGroup.CANDIDATE_PAIR) },
+            remote_candidate = media.remote_candidate.takeIf { keep(MediaGroup.CANDIDATE_PAIR) },
+            previous_local_candidate = media.previous_local_candidate.takeIf { keep(MediaGroup.CANDIDATE_PAIR) },
+            previous_remote_candidate = media.previous_remote_candidate.takeIf { keep(MediaGroup.CANDIDATE_PAIR) },
+            pair_changes = media.pair_changes.takeIf { keep(MediaGroup.CANDIDATE_PAIR) },
+            ice_state = media.ice_state.takeIf { keep(MediaGroup.PEER_STATE) },
+            dtls_state = media.dtls_state.takeIf { keep(MediaGroup.PEER_STATE) },
+            srtp_cipher = media.srtp_cipher.takeIf { keep(MediaGroup.PEER_STATE) },
+            dtls_version = media.dtls_version.takeIf { keep(MediaGroup.PEER_STATE) },
+            peer_connection_state = media.peer_connection_state.takeIf { keep(MediaGroup.PEER_STATE) },
+            previous_peer_connection_state = media.previous_peer_connection_state.takeIf { keep(MediaGroup.PEER_STATE) },
+            previous_ice_state = media.previous_ice_state.takeIf { keep(MediaGroup.PEER_STATE) },
+            previous_dtls_state = media.previous_dtls_state.takeIf { keep(MediaGroup.PEER_STATE) },
+            sending = media.sending.takeIf { keep(MediaGroup.AUDIO) },
+            input_device = media.input_device.takeIf { keep(MediaGroup.AUDIO) },
+            output_device_label = media.output_device_label.takeIf { keep(MediaGroup.AUDIO) },
+            input_device_count = media.input_device_count.takeIf { keep(MediaGroup.AUDIO) },
+            output_device_count = media.output_device_count.takeIf { keep(MediaGroup.AUDIO) },
+            echo_return_loss_db = media.echo_return_loss_db.takeIf { keep(MediaGroup.AUDIO) },
+            echo_return_loss_enhancement_db = media.echo_return_loss_enhancement_db.takeIf { keep(MediaGroup.AUDIO) },
+            muted = media.muted.takeIf { keep(MediaGroup.AUDIO) },
+            system_muted = media.system_muted.takeIf { keep(MediaGroup.AUDIO) },
+            direction = media.direction.takeIf { keep(MediaGroup.AUDIO) },
+            input_settings = media.input_settings.takeIf { keep(MediaGroup.AUDIO) },
+        )
     }
 }
 

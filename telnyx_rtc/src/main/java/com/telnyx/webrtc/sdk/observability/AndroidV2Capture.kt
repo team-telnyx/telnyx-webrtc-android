@@ -458,7 +458,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                         if (groups.isNotEmpty()) put("changed", JsonArray(groups.map { JsonPrimitive(it) }))
                     }
                     // #9: a groups-only peer_state record carries no typed field: always stash.
-                    if (changed.isEmpty() && groups == setOf("peer_state")) {
+                    if (V2PeerStateDedupe.isPeerStateSnapshot(changed, groups)) {
                         call.stashPeerStateExtra(extra)
                     } else {
                         runtime.observe(EventPayload.CallMediaChanged(CallMediaChangedPayload(changed = changed,
@@ -1002,8 +1002,13 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                 call.peerStateTuple = tuple
                 observeMedia(call, media, previous, changed, call.takePeerStateStash(extra), timestamp)
             }
-            changed.isNotEmpty() || extraChanges.isNotEmpty() ->
+            changed.isNotEmpty() || extraChanges.isNotEmpty() -> {
+                // #9: a stats record carrying the peer_state extra change without an ICE/DTLS typed
+                // change goes out as another group's record: its facts also ride the next typed
+                // peer-state event.
+                if ("peer_state" in extraChanges) call.stashPeerStateExtra(extra)
                 observeMedia(call, media, previous, changed, extra, timestamp)
+            }
         }
     }
 
@@ -1065,16 +1070,20 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
 
     private suspend fun AndroidV2Capture.observeMedia(call: Capture, media: CallMediaChangedPayload,
         previous: CallMediaChangedPayload?, changed: List<MediaChange>, extra: JsonObject, timestamp: String) {
+        // #9: the shared KMP CallMediaSplitter emits one record per media group with data; a group
+        // whose typed change is not listed would produce a typed-field-less duplicate keyed by
+        // extra.changed, so its fields are folded away first.
+        val split = V2PeerStateDedupe.withoutUnlistedGroups(media, changed)
         val pairMoved = MediaChange.CANDIDATE_PAIR in changed
-        val lastPair = call.lastPair?.takeIf { pairMoved && it != (media.local_candidate to media.remote_candidate) }
-        if (pairMoved && (media.local_candidate != null || media.remote_candidate != null)) {
-            call.lastPair = media.local_candidate to media.remote_candidate
+        val lastPair = call.lastPair?.takeIf { pairMoved && it != (split.local_candidate to split.remote_candidate) }
+        if (pairMoved && (split.local_candidate != null || split.remote_candidate != null)) {
+            call.lastPair = split.local_candidate to split.remote_candidate
         }
-        val payload = media.copy(changed = changed, extra = extra,
+        val payload = split.copy(changed = changed, extra = extra,
             previous_local_candidate = (previous?.local_candidate ?: lastPair?.first).takeIf { pairMoved },
             previous_remote_candidate = (previous?.remote_candidate ?: lastPair?.second).takeIf { pairMoved },
-            previous_ice_state = previous?.ice_state?.takeIf { MediaChange.ICE_STATE in changed && it != media.ice_state },
-            previous_dtls_state = previous?.dtls_state?.takeIf { MediaChange.DTLS_STATE in changed && it != media.dtls_state })
+            previous_ice_state = previous?.ice_state?.takeIf { MediaChange.ICE_STATE in changed && it != split.ice_state },
+            previous_dtls_state = previous?.dtls_state?.takeIf { MediaChange.DTLS_STATE in changed && it != split.dtls_state })
         runtime.observe(EventPayload.CallMediaChanged(payload), timestamp, call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
     }
 
