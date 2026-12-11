@@ -13,6 +13,7 @@ import com.telnyx.webrtc.mobile.shared.observability.contract.v2.IceCandidateRel
 import com.telnyx.webrtc.mobile.shared.observability.contract.v2.IceCandidateTcpType
 import io.mockk.every
 import io.mockk.mockk
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -206,5 +207,32 @@ class V2NativeMediaTest {
         assertNull(media.local_candidate?.priority)
         assertEquals(17314.0, media.remote_candidate?.port)
         assertEquals(41885694.0, media.remote_candidate?.priority)
+    }
+
+    private fun transport(vararg members: Pair<String, Any>) =
+        row("transport", "transport", mapOf("selectedCandidatePairId" to "pair", *members))
+
+    @Test fun `remote SDP fingerprint algorithm is parsed lowercased from the first fingerprint line`() {
+        val sdp = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\na=fingerprint:SHA-256 AB:CD:EF\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n" +
+            "a=fingerprint:sha-1 00:11\r\n"
+        assertEquals("sha-256", V2NativeMedia.sdpFingerprintAlgorithm(sdp))
+        assertNull(V2NativeMedia.sdpFingerprintAlgorithm("v=0\r\nm=audio 9 RTP/AVP 0\r\n"))
+        assertNull(V2NativeMedia.sdpFingerprintAlgorithm("a=fingerprint:<script> 00\r\n"))
+    }
+
+    @Test fun `remote certificate algorithm falls back to the SDP fingerprint only once DTLS is connected`() {
+        val connected = V2NativeMedia.snapshot(report(transport("dtlsState" to "connected")))
+        val fallback = V2NativeMedia.withRemoteCertificateFallback(connected, "sha-256")
+        assertEquals("sha-256", fallback.extra?.get("remote_certificate_algorithm")?.jsonPrimitive?.content)
+        val connecting = V2NativeMedia.snapshot(report(transport("dtlsState" to "connecting")))
+        assertNull(V2NativeMedia.withRemoteCertificateFallback(connecting, "sha-256").extra?.get("remote_certificate_algorithm"))
+        assertEquals(connected, V2NativeMedia.withRemoteCertificateFallback(connected, null))
+    }
+
+    @Test fun `measured remote certificate stats win over the SDP fingerprint`() {
+        val media = V2NativeMedia.snapshot(report(transport("dtlsState" to "connected", "remoteCertificateId" to "cert"),
+            row("cert", "certificate", mapOf("fingerprintAlgorithm" to "sha-384"))))
+        val result = V2NativeMedia.withRemoteCertificateFallback(media, "sha-256")
+        assertEquals("sha-384", result.extra?.get("remote_certificate_algorithm")?.jsonPrimitive?.content)
     }
 }

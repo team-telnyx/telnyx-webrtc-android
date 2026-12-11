@@ -142,6 +142,8 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         var muted: Boolean? = null, var audioAreaSent: CallMediaChangedPayload? = null, var inputAnnounced: Boolean = false,
         var iceGeneration: Int = 1, var remoteIceGeneration: Int = 1, var localUfrag: String? = null, var remoteUfrag: String? = null,
         var gatheringStartedAt: Long? = null, var remoteDescriptionAt: Long? = null,
+        // Remote SDP a=fingerprint algorithm: remote_certificate_algorithm fallback once DTLS connects.
+        var remoteFingerprintAlgorithm: String? = null,
         val candidates: MutableSet<String> = mutableSetOf(),
         // t027: latest measured device counts (null until the observer first delivers an
         // inventory; 0 is a measured known-empty). Retained so every subsequent full media
@@ -318,12 +320,14 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             // Parse before enqueueing: do not retain SDP/credentials in the command queue.
             val ufrag = sdp.lineSequence().firstOrNull { it.startsWith("a=ice-ufrag:") }?.removePrefix("a=ice-ufrag:")?.trim()?.take(MAX_DETAIL_LENGTH)
             val candidates = sdp.lineSequence().filter { it.startsWith("a=candidate:") }.take(MAX_CANDIDATES_PER_DESCRIPTION).toList()
+            val fingerprintAlgorithm = if (remote) V2NativeMedia.sdpFingerprintAlgorithm(sdp) else null
             val timestamp = clock.wallTimestamp()
             val observedAt = clock.monotonicMs()
             submit {
                 val call = calls[token] ?: return@submit
                 updateIceGeneration(call, ufrag, remote)
                 if (remote) call.remoteDescriptionAt = observedAt
+                fingerprintAlgorithm?.let { call.remoteFingerprintAlgorithm = it }
                 candidates.forEach { emitCandidate(call, it, remote, timestamp, observedAt = observedAt) }
             }
     }
@@ -656,10 +660,10 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                 // t029: the retained label is the latest known output selection — an OS-wide
                 // communication-device fact shared by this client's calls, never inferred from
                 // the device inventory. Unknown selection stays null.
-                val mediaWithCounts = media.copy(
+                val mediaWithCounts = V2NativeMedia.withRemoteCertificateFallback(media.copy(
                     input_device_count = media.input_device_count ?: call.measuredInputDeviceCount,
                     output_device_count = media.output_device_count ?: call.measuredOutputDeviceCount,
-                    output_device_label = media.output_device_label ?: outputDevice?.label)
+                    output_device_label = media.output_device_label ?: outputDevice?.label), call.remoteFingerprintAlgorithm)
                 emitMedia(call, mediaWithCounts, timestamp, sampled, snapshot.pairId)
                 val previous = call.lastSample
                 if (previous != null && sampled - previous < SAMPLE_INTERVAL_MS) return@submit

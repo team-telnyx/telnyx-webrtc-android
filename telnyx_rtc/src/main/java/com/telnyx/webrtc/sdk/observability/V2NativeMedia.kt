@@ -17,6 +17,9 @@ internal object V2NativeMedia {
     private const val CANDIDATE_PRIORITY_INDEX = 3
     private const val CANDIDATE_ADDRESS_INDEX = 4
     private const val CANDIDATE_PORT_INDEX = 5
+    private const val FINGERPRINT_PREFIX = "a=fingerprint:"
+    private const val REMOTE_CERTIFICATE_ALGORITHM = "remote_certificate_algorithm"
+    private val FINGERPRINT_ALGORITHM = Regex("[a-z0-9-]{1,16}")
 
     /**
      * Removes "user[:password]@" from the URL's authority. The authority is anchored to the URL's actual
@@ -154,6 +157,28 @@ internal object V2NativeMedia {
             dtls_state = dtlsStateOf(transport), srtp_cipher = transport?.members?.get("srtpCipher") as? String,
             dtls_version = transport?.members?.get("tlsVersion") as? String,
             echo_return_loss_db = sourceNumber("echoReturnLoss"), echo_return_loss_enhancement_db = sourceNumber("echoReturnLossEnhancement"))
+    }
+
+    /**
+     * The `a=fingerprint:<algorithm> <hash>` algorithm of a remote description (first line wins), lowercased like
+     * the W3C certificate stats' `fingerprintAlgorithm`; null when absent or not a hash token.
+     */
+    fun sdpFingerprintAlgorithm(sdp: String): String? = sdp.lineSequence()
+        .firstOrNull { it.startsWith(FINGERPRINT_PREFIX) }
+        ?.removePrefix(FINGERPRINT_PREFIX)?.trim()?.substringBefore(' ')?.lowercase(java.util.Locale.ROOT)
+        ?.takeIf { FINGERPRINT_ALGORITHM.matches(it) }
+
+    /**
+     * libwebrtc caches certificate stats per transport and refreshes them only on renegotiation, so an
+     * offerer's stats can lack `remoteCertificateId` for the whole call. Once DTLS is connected the remote
+     * certificate was verified against the remote SDP fingerprint, so its algorithm is the remote certificate's.
+     * Measured stats always win; nothing is added before DTLS connects.
+     */
+    fun withRemoteCertificateFallback(media: CallMediaChangedPayload, sdpAlgorithm: String?): CallMediaChangedPayload {
+        if (sdpAlgorithm == null || media.dtls_state != CallMediaChangedPayloadDtlsState.CONNECTED) return media
+        if (media.extra?.get(REMOTE_CERTIFICATE_ALGORITHM) != null) return media
+        return media.copy(extra = JsonObject((media.extra ?: JsonObject(emptyMap())) +
+            (REMOTE_CERTIFICATE_ALGORITHM to JsonPrimitive(sdpAlgorithm))))
     }
 
     private fun selectedTransport(rows: Map<String, RTCStats>): RTCStats? =
