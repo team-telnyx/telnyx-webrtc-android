@@ -1518,7 +1518,8 @@ class TelnyxClient private constructor(
             callId = inviteCallId
             beginV2Capture(inbound = false, callerName = callerName, callerNumber = callerNumber,
                 destinationNumber = destinationNumber, clientState = clientState,
-                customHeaders = customHeaders, preferredCodecs = preferredCodecs)
+                customHeaders = customHeaders, preferredCodecs = preferredCodecs,
+                debug = callDebug, mutedMicOnStart = mutedMicOnStart, audioConstraints = audioConstraints)
             // JS parity (E5): a denied microphone is a getUserMedia failure. The call never
             // sends its invite and ends failed (sdk:media-error) once the app holds it.
             micGranted = observeV2MicrophonePermission()
@@ -5276,12 +5277,14 @@ class TelnyxClient private constructor(
             callId = appCallId(offerCallId)
             signalingCallId = offerCallId
             // t027: reattach carries signaling caller metadata; the app's answer-time
-            // options are never back-filled into the earlier call_started record.
+            // options are never back-filled into the earlier call_started record. V2 parity
+            // (#8): the ORIGINAL leg's raw options are carried instead of an empty object.
             beginV2Capture(inbound = true, reattach = true,
                 callerNumber = callerNumber,
                 destinationNumber = v2LocalSipIdentity(),
                 customHeaders = params.get("dialogParams")?.asJsonObject
-                    ?.get("custom_headers")?.asJsonArray?.toCustomHeaders()?.associate { it.name to it.value })
+                    ?.get("custom_headers")?.asJsonArray?.toCustomHeaders()?.associate { it.name to it.value },
+                inheritedRawCallOptions = calls[offerCallId]?.v2RawCallOptions)
             bindV2ProviderIds(v2CaptureToken, params)
             observeV2MicrophonePermission()
 

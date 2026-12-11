@@ -3,32 +3,108 @@ package com.telnyx.webrtc.sdk.observability
 import com.telnyx.webrtc.lib.PeerConnection
 import com.telnyx.webrtc.lib.RTCStatsReport
 import com.telnyx.webrtc.sdk.model.CallState
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.put
+import java.util.Locale
+
+private const val REDACTED = "[REDACTED]"
+
+/** JS sanitizeDetails: option keys that carry credentials (normalized, `-` == `_`). */
+private val CREDENTIAL_KEYS = setOf(
+    "password", "passwd", "token", "login_token", "telemetry_token",
+    "access_token", "refresh_token", "jwt", "authorization",
+)
+
+/** Keys whose URL values may carry userinfo credentials (ice servers). */
+private val ICE_SERVER_KEYS = setOf("iceservers", "iceserver")
+
+/** JS isCredentialName: a custom header whose name carries a credential keeps its name only. */
+internal fun isCredentialHeaderName(name: String): Boolean =
+    Regex("auth|token|secret|passw|api[-_]?key|credential|cookie|session[-_]?key|jwt|signature", RegexOption.IGNORE_CASE)
+        .containsMatchIn(name)
+
+private fun normalizedKey(key: String): String = key.trim().replace('-', '_').lowercase(Locale.US)
+
+/** JS sanitizeDetails: recursively redacts credential keys; every other value passes through. */
+internal fun v2SanitizeValue(value: JsonElement): JsonElement = when (value) {
+    is JsonObject -> v2SanitizeObject(value)
+    is JsonArray -> buildJsonArray { value.forEach { add(v2SanitizeValue(it)) } }
+    else -> value
+}
+
+/** The JsonObject specialization: sanitizing a JsonObject always yields a JsonObject. */
+private fun v2SanitizeObject(value: JsonObject): JsonObject = buildJsonObject {
+    value.forEach { (key, element) ->
+        when {
+            normalizedKey(key) in CREDENTIAL_KEYS -> put(key, REDACTED)
+            normalizedKey(key) in ICE_SERVER_KEYS -> put(key, stripIceServerCredentials(element))
+            else -> put(key, v2SanitizeValue(element))
+        }
+    }
+}
+
+private fun stripIceServerCredentials(value: JsonElement): JsonElement = when (value) {
+    is JsonObject -> buildJsonObject { value.forEach { (key, element) -> put(key, stripIceServerCredentials(element)) } }
+    is JsonArray -> buildJsonArray { value.forEach { add(stripIceServerCredentials(it)) } }
+    else -> if (value is JsonPrimitive && value.isString) {
+        JsonPrimitive(V2NativeMedia.stripUrlCredentials(value.content))
+    } else value
+}
+
+private fun sanitizedHeader(name: String, value: String): JsonObject = buildJsonObject {
+    put("name", name)
+    put("value", if (isCredentialHeaderName(name)) REDACTED else value)
+}
+
+private fun List<Pair<String, String>>.sanitizedHeaders(): JsonArray = buildJsonArray {
+    forEach { (name, value) -> add(sanitizedHeader(name, value)) }
+}
 
 /**
- * Sanitized app-supplied call options for `raw_call_options`: names only for custom
- * headers; no passwords/tokens/SDP. An inbound call at call_started time receives {}
- * — the app supplies options at answer time, which is never back-filled into the
- * earlier call_started record.
+ * JS-shaped raw call options for `raw_call_options`: the camelCase options object the app
+ * supplied (outbound) — `sanitizeDetails` redacts credential keys and credential header
+ * values; ICE server credentials are stripped from any URL that carries userinfo.
  */
-internal fun v2RawCallOptions(
-    callerName: String?, callerNumber: String?, destinationNumber: String?, clientState: String?,
-    customHeaderNames: List<String>?, preferredCodecs: List<String>?
-): JsonObject = buildJsonObject {
-    callerName?.takeIf { it.isNotBlank() }?.let { put("caller_name", it) }
-    callerNumber?.takeIf { it.isNotBlank() }?.let { put("caller_number", it) }
-    destinationNumber?.takeIf { it.isNotBlank() }?.let { put("destination_number", it) }
-    clientState?.takeIf { it.isNotEmpty() }?.let { put("client_state", it) }
-    customHeaderNames?.takeIf { it.isNotEmpty() }?.let { names ->
-        put("custom_header_names", buildJsonArray { names.forEach { name -> add(JsonPrimitive(name)) } })
+internal fun v2SanitizedRawCallOptions(
+    callerName: String? = null,
+    callerNumber: String? = null,
+    destinationNumber: String? = null,
+    clientState: String? = null,
+    customHeaders: List<Pair<String, String>>? = null,
+    preferredCodecs: List<String>? = null,
+    debug: Boolean? = null,
+    audio: Boolean? = null,
+    video: Boolean? = null,
+    mutedMicOnStart: Boolean? = null,
+    echoCancellation: Boolean? = null,
+    noiseSuppression: Boolean? = null,
+    autoGainControl: Boolean? = null,
+): JsonObject = v2SanitizeObject(buildJsonObject {
+    callerName?.takeIf { it.isNotBlank() }?.let { put("callerName", it) }
+    callerNumber?.takeIf { it.isNotBlank() }?.let { put("callerNumber", it) }
+    destinationNumber?.takeIf { it.isNotBlank() }?.let { put("destinationNumber", it) }
+    clientState?.takeIf { it.isNotEmpty() }?.let { put("clientState", it) }
+    customHeaders?.takeIf { it.isNotEmpty() }?.let { headers -> put("customHeaders", headers.sanitizedHeaders()) }
+    preferredCodecs?.takeIf { it.isNotEmpty() }?.let { codecs -> put("preferredCodecs", buildJsonArray { codecs.forEach { add(JsonPrimitive(it)) } }) }
+    audio?.let { put("audio", it) }
+    video?.let { put("video", it) }
+    debug?.let { put("debug", it) }
+    mutedMicOnStart?.let { put("mutedMicOnStart", it) }
+    audioConstraints(echoCancellation, noiseSuppression, autoGainControl)?.let { put("audioConstraints", it) }
+})
+
+private fun audioConstraints(echoCancellation: Boolean?, noiseSuppression: Boolean?, autoGainControl: Boolean?): JsonObject? {
+    val constraints = buildJsonObject {
+        echoCancellation?.let { put("echoCancellation", it) }
+        noiseSuppression?.let { put("noiseSuppression", it) }
+        autoGainControl?.let { put("autoGainControl", it) }
     }
-    preferredCodecs?.takeIf { it.isNotEmpty() }?.let { codecs ->
-        put("preferred_codecs", buildJsonArray { codecs.forEach { codec -> add(JsonPrimitive(codec)) } })
-    }
+    return constraints.takeIf { it.isNotEmpty() }
 }
 
 /** Per-call identity, retained by the Call and its original Peer across delayed callbacks. */

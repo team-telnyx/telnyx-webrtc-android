@@ -12,8 +12,11 @@ import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.double
 import org.junit.Assert.assertEquals
@@ -78,11 +81,11 @@ every { client.callReportV2ObservedPushProvider } returns
     }
 
     private fun outboundOptions(): V2CaptureOptions {
-        val raw = v2RawCallOptions(
+        val raw = v2SanitizedRawCallOptions(
             callerName = "Test Caller", callerNumber = "+15550001",
             destinationNumber = "+15550002", clientState = "app-state",
-            customHeaderNames = listOf("X-Custom-One", "X-Custom-Two"),
-            preferredCodecs = listOf("audio/opus/48000/1"))
+            customHeaders = listOf("X-Custom-One" to "value-one", "X-Custom-Two" to "value-two"),
+            preferredCodecs = listOf("audio/opus/48000/1"), debug = false, audio = true, video = false)
         return V2CaptureOptions(forceRelay = false, prefetch = false, customIce = false, configuredIceServerCount = 2, effectiveIceServerCount = 5,
             callerName = "Test Caller", callerNumber = "+15550001", destinationNumber = "+15550002",
             rawCallOptions = raw,
@@ -112,21 +115,19 @@ every { client.callReportV2ObservedPushProvider } returns
                 .map { it.jsonPrimitive.content }
             assertEquals(listOf("X-Custom-One", "X-Custom-Two"), headerNames)
 
-            // raw_call_options: sanitized, no secrets/SDP; header names only
+            // raw_call_options: the JS-shaped camelCase app options, sanitized
             val raw = payload["raw_call_options"]!!.jsonObject
             val rawKeys = raw.keys
-            assertEquals(setOf("caller_name", "caller_number", "destination_number", "client_state",
-                "custom_header_names", "preferred_codecs"), rawKeys)
-            val rawHeaderNames = raw["custom_header_names"]!!.let { it as kotlinx.serialization.json.JsonArray }
-                .map { it.jsonPrimitive.content }
-            assertEquals(listOf("X-Custom-One", "X-Custom-Two"), rawHeaderNames)
-            val codecsRaw = raw["preferred_codecs"]!!.let { it as kotlinx.serialization.json.JsonArray }
+            assertEquals(setOf("callerName", "callerNumber", "destinationNumber", "clientState",
+                "customHeaders", "preferredCodecs", "audio", "video", "debug"), rawKeys)
+            val rawHeaders = raw["customHeaders"]!!.jsonArray.map { it.jsonObject }
+            assertEquals(listOf("X-Custom-One", "X-Custom-Two"), rawHeaders.map { it["name"]!!.jsonPrimitive.content })
+            assertEquals(listOf("value-one", "value-two"), rawHeaders.map { it["value"]!!.jsonPrimitive.content })
+            val codecsRaw = raw["preferredCodecs"]!!.let { it as kotlinx.serialization.json.JsonArray }
                 .map { it.jsonPrimitive.content }
             assertEquals(listOf("audio/opus/48000/1"), codecsRaw)
             assertTrue("no token/password/sdp keys in raw options",
                 rawKeys.none { it.contains("token", true) || it.contains("passwd", true) || it.contains("sdp", true) || it.contains("password", true) })
-            assertTrue("no header VALUES in raw options",
-                raw.toString().contains("X-Custom-One") && !raw.toString().contains("value"))
         } finally { capture.shutdown() }
     }
 
@@ -146,6 +147,52 @@ every { client.callReportV2ObservedPushProvider } returns
             assertEquals("Caller", options["caller_name"]!!.jsonPrimitive.content)
             assertFalse("inbound call_started reports no requested codecs", options.containsKey("preferred_codecs"))
             assertEquals("answer-time app options are never back-filled into the earlier call_started", 0, payload["raw_call_options"]!!.jsonObject.keys.size)
+        } finally { capture.shutdown() }
+    }
+
+    @Test fun `raw options redact credential header values and credential keys like JS`() {
+        val sanitized = v2SanitizedRawCallOptions(
+            callerName = "App", destinationNumber = "+15550010",
+            customHeaders = listOf("X-Api-Key" to "super-secret", "X-Custom-One" to "plain"),
+            debug = true, audio = true, video = false)
+        val headers = sanitized["customHeaders"]!!.jsonArray.map { it.jsonObject }
+        assertEquals("[REDACTED]", headers.first { it["name"]!!.jsonPrimitive.content == "X-Api-Key" }["value"]!!.jsonPrimitive.content)
+        assertEquals("plain", headers.first { it["name"]!!.jsonPrimitive.content == "X-Custom-One" }["value"]!!.jsonPrimitive.content)
+        val sanitizedNested = v2SanitizeValue(buildJsonObject {
+            put("access-token", "abc")
+            put("LOGIN_TOKEN", "xyz")
+            put("audio", buildJsonObject { put("autoGainControl", true) })
+        }).let { it as kotlinx.serialization.json.JsonObject }
+        assertEquals("[REDACTED]", sanitizedNested["access-token"]!!.jsonPrimitive.content)
+        assertEquals("[REDACTED]", sanitizedNested["LOGIN_TOKEN"]!!.jsonPrimitive.content)
+        assertEquals(true, (sanitizedNested["audio"] as kotlinx.serialization.json.JsonObject)["autoGainControl"]!!.jsonPrimitive.boolean)
+        assertFalse(isCredentialHeaderName("X-Custom-One"))
+        assertTrue(isCredentialHeaderName("X-Session-Key"))
+        assertTrue(isCredentialHeaderName("Authorization"))
+    }
+
+    @Test fun `reattach call_started carries the original leg's raw options`() = runBlocking {
+        val clock = SteppingClock(1_000)
+        val client = client("reattach-options"); val capture = AndroidV2Capture(client, clock = clock)
+        try {
+            val sink = client.callReportV2!!
+            val inherited = v2SanitizedRawCallOptions(
+                callerName = "App", callerNumber = "+15550001", destinationNumber = "+15550002",
+                clientState = "state", preferredCodecs = listOf("audio/opus/48000/1"), debug = false,
+                audio = true, video = false)
+            val reattachOptions = V2CaptureOptions(forceRelay = false, prefetch = false, customIce = false,
+                configuredIceServerCount = 2, effectiveIceServerCount = 5,
+                callerName = null, callerNumber = null, destinationNumber = null,
+                rawCallOptions = inherited, useStereo = null)
+            sink.started(V2CaptureToken(), "recovered-call", true, true, true, reattachOptions)
+            val payload = named(capture.capturedFrames(), "call_started").single()["payload"]!!.jsonObject
+            val raw = payload["raw_call_options"]!!.jsonObject
+            assertEquals("+15550002", raw["destinationNumber"]!!.jsonPrimitive.content)
+            assertEquals("App", raw["callerName"]!!.jsonPrimitive.content)
+            assertEquals("state", raw["clientState"]!!.jsonPrimitive.content)
+            assertEquals(false, raw["debug"]!!.jsonPrimitive.boolean)
+            assertEquals(true, raw["audio"]!!.jsonPrimitive.boolean)
+            assertTrue("reattach raw_call_options is not empty", raw.keys.size > 1)
         } finally { capture.shutdown() }
     }
 

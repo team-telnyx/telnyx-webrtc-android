@@ -519,7 +519,7 @@ class AndroidV2CaptureMediaTest {
             val media = named(params(capture.capturedFrames()), "call_media_changed").map { it["payload"]!!.jsonObject }
             assertEquals(1, media.size)
             assertEquals("connected", media[0]["peer_connection_state"]!!.jsonPrimitive.content)
-            assertEquals("have-remote-offer",
+            assertEquals("have_remote_offer",
                 media[0]["extra"]!!.jsonObject["signaling_state"]!!.jsonPrimitive.content)
         } finally { capture.shutdown() }
     }

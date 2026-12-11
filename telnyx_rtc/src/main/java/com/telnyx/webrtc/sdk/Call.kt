@@ -15,6 +15,7 @@ import com.google.gson.JsonSyntaxException
 import com.telnyx.webrtc.lib.SessionDescription
 import com.telnyx.webrtc.sdk.TelnyxClient.Companion.TIMEOUT_DIVISOR
 import com.telnyx.webrtc.sdk.model.AudioCodec
+import com.telnyx.webrtc.sdk.model.AudioConstraints
 import com.telnyx.webrtc.sdk.model.CallState
 import com.telnyx.webrtc.sdk.model.CallNetworkChangeReason
 import com.telnyx.webrtc.sdk.model.TelnyxErrorCode
@@ -98,18 +99,40 @@ data class Call(
         return if (channels > 0) "audio/$mime/$clockRate/$channels" else "audio/$mime/$clockRate"
     }
 
+    /**
+     * The sanitized raw options this call was started with (JS raw_call_options), retained so
+     * a recovery reattach leg carries the original leg's options instead of an empty object.
+     */
+    internal var v2RawCallOptions: kotlinx.serialization.json.JsonObject = kotlinx.serialization.json.JsonObject(emptyMap())
+
     internal fun beginV2Capture(inbound: Boolean, reattach: Boolean = false,
                                 callerName: String? = null, callerNumber: String? = null,
                                 destinationNumber: String? = null, clientState: String? = null,
                                 customHeaders: Map<String, String>? = null,
-                                preferredCodecs: List<AudioCodec>? = null) {
-        // Sanitized app-supplied options: only real app args (outbound / answer) are
-        // included; an inbound call_started keeps {} because the app has not supplied
-        // any option yet and answer-time inputs are never back-filled.
-        val rawCallOptions = if (inbound) kotlinx.serialization.json.JsonObject(emptyMap()) else
-            com.telnyx.webrtc.sdk.observability.v2RawCallOptions(
-                callerName, callerNumber, destinationNumber, clientState,
-                customHeaders?.keys?.sorted(), preferredCodecs?.map { it.v2PreferredCodecName() })
+                                preferredCodecs: List<AudioCodec>? = null,
+                                debug: Boolean? = null,
+                                mutedMicOnStart: Boolean? = null,
+                                audioConstraints: AudioConstraints? = null,
+                                inheritedRawCallOptions: kotlinx.serialization.json.JsonObject? = null) {
+        // Sanitized app-supplied options: only real app args (outbound) are included; an
+        // inbound call_started keeps {} because the app has not supplied any option yet and
+        // answer-time inputs are never back-filled. A recovery reattach carries the ORIGINAL
+        // leg's options (JS parity) instead of an empty object.
+        val headers = customHeaders?.map { (name, value) -> name to value }
+        val rawCallOptions = when {
+            reattach -> inheritedRawCallOptions ?: kotlinx.serialization.json.JsonObject(emptyMap())
+            inbound -> kotlinx.serialization.json.JsonObject(emptyMap())
+            else -> com.telnyx.webrtc.sdk.observability.v2SanitizedRawCallOptions(
+                callerName = callerName, callerNumber = callerNumber,
+                destinationNumber = destinationNumber, clientState = clientState,
+                customHeaders = headers, preferredCodecs = preferredCodecs?.map { it.v2PreferredCodecName() },
+                debug = debug, audio = true, video = false,
+                mutedMicOnStart = mutedMicOnStart,
+                echoCancellation = audioConstraints?.echoCancellation,
+                noiseSuppression = audioConstraints?.noiseSuppression,
+                autoGainControl = audioConstraints?.autoGainControl)
+        }
+        v2RawCallOptions = rawCallOptions
         client.callReportV2?.started(v2CaptureToken, currentSignalingCallId().toString(), inbound, reattach, useTrickleIce,
             com.telnyx.webrtc.sdk.observability.V2CaptureOptions(client.getForceRelayCandidate(),
                 client.prefetchIceCandidates, providedTurn != Config.DEFAULT_TURN || providedStun != Config.DEFAULT_STUN,

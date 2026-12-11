@@ -413,21 +413,25 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             submit {
                 val call = calls[token] ?: return@submit
                 if (kind == "ice_gathering_state" && state == "GATHERING") call.gatheringStartedAt = observedAt
-                val prior = call.peerStates[kind]?.takeIf { it != jsPeerState(state) }
-                val peerStateKind = kind in PEER_STATE_KINDS
+                val prior = call.peerStates[kind]?.takeIf { it != V2PeerStateDedupe.jsPeerState(state) }
+                val peerStateKind = kind in V2PeerStateDedupe.PEER_STATE_KINDS
                 if (peerStateKind) {
-                    call.peerStates[kind] = jsPeerState(state)
+                    call.peerStates[kind] = V2PeerStateDedupe.jsPeerState(state)
                     // #1: retained across peer replacement for the attach-recovery call_ended.
-                    call.retainedPeerStates[kind] = jsPeerState(state)
+                    call.retainedPeerStates[kind] = V2PeerStateDedupe.jsPeerState(state)
                 }
                 if (call.peerConnections == 0) call.peerConnections = 1
-                peerTimingMark(kind, state)?.let { call.timings.putIfAbsent(it, (observedAt - call.began).toDouble()) }
-                val connection = kind == "peer_connection_state"
-                val extra = peerStateExtra(kind, state, prior)
-                // #9: snapshot-only peer facts ride the next typed peer-state event.
-                if (peerStateKind && call.peerStateTuple != null && peerStateTupleOf(call) == call.peerStateTuple) {
-                    stashPeerStateExtra(call, extra)
-                    return@submit
+                V2PeerStateDedupe.peerTimingMark(kind, state)?.let { call.timings.putIfAbsent(it, (observedAt - call.began).toDouble()) }
+                val extra = V2PeerStateDedupe.peerStateExtra(kind, state, prior)
+                // #9: only a typed peer_connection_state change may emit call_peer_state_changed;
+                // every snapshot record's facts are stashed for the next typed event.
+                when {
+                    kind == "peer_connection_state" ->
+                        emitConnectionState(call, V2PeerStateDedupe.jsPeerState(state), prior, extra, timestamp)
+                    peerStateKind -> call.stashPeerStateExtra(extra)
+                    else -> runtime.observe(EventPayload.CallMediaChanged(CallMediaChangedPayload(emptyList(),
+                        extra = extra)), timestamp, call.lease,
+                        telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
                 }
             }
     }
@@ -546,23 +550,13 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             call.state = CallState.RECOVERING
         }
         val totals = runtime.callTotals(call.lease) ?: return
-        call.hangupPeer = peerStatesJson(call.retainedPeerStates) ?: call.hangupPeer
+        call.hangupPeer = V2PeerStateDedupe.peerStatesJson(call.retainedPeerStates) ?: call.hangupPeer
         emitTimings(call, timestamp, complete = false)
         runtime.observe(EventPayload.CallEnded(callEndedPayload(call,
             V2PeerStateDedupe.withRtcpRttFallback(totals.toCallTotals(), call.lastRtcpRttTotalSeconds,
                 call.lastRtcpRttMeasurements), endedAt, finalStats = false,
             totals.toCallEndedExtra(), recoveryInitiator = "sdk:attach-recovery")),
             timestamp, lease = call.lease, telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
-    }
-
-    /** #1: the runtime reducer drops the RTCP facts on peer replacement; the last observed value stays. */
-    private fun withRtcpRttFallback(call: Capture, typedTotals: com.telnyx.webrtc.mobile.shared.observability.contract.v2.CallTotals):
-        com.telnyx.webrtc.mobile.shared.observability.contract.v2.CallTotals {
-        val averageMs = call.lastRtcpRttTotalSeconds?.takeIf { it.isFinite() }
-            ?.let { total -> call.lastRtcpRttMeasurements?.takeIf { it.isFinite() && it != 0.0 }
-                ?.let { kotlin.math.round(total / it * MS_PER_SECOND) } }
-        return typedTotals.copy(
-            rtcp_rtt_avg_ms = typedTotals.rtcp_rtt_avg_ms ?: averageMs?.takeIf { it.isFinite() && it >= 0.0 })
     }
 
 
@@ -644,15 +638,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             telnyxLegId = call.legId, telnyxSessionId = call.providerSessionId)
     }
 
-    private fun peerStatesJson(call: Capture): JsonObject? = peerStatesJson(call.peerStates)
-
-    private fun peerStatesJson(states: Map<String, String>): JsonObject? =
-        states.takeIf { it.isNotEmpty() }?.let { map ->
-            buildJsonObject { PEER_STATE_KINDS.forEach { kind -> map[kind]?.let { put(PEER_STATE_KEYS.getValue(kind), it) } } }
-        }
-
-    // Browser spelling of the native enum (HAVE_LOCAL_OFFER -> have-local-offer).
-    private fun jsPeerState(state: String) = state.lowercase(Locale.ROOT).replace('_', '-')
+    private fun peerStatesJson(call: Capture): JsonObject? = V2PeerStateDedupe.peerStatesJson(call.peerStates)
 
     private suspend fun AndroidV2Capture.callAnsweredNow(call: Capture, observedAt: Long, timestamp: String) {
         call.answered = true
@@ -715,9 +701,9 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                 val previous = call.peerStates["ice_connection_state"]?.let { prior ->
                     CallMediaChangedPayloadIceState.values().firstOrNull { it.name.equals(prior.replace('-', '_'), ignoreCase = true) }
                 }?.takeIf { it != parsed }
-                call.peerStates["ice_connection_state"] = jsPeerState(state)
+                call.peerStates["ice_connection_state"] = V2PeerStateDedupe.jsPeerState(state)
                 // #1: retained across peer replacement for the attach-recovery call_ended.
-                call.retainedPeerStates["ice_connection_state"] = jsPeerState(state)
+                call.retainedPeerStates["ice_connection_state"] = V2PeerStateDedupe.jsPeerState(state)
                 // JS cr2-ice-checking (a telemetry extra).
                 if (state.equals("CHECKING", ignoreCase = true)) call.timings.putIfAbsent("ice_checking_ms", (observedAt - call.began).toDouble())
                 // #9: a repeat callback carries no new typed tuple, so it is suppressed.
@@ -780,25 +766,13 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             else -> endReasonFor(call, termination)
         }
         return CallEndedPayload(endReason,
-            cause = when {
-                recovery -> "NORMAL_CLEARING"
-                exhausted -> "RECOVERY_ON_TIMER_EXPIRE"
-                else -> termination?.cause
-            },
-            cause_code = when {
-                recovery -> CAUSE_CODE_NORMAL_CLEARING.toDouble()
-                exhausted -> CAUSE_CODE_RECOVERY_ON_TIMER_EXPIRE.toDouble()
-                else -> termination?.causeCode?.toDouble()
-            },
+            cause = callEndedCause(recovery, exhausted, termination),
+            cause_code = callEndedCauseCode(recovery, exhausted, termination),
             sip_code = termination?.sipCode?.toDouble(), sip_reason = termination?.sipReason, last_state = call.state,
             answered = call.answered, duration_ms = (closedAt - call.began).toDouble(),
             talk_ms = call.answeredAt?.let { (closedAt - it).toDouble() }, metrics_samples = call.samples.toDouble(), totals = totals,
             extra = buildJsonObject {
-                put("final_stats_source", when {
-                    finalStats -> "before_peer_disposal"
-                    recovery -> "last_observed_snapshot"
-                    else -> "last_observed_snapshot_timeout"
-                })
+                put("final_stats_source", callEndedFinalStatsSource(finalStats, recovery))
                 (recoveryInitiator ?: hangupInitiator(call, endReason, exhausted))?.let { put("hangup_initiator", it) }
                 call.sipCallId?.let { put("sip_call_id", it) }
                 call.hangupPeer?.let { put("peer", it) }
@@ -812,6 +786,27 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                 // JS buildTotals: the reducer's totals beyond the contract go to extra.totals.
                 totalsExtra?.forEach { (key, value) -> put(key, value) }
             })
+    }
+
+    // The attach-recovery leg ends network_lost with Q.850 16 (NORMAL_CLEARING).
+    private fun callEndedCause(recovery: Boolean, exhausted: Boolean,
+        termination: com.telnyx.webrtc.sdk.model.CallTerminationReason?): String? = when {
+        recovery -> "NORMAL_CLEARING"
+        exhausted -> "RECOVERY_ON_TIMER_EXPIRE"
+        else -> termination?.cause
+    }
+
+    private fun callEndedCauseCode(recovery: Boolean, exhausted: Boolean,
+        termination: com.telnyx.webrtc.sdk.model.CallTerminationReason?): Double? = when {
+        recovery -> CAUSE_CODE_NORMAL_CLEARING.toDouble()
+        exhausted -> CAUSE_CODE_RECOVERY_ON_TIMER_EXPIRE.toDouble()
+        else -> termination?.causeCode?.toDouble()
+    }
+
+    private fun callEndedFinalStatsSource(finalStats: Boolean, recovery: Boolean): String = when {
+        finalStats -> "before_peer_disposal"
+        recovery -> "last_observed_snapshot"
+        else -> "last_observed_snapshot_timeout"
     }
 
     // JS parity: who ended it. Every remote BYE, answered or not (E1), is remote:telnyx_rtc.bye.

@@ -189,8 +189,10 @@ internal class Peer(
             statistics: Map<String, Map<String, Any?>>,
         ): Boolean {
             val transport = statistics.values.firstOrNull { it["type"] == "transport" }
-            val candidatePair = (transport?.get("selectedCandidatePairId"))?.let(statistics::get)
-            val localCandidate = (candidatePair?.get("localCandidateId"))?.let(statistics::get)
+            val candidatePair = (transport?.get("selectedCandidatePairId") as? String)
+                ?.let(statistics::get)
+            val localCandidate = (candidatePair?.get("localCandidateId") as? String)
+                ?.let(statistics::get)
             val networkType = localCandidate?.get("networkType") as? String
             val candidateType = localCandidate?.get("candidateType") as? String
 
