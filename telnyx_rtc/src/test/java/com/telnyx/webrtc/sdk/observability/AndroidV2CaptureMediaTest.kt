@@ -431,6 +431,177 @@ class AndroidV2CaptureMediaTest {
             assertEquals(5678.0, connected["rtc_port"]!!.jsonPrimitive.double, 0.0)
         } finally { capture.shutdown() }
     }
+    @Test fun `socket url keeps the configured ws scheme and the query only in final_url`() = runBlocking {
+        val client = client("socket-urls"); val capture = AndroidV2Capture(client)
+        try {
+            val sink = client.callReportV2!!
+            val url = "wss://rtc.telnyx.com"
+            val finalUrl = "wss://rtc.telnyx.com?voice_sdk_id=vs-1&rtc_ip=10.0.0.5&rtc_port=5678"
+            sink.socketStarting(url, finalUrl)
+            sink.socketOpened(url, finalUrl)
+            val events = params(capture.capturedFrames())
+                .filter { it["name"]!!.jsonPrimitive.content.startsWith("socket_") }
+            assertEquals(listOf("socket_connect_started", "socket_connected"),
+                events.map { it["name"]!!.jsonPrimitive.content })
+            events.forEach { frame ->
+                val payload = frame["payload"]!!.jsonObject
+                assertEquals(url, payload["url"]!!.jsonPrimitive.content)
+                assertFalse("url has no query", payload["url"]!!.jsonPrimitive.content.contains("?"))
+                assertTrue("url uses the ws scheme", payload["url"]!!.jsonPrimitive.content.startsWith("wss://"))
+                assertEquals(finalUrl, payload["final_url"]!!.jsonPrimitive.content)
+                assertTrue("final_url keeps the query", payload["final_url"]!!.jsonPrimitive.content.contains("voice_sdk_id=vs-1"))
+                assertEquals("10.0.0.5", payload["rtc_ip"]!!.jsonPrimitive.content)
+                assertEquals(5678.0, payload["rtc_port"]!!.jsonPrimitive.double, 0.0)
+            }
+        } finally { capture.shutdown() }
+    }
+    @Test fun `socket connected carries the negotiated protocol and extensions, empty when absent`() = runBlocking {
+        val client = client("socket-protocol"); val capture = AndroidV2Capture(client)
+        try {
+            val sink = client.callReportV2!!
+            sink.socketStarting("wss://rtc.example.test")
+            sink.socketOpened("wss://rtc.example.test",
+                protocol = "chat", extensions = "permessage-deflate; client_max_window_bits")
+            sink.socketStarting("wss://rtc.example.test")
+            sink.socketOpened("wss://rtc.example.test")
+            val events = params(capture.capturedFrames())
+                .filter { it["name"]!!.jsonPrimitive.content == "socket_connected" }
+            val withHeaders = events.first()["payload"]!!.jsonObject["extra"]!!.jsonObject
+            assertEquals("chat", withHeaders["protocol"]!!.jsonPrimitive.content)
+            assertEquals("permessage-deflate; client_max_window_bits", withHeaders["extensions"]!!.jsonPrimitive.content)
+            val withoutHeaders = events.last()["payload"]!!.jsonObject["extra"]!!.jsonObject
+            assertEquals("", withoutHeaders["protocol"]!!.jsonPrimitive.content)
+            assertEquals("", withoutHeaders["extensions"]!!.jsonPrimitive.content)
+        } finally { capture.shutdown() }
+    }
+    @Test fun `identical peer state tuples are emitted once`() = runBlocking {
+        val client = client("peer-dedupe"); val capture = AndroidV2Capture(client)
+        try {
+            val sink = client.callReportV2!!
+            val token = V2CaptureToken()
+            sink.started(token, "call", false, false, true, options)
+            sink.stats(token, peerStateReport(pairState = "succeeded"))
+            val afterFirst = named(params(capture.capturedFrames()), "call_media_changed")
+            sink.stats(token, peerStateReport(pairState = "succeeded", nominated = true))
+            val all = named(params(capture.capturedFrames()), "call_media_changed")
+            assertEquals(afterFirst, all)
+        } finally { capture.shutdown() }
+    }
+    @Test fun `configuration snapshots ride the next typed peer state event`() = runBlocking {
+        val client = client("peer-config-stash"); val capture = AndroidV2Capture(client)
+        try {
+            val sink = client.callReportV2!!
+            val token = V2CaptureToken()
+            sink.started(token, "call", false, false, true, options)
+            sink.peerState(token, "peer_connection_state", "CONNECTED")
+            sink.peerConfiguration(token, V2PeerConfiguration(false, 0, 2, listOf("turn:turn.example.com:3478" to true)))
+            sink.iceConnectionState(token, "DISCONNECTED")
+            val media = named(params(capture.capturedFrames()), "call_media_changed")
+            assertEquals(2, media.size)
+            assertEquals("connected", media[0]["payload"]!!.jsonObject["peer_connection_state"]!!.jsonPrimitive.content)
+            val afterConfig = media[1]["payload"]!!.jsonObject
+            assertEquals("disconnected", afterConfig["ice_state"]!!.jsonPrimitive.content)
+            assertEquals("all",
+                afterConfig["extra"]!!.jsonObject["peer_configuration"]!!.jsonObject["ice_transport_policy"]!!.jsonPrimitive.content)
+        } finally { capture.shutdown() }
+    }
+    @Test fun `peer state snapshots before a typed change are stashed for the next typed event`() = runBlocking {
+        val client = client("peer-snapshot-stash"); val capture = AndroidV2Capture(client)
+        try {
+            val sink = client.callReportV2!!
+            val token = V2CaptureToken()
+            sink.started(token, "call", false, false, true, options)
+            sink.peerState(token, "signaling_state", "HAVE_REMOTE_OFFER")
+            // #9: a snapshot record without a typed field is never emitted; it is stashed.
+            assertEquals(0, named(params(capture.capturedFrames()), "call_media_changed").size)
+            sink.peerState(token, "peer_connection_state", "CONNECTED")
+            // #9: the typed event is still emitted, carrying the stashed snapshot facts.
+            val media = named(params(capture.capturedFrames()), "call_media_changed").map { it["payload"]!!.jsonObject }
+            assertEquals(1, media.size)
+            assertEquals("connected", media[0]["peer_connection_state"]!!.jsonPrimitive.content)
+            assertEquals("have_remote_offer",
+                media[0]["extra"]!!.jsonObject["signaling_state"]!!.jsonPrimitive.content)
+        } finally { capture.shutdown() }
+    }
+    @Test fun `ice state changes carry the previous state like JS`() = runBlocking {
+        val client = client("ice-transitions"); val capture = AndroidV2Capture(client)
+        try {
+            val sink = client.callReportV2!!
+            val token = V2CaptureToken()
+            sink.started(token, "call", false, false, true, options)
+            sink.iceConnectionState(token, "NEW")
+            sink.iceConnectionState(token, "CHECKING")
+            val ice = named(params(capture.capturedFrames()), "call_media_changed")
+                .map { it["payload"]!!.jsonObject }.filter { it.containsKey("ice_state") }
+            assertEquals(listOf("new", "checking"), ice.map { it["ice_state"]!!.jsonPrimitive.content })
+            assertNull(ice[0]["previous_ice_state"])
+            assertEquals("new", ice[1]["previous_ice_state"]!!.jsonPrimitive.content)
+        } finally { capture.shutdown() }
+    }
+    private fun named(frames: List<kotlinx.serialization.json.JsonObject>, eventName: String) =
+        frames.filter { it["name"]!!.jsonPrimitive.content == eventName }
+
+    private fun peerStateReport(pairState: String? = "succeeded", nominated: Boolean? = null): RTCStatsReport {
+        fun row(id: String, type: String, members: Map<String, Any?>): RTCStats = mockk<RTCStats>().also {
+            every { it.id } returns id; every { it.type } returns type; every { it.members } returns members
+        }
+        val pair = mutableMapOf<String, Any?>("localCandidateId" to "local", "remoteCandidateId" to "remote")
+        pairState?.let { pair["state"] = it }
+        nominated?.let { pair["nominated"] = it }
+        val rows = listOf(
+            row("transport", "transport", mapOf<String, Any?>(
+                "selectedCandidatePairId" to "pair-a", "dtlsState" to "connected",
+                "srtpCipher" to "AES_CM_128_HMAC_SHA1_80", "tlsVersion" to "FEFD",
+                "dtlsRole" to "client", "iceRole" to "controlling", "dtlsCipher" to "ECDHE_ECDSA_AES_128_GCM_SHA256")),
+            row("pair-a", "candidate-pair", pair),
+            row("local", "local-candidate", mapOf<String, Any?>("candidateType" to "host", "protocol" to "udp",
+                "foundation" to "f1", "priority" to 42, "address" to "10.0.0.2", "port" to 1)),
+            row("remote", "remote-candidate", mapOf<String, Any?>("candidateType" to "host", "protocol" to "udp",
+                "foundation" to "f2", "priority" to 41, "address" to "10.0.0.3", "port" to 2)))
+        return mockk<RTCStatsReport>().also { every { it.statsMap } returns rows.associateBy { r -> r.id } }
+    }
+    @Test fun `attach recovery call_ended carries the last observed counters peer snapshot and rtcp rtt`() = runBlocking {
+        val client = client("attach-recovery"); val capture = AndroidV2Capture(client)
+        try {
+            val sink = client.callReportV2!!
+            val token = V2CaptureToken()
+            sink.started(token, "call", false, false, true, options)
+            sink.peerState(token, "peer_connection_state", "CONNECTED")
+            sink.candidate(token, "candidate:1 1 udp 2122260223 192.168.1.2 54321 typ host generation 0",
+                remote = false, ufrag = "u1")
+            sink.candidate(token, "candidate:2 1 udp 1686052607 85.1.2.3 54321 typ srflx raddr 192.168.1.2 rport 54321 generation 0",
+                remote = false, ufrag = "u1")
+            sink.candidate(token, "candidate:3 1 udp 2122260223 10.0.0.9 40000 typ host generation 0", remote = true, ufrag = "r1")
+            sink.stats(token, rtcpReport())
+            sink.peerClosing(token, null)
+            sink.started(V2CaptureToken(), "call", true, true, true, options)
+            val ended = named(params(capture.capturedFrames()), "call_ended").single()["payload"]!!.jsonObject
+            val extra = ended["extra"]!!.jsonObject
+            assertEquals("sdk:attach-recovery", extra["hangup_initiator"]!!.jsonPrimitive.content)
+            assertEquals("last_observed_snapshot", extra["final_stats_source"]!!.jsonPrimitive.content)
+            assertEquals(false, extra["final_stats"]!!.jsonPrimitive.boolean)
+            assertEquals(0.0, extra["stats_failures"]!!.jsonPrimitive.double, 0.0)
+            assertEquals(2.0, extra["peer_connections"]!!.jsonPrimitive.double, 0.0)
+            assertEquals(0.0, extra["ice_restarts"]!!.jsonPrimitive.double, 0.0)
+            assertEquals(2.0, extra["local_candidates"]!!.jsonPrimitive.double, 0.0)
+            assertEquals(1.0, extra["remote_candidates"]!!.jsonPrimitive.double, 0.0)
+            assertEquals("connected", extra["peer"]!!.jsonObject["connection_state"]!!.jsonPrimitive.content)
+            assertEquals("network_lost", ended["end_reason"]!!.jsonPrimitive.content)
+            assertEquals("NORMAL_CLEARING", ended["cause"]!!.jsonPrimitive.content)
+            assertEquals(16.0, ended["cause_code"]!!.jsonPrimitive.double, 0.0)
+            assertEquals(50.0, ended["totals"]!!.jsonObject["rtcp_rtt_avg_ms"]!!.jsonPrimitive.double, 0.0)
+        } finally { capture.shutdown() }
+    }
+    private fun rtcpReport(totalSeconds: Double = 0.1, measurements: Double = 2.0): RTCStatsReport {
+        fun row(id: String, type: String, members: Map<String, Any?>): RTCStats = mockk<RTCStats>().also {
+            every { it.id } returns id; every { it.type } returns type; every { it.members } returns members
+        }
+        val rows = listOf(
+            row("rin", "remote-inbound-rtp", mapOf("kind" to "audio", "totalRoundTripTime" to totalSeconds,
+                "roundTripTimeMeasurements" to measurements, "roundTripTime" to totalSeconds)),
+            row("in", "inbound-rtp", mapOf("kind" to "audio", "packetsReceived" to 12.0)))
+        return mockk<RTCStatsReport>().also { every { it.statsMap } returns rows.associateBy { r -> r.id } }
+    }
     @Test fun `rtc endpoint parser reads url encoded values and tolerates malformed urls`() {
         assertEquals("10.0.0.5" to 5678.0, parseRtcEndpoint("https://h/?rtc_ip=10.0.0.5&rtc_port=5678"))
         assertEquals("a b" to null, parseRtcEndpoint("https://h/?rtc_ip=a%20b&rtc_port=x"))

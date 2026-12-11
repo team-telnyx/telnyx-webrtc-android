@@ -1360,7 +1360,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             submit { ensureChain(observedAt) }
     }
 
-    fun AndroidV2Capture.socketStartingImpl(url: String, region: String?, resumeVoiceSdkId: String?) {
+    fun AndroidV2Capture.socketStartingImpl(url: String, finalUrl: String, region: String?, resumeVoiceSdkId: String?) {
             val timestamp = clock.wallTimestamp(); val observedAt = clock.monotonicMs()
             submit {
                 ensureChain(observedAt)
@@ -1368,8 +1368,11 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                 socketAt = observedAt; socketAttempts++; socketClosed = false; attemptOpened = false; attemptFailed = false
                 framesSent = 0; framesReceived = 0; lastFrameSentAt = null; lastFrameReceivedAt = null
                 reconnect = connectedOnce
-                val (rtcIp, rtcPort) = parseRtcEndpoint(url)
-                runtime.observe(EventPayload.SocketConnectStarted(SocketConnectStartedPayload(url, url,
+                // V2 parity (#5): url is the configured ws/wss target without the query; the
+                // query (voice_sdk_id, rtc_ip, rtc_port) travels only in final_url, so the
+                // rtc endpoint is parsed from there.
+                val (rtcIp, rtcPort) = parseRtcEndpoint(finalUrl)
+                runtime.observe(EventPayload.SocketConnectStarted(SocketConnectStartedPayload(url, finalUrl,
                     region = region, rtc_ip = rtcIp, rtc_port = rtcPort,
                     resume_voice_sdk_id = resumeVoiceSdkId?.takeIf { it.isNotBlank() },
                     use_canary_server = false,
@@ -2086,7 +2089,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
 
         override fun connectChainStarted() = with(SessionIngressOps) { connectChainStartedImpl() }
 
-        override fun socketStarting(url: String, region: String?, resumeVoiceSdkId: String?) = with(SessionIngressOps) { socketStartingImpl(url, region, resumeVoiceSdkId) }
+        override fun socketStarting(url: String, finalUrl: String, region: String?, resumeVoiceSdkId: String?) = with(SessionIngressOps) { socketStartingImpl(url, finalUrl, region, resumeVoiceSdkId) }
 
         override fun socketOpened(url: String, finalUrl: String, region: String?, resumeVoiceSdkId: String?) = with(SessionIngressOps) { socketOpenedImpl(url, finalUrl, region, resumeVoiceSdkId) }
 

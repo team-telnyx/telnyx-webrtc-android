@@ -88,7 +88,7 @@ internal interface CallReportV2Ingress {
     fun loginRpc(id: String) {}
     fun authenticate(type: String, identity: String?, secret: String?) {}
     fun connectChainStarted() {}
-    fun socketStarting(url: String, region: String? = null, resumeVoiceSdkId: String? = null) {}
+    fun socketStarting(url: String, finalUrl: String = url, region: String? = null, resumeVoiceSdkId: String? = null) {}
     fun socketOpened(url: String, finalUrl: String = url, region: String? = null, resumeVoiceSdkId: String? = null) {}
     fun socketClosed(code: Int?, reason: String?, failed: Boolean, byClient: Boolean = false, willReconnect: Boolean? = null,
         wasClean: Boolean? = null, bufferedBytes: Long? = null) {}

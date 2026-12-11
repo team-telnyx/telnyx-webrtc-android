@@ -169,7 +169,12 @@ class TxSocket(
 
         // t027: region and resume voice_sdk_id describe the connection target the SDK
         // is about to open (already applied region prefix / push recovery id).
-        listener.callReportV2?.socketStarting(requestUrl.toString(),
+        // V2 parity (#5): url is the configured ws/wss target without the query and
+        // final_url is the same target including the query; OkHttp rewrites ws(s) to
+        // http(s) on the wire, so the telemetry keeps the configured scheme.
+        val configuredUrl = websocketUrl(requestUrl, withQuery = false)
+        val configuredFinalUrl = websocketUrl(requestUrl, withQuery = true)
+        listener.callReportV2?.socketStarting(configuredUrl, configuredFinalUrl,
             region = listener.v2RegionHint,
             resumeVoiceSdkId = listener.v2ResumeVoiceSdkId())
 
@@ -203,8 +208,7 @@ class TxSocket(
                         this@TxSocket.javaClass.simpleName)
                     )
                     // t027: the final URL is the one OkHttp actually opened (response request URL).
-                    listener.callReportV2?.socketOpened(requestUrl.toString(),
-                        finalUrl = response.request.url.toString(),
+                    listener.callReportV2?.socketOpened(configuredUrl, configuredFinalUrl,
                         region = listener.v2RegionHint,
                         resumeVoiceSdkId = listener.v2ResumeVoiceSdkId())
                     isConnected = true
@@ -742,4 +746,25 @@ class TxSocket(
         private const val EXPECTED_PING_INTERVAL_MS_VALUE = 30000L
         private const val PING_TOLERANCE_MS_VALUE = 500L
     }
+}
+
+/**
+ * V2 telemetry parity (#5): the configured ws/wss URL as the SDK built it — scheme ws/wss
+ * (OkHttp rewrites ws to http(s) on the wire), host, path — with the query only when asked.
+ * JS keeps `url = protocol//host+path` and `finalUrl` = the opened URL with the query.
+ */
+private const val WEBSOCKET_SECURE_PORT = 443
+private const val WEBSOCKET_INSECURE_PORT = 80
+
+internal fun websocketUrl(url: HttpUrl, withQuery: Boolean): String {
+    val scheme = when (url.scheme.lowercase(Locale.US)) {
+        "https", "wss" -> "wss"
+        else -> "ws"
+    }
+    val defaultPort = (scheme == "wss" && url.port == WEBSOCKET_SECURE_PORT) ||
+        (scheme == "ws" && url.port == WEBSOCKET_INSECURE_PORT)
+    val authority = url.host + if (defaultPort) "" else ":${url.port}"
+    val path = if (url.encodedPath == "/") "" else url.encodedPath
+    val query = if (withQuery) url.encodedQuery?.takeIf { it.isNotEmpty() }?.let { "?$it" }.orEmpty() else ""
+    return "$scheme://$authority$path$query"
 }
