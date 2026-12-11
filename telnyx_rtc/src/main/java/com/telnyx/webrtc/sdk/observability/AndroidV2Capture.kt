@@ -1504,8 +1504,18 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
     fun AndroidV2Capture.logImpl(level: String, message: String) {
             val timestamp = clock.wallTimestamp()
             if (message.toByteArray(Charsets.UTF_8).size > MAX_SIGNALING_BYTES) { dropped.incrementAndGet(); return }
-            val parsed = LogEntryLevel.values().firstOrNull { it.name.equals(level, ignoreCase = true) } ?: return
+            val parsed = mapLogEntryLevel(level) ?: return
             submit { runtime.observe(EventPayload.Logs(LogEntry(parsed, V2LogCategories.categorize(parsed, message), message)), timestamp) }
+    }
+
+    /** JS logs.level vocabulary is debug/info/warn/error; Android trace/VERBOSE maps to debug (#12). */
+    private fun mapLogEntryLevel(level: String): LogEntryLevel? = when (level.uppercase(Locale.ROOT)) {
+        "TRACE", "VERBOSE" -> LogEntryLevel.DEBUG
+        "DEBUG" -> LogEntryLevel.DEBUG
+        "INFO" -> LogEntryLevel.INFO
+        "WARN", "WARNING" -> LogEntryLevel.WARN
+        "ERROR" -> LogEntryLevel.ERROR
+        else -> null
     }
 
     fun AndroidV2Capture.rpcFailedImpl(id: String?, code: Int?, message: String, willRetry: Boolean) {

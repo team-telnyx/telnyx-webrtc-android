@@ -117,6 +117,23 @@ class AndroidV2CaptureSessionFanoutTest {
         } finally { capture.shutdown() }
     }
 
+    @Test fun `log levels stay within the JS vocabulary and trace maps to debug`() = runBlocking {
+        val client = client("log-levels"); val capture = AndroidV2Capture(client)
+        try {
+            val sink = client.callReportV2!!
+            sink.log("trace", "verbose sdk line")
+            sink.log("TRACE", "upper verbose line")
+            sink.log("info", "info line")
+            sink.log("warn", "warn line")
+            sink.log("error", "error line")
+            sink.log("debug", "debug line")
+            val levels = params(capture.capturedFrames())
+                .filter { it["name"]!!.jsonPrimitive.content == "logs" }
+                .map { it.payload()["level"]!!.jsonPrimitive.content }
+            assertEquals(listOf("debug", "debug", "info", "warn", "error", "debug"), levels)
+        } finally { capture.shutdown() }
+    }
+
     @Test fun `login failure reports attempt and duration`() = runBlocking {
         val clock = SteppingClock(5_000)
         val client = client("login-failed"); val capture = AndroidV2Capture(client, clock = clock)
