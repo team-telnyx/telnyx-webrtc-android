@@ -1778,6 +1778,9 @@ class TelnyxClient private constructor(
     private var socketReconnection: TxSocket? = null
 
     internal var isNetworkCallbackRegistered = false
+    /** #4: the last observed validated-network fact, to debounce duplicate online callbacks. */
+    @Volatile
+    internal var lastObservedNetworkOnline: Boolean? = null
     internal fun observeV2Network() {
         runCatching {
             val manager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
@@ -1792,8 +1795,9 @@ class TelnyxClient private constructor(
                 caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET) -> "ETHERNET"
                 else -> "UNKNOWN"
             }
-            callReportV2?.network(type, caps?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true,
-                caps?.linkDownstreamBandwidthKbps)
+            val online = caps?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+            lastObservedNetworkOnline = online
+            callReportV2?.network(type, online, caps?.linkDownstreamBandwidthKbps)
         }
     }
     private val networkCallback = object : ConnectivityHelper.NetworkCallback() {
@@ -1802,7 +1806,9 @@ class TelnyxClient private constructor(
             super.onCapabilitiesChanged(network, capabilities)
         }
         override fun onNetworkAvailable() {
-            observeV2Network()
+            val debounced = shouldDebounceOnlineCallback()
+            if (!debounced) observeV2Network()
+            if (debounced) return
             if (isDeclinePushConnection) {
                 return
             }
@@ -1815,7 +1821,7 @@ class TelnyxClient private constructor(
             )
             // User has been logged in
             resetGatewayCounters()
-            if (reconnecting && (credentialSessionConfig != null || tokenSessionConfig != null)) {
+            if (shouldLaunchReconnectOnOnline()) {
                 launchReconnectJob()
             }
         }
@@ -1839,6 +1845,7 @@ class TelnyxClient private constructor(
                 if (!ConnectivityHelper.isNetworkEnabled(context)) {
                     // The lost-network callback can still see the old active network; once the
                     // drop is confirmed the report records the offline transition explicitly.
+                    lastObservedNetworkOnline = false
                     callReportV2?.network("NONE", false)
                     getActiveCalls().forEach { (_, call) ->
                         call.updateCallState(CallState.DROPPED(CallNetworkChangeReason.NETWORK_LOST))
@@ -1855,6 +1862,16 @@ class TelnyxClient private constructor(
             }, RECONNECT_DELAY)
         }
     }
+
+    /** #4: a duplicate online callback while a connect attempt is in flight must neither re-emit
+     * the transition nor restart the connect; an open (stale) socket never blocks recovery. */
+    private fun shouldDebounceOnlineCallback(): Boolean =
+        lastObservedNetworkOnline == true && socket.isConnectAttemptInFlight
+
+    /** #4: an online callback restarts the connect only when reconnecting, configured, and no
+     * connect attempt is in flight (an already open socket keeps the recovery path open). */
+    internal fun shouldLaunchReconnectOnOnline(): Boolean =
+        reconnecting && (credentialSessionConfig != null || tokenSessionConfig != null) && !socket.isConnectAttemptInFlight
 
     private fun notifyCallPeersOfNetworkPathChange() {
         calls.values

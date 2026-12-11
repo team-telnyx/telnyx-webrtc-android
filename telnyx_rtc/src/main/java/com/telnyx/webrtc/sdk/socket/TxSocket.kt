@@ -55,6 +55,19 @@ class TxSocket(
     internal var isPing = false
     @Volatile
     private var isDestroyed = false
+    // #4: whether this socket generation reached onOpen — an aborted connect attempt is
+    // not a close, so its teardown must not report socket_closed.
+    @Volatile
+    internal var socketGenerationOpened = false
+    // #4: true while a connect attempt is in flight — an online callback that arrives
+    // during the attempt must not restart the connection.
+    @Volatile
+    internal var connectAttemptStarted = false
+
+    /** True while a connect attempt is in flight — an online callback during the attempt must not
+     * restart it. A stale socket that still reports connected must never block reconnect recovery. */
+    internal val isConnectAttemptInFlight: Boolean
+        get() = !isDestroyed && connectAttemptStarted && !socketGenerationOpened
 
     private lateinit var client: OkHttpClient
     private lateinit var webSocket: WebSocket
@@ -100,6 +113,8 @@ class TxSocket(
         onConnected:(Boolean) -> Unit = {}
     ): Job {
         isDestroyed = false
+        socketGenerationOpened = false
+        connectAttemptStarted = false
         return launch(Dispatchers.IO) {
         try {
         reportingClient = listener
@@ -186,6 +201,7 @@ class TxSocket(
 
         if (shouldIgnoreSocketCallback(isCurrentConnection)) return@launch
 
+        connectAttemptStarted = true
         val createdWebSocket = client.newWebSocket(
             request,
             object : WebSocketListener() {
@@ -207,6 +223,8 @@ class TxSocket(
                         message = v2Logger.formatMessage("[%s] Connection established :: $host_address",
                         this@TxSocket.javaClass.simpleName)
                     )
+                    socketGenerationOpened = true
+                    connectAttemptStarted = false
                     // t027: the final URL is the one OkHttp actually opened (response request URL).
                     // V2 parity (#6): the negotiated subprotocol and extensions ride on
                     // socket_connected.extra, "" when the server sent none.
@@ -438,6 +456,7 @@ class TxSocket(
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                     if (shouldIgnoreSocketCallback(isCurrentConnection)) return
 
+                connectAttemptStarted = false
                 gatewayChecks.socketLost(false)
                 // t027: will_reconnect reports only what the SDK knows. A reconnect
                 // cycle in flight implies another attempt; otherwise the reconnect
@@ -456,6 +475,7 @@ class TxSocket(
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     if (shouldIgnoreSocketCallback(isCurrentConnection)) return
+                    connectAttemptStarted = false
                     val willRetry = listener.socketFailureWillRetry()
                     listener.callReportV2?.socketFailed(t.javaClass.simpleName, willRetry)
                     gatewayChecks.socketLost(willRetry)
@@ -620,11 +640,15 @@ class TxSocket(
      */
     internal fun destroy() {
         gatewayChecks.socketLost(false)
-        // t027: a client-initiated close is a decided outcome — no reconnect is
-        // scheduled by this close unless a reconnect cycle is already in flight.
-        reportingClient?.callReportV2?.socketClosed(WEBSOCKET_NORMAL_CLOSURE, "client_disconnect", failed = false, byClient = true,
-            willReconnect = reportingClient?.v2ReconnectingNow() == true,
-            bufferedBytes = if (this::webSocket.isInitialized) runCatching { webSocket.queueSize() }.getOrNull() else null)
+        // V2 parity (#4): an aborted connect attempt is not a close — only a socket that
+        // reached onOpen reports socket_closed.
+        if (socketGenerationOpened) {
+            // t027: a client-initiated close is a decided outcome — no reconnect is
+            // scheduled by this close unless a reconnect cycle is already in flight.
+            reportingClient?.callReportV2?.socketClosed(WEBSOCKET_NORMAL_CLOSURE, "client_disconnect", failed = false, byClient = true,
+                willReconnect = reportingClient?.v2ReconnectingNow() == true,
+                bufferedBytes = if (this::webSocket.isInitialized) runCatching { webSocket.queueSize() }.getOrNull() else null)
+        }
         isDestroyed = true
         isConnected = false
         isLoggedIn = false
