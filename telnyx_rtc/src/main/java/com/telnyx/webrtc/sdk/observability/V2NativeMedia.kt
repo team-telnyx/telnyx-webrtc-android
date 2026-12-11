@@ -174,12 +174,17 @@ internal object V2NativeMedia {
      * certificate was verified against the remote SDP fingerprint, so its algorithm is the remote certificate's.
      * Measured stats always win; nothing is added before DTLS connects.
      */
-    fun withRemoteCertificateFallback(media: CallMediaChangedPayload, sdpAlgorithm: String?): CallMediaChangedPayload {
-        if (sdpAlgorithm == null || media.dtls_state != CallMediaChangedPayloadDtlsState.CONNECTED) return media
-        if (media.extra?.get(REMOTE_CERTIFICATE_ALGORITHM) != null) return media
-        return media.copy(extra = JsonObject((media.extra ?: JsonObject(emptyMap())) +
-            (REMOTE_CERTIFICATE_ALGORITHM to JsonPrimitive(sdpAlgorithm))))
-    }
+    fun withRemoteCertificateFallback(media: CallMediaChangedPayload, sdpAlgorithm: String?): CallMediaChangedPayload =
+        sdpAlgorithm
+            ?.takeIf {
+                media.dtls_state == CallMediaChangedPayloadDtlsState.CONNECTED &&
+                    media.extra?.get(REMOTE_CERTIFICATE_ALGORITHM) == null
+            }
+            ?.let { algorithm ->
+                media.copy(extra = JsonObject((media.extra ?: JsonObject(emptyMap())) +
+                    (REMOTE_CERTIFICATE_ALGORITHM to JsonPrimitive(algorithm))))
+            }
+            ?: media
 
     private fun selectedTransport(rows: Map<String, RTCStats>): RTCStats? =
         rows.values.firstOrNull { it.type == "transport" && it.members["selectedCandidatePairId"] != null }

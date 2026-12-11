@@ -21,11 +21,15 @@ internal object V2AudioInputFormat {
 
     fun sampleRateHz(audioManager: AudioManager?, emulator: Boolean = runCatching {
         WebRtcAudioUtils.runningOnEmulator()
-    }.getOrDefault(false)): Int? {
-        if (emulator) return EMULATOR_SAMPLE_RATE_HZ
-        val manager = audioManager ?: return null
-        val property = runCatching { manager.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE) }
-            .getOrElse { return null }
-        return property?.toIntOrNull()?.takeIf { it > 0 } ?: DEFAULT_SAMPLE_RATE_HZ
+    }.getOrDefault(false)): Int? = when {
+        emulator -> EMULATOR_SAMPLE_RATE_HZ
+        audioManager == null -> null
+        else -> outputSampleRateHz(audioManager)
     }
+
+    /** OUTPUT_SAMPLE_RATE when it parses to a positive rate, else 16 kHz; null when the AudioManager read throws. */
+    private fun outputSampleRateHz(manager: AudioManager): Int? =
+        runCatching { manager.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE) }
+            .map { property -> property?.toIntOrNull()?.takeIf { it > 0 } ?: DEFAULT_SAMPLE_RATE_HZ }
+            .getOrNull()
 }
