@@ -179,20 +179,45 @@ internal class Peer(
         private const val PROTOCOL_INDEX = 2
         private const val UNKNOWN_VALUE = "unknown"
 
+        // V2 parity (#10): a srflx or relay candidate proves ICE gathering produced a
+        // usable route, so the gathering safety watchdog is cleared there.
+        private const val SRFLX_CANDIDATE_TYPE = "srflx"
+        private const val RELAY_CANDIDATE_TYPE = "relay"
+
         /** Mirrors iOS candidate-path selection for the VPN relay fallback. */
         internal fun selectedCandidateUsesDirectVpn(
             statistics: Map<String, Map<String, Any?>>,
         ): Boolean {
             val transport = statistics.values.firstOrNull { it["type"] == "transport" }
-            val candidatePair = (transport?.get("selectedCandidatePairId") as? String)
-                ?.let(statistics::get)
-            val localCandidate = (candidatePair?.get("localCandidateId") as? String)
-                ?.let(statistics::get)
+            val candidatePair = (transport?.get("selectedCandidatePairId"))?.let(statistics::get)
+            val localCandidate = (candidatePair?.get("localCandidateId"))?.let(statistics::get)
             val networkType = localCandidate?.get("networkType") as? String
             val candidateType = localCandidate?.get("candidateType") as? String
 
             return networkType?.equals("vpn", ignoreCase = true) == true &&
                 candidateType?.equals("relay", ignoreCase = true) == false
+        }
+
+        /** The candidate's typ (host/srflx/prflx/relay) from its SDP, lowercased; null when absent. */
+        internal fun candidateTypeFromSdp(sdp: String?): String? =
+            sdp?.substringAfter(TYP_PREFIX, "")?.substringBefore(' ')?.takeIf { it.isNotEmpty() }?.lowercase(Locale.US)
+
+        /** A srflx or relay candidate proves the gathering produced a usable route (#10). */
+        internal fun isUsableIceCandidateSdp(sdp: String?): Boolean =
+            candidateTypeFromSdp(sdp) == SRFLX_CANDIDATE_TYPE || candidateTypeFromSdp(sdp) == RELAY_CANDIDATE_TYPE
+
+        /**
+         * Pure decision for the ICE gathering safety watchdog (#10, unit-tested):
+         * [TelnyxWarningCode.ICE_GATHERING_EMPTY] when no candidate was gathered at all
+         * within the window; [TelnyxWarningCode.ICE_GATHERING_TIMEOUT] when candidates
+         * were gathered but none was a srflx/relay (host-only); null when a srflx/relay
+         * candidate made gathering usable — the timer is cleared there and never fires.
+         */
+        internal fun iceGatheringSafetyWarning(gatheredCandidatesCount: Int, gatheredUsableCandidate: Boolean):
+            TelnyxWarningCode? = when {
+            gatheredUsableCandidate -> null
+            gatheredCandidatesCount == 0 -> TelnyxWarningCode.ICE_GATHERING_EMPTY
+            else -> TelnyxWarningCode.ICE_GATHERING_TIMEOUT
         }
 
         /**
@@ -436,8 +461,12 @@ internal class Peer(
     // ICE gathering safety timeout (mirrors JS Peer.ICE_GATHERING_SAFETY_TIMEOUT_MS):
     // if gathering has not completed within the window, warn ICE_GATHERING_TIMEOUT,
     // or ICE_GATHERING_EMPTY when no candidates were gathered at all (VSDK-393).
+    // Android gathers continually (GATHER_CONTINUALLY), so the state never reaches
+    // COMPLETE in time (#10): the first srflx or relay candidate instead proves the
+    // gathering produced a usable route and clears the timer there.
     private var iceGatheringSafetyTimer: Timer? = null
     private var gatheredCandidatesCount = 0
+    private var gatheredUsableCandidate = false
     // t027: monotonic anchor for the measured elapsed reported with gathering warnings.
     private var iceGatheringSafetyArmedElapsedMs: Long? = null
 
@@ -712,10 +741,11 @@ internal class Peer(
             p0?.let { recordIceDiagnostic(event = "ice_gathering_state", fields = mapOf("state" to it.name)) }
 
             // ICE gathering safety timeout (JS parity, VSDK-393): reset the candidate
-            // counter when gathering starts and arm a 15s watchdog; clear it on complete.
+            // counters when gathering starts and arm a 15s watchdog; clear it on complete.
             when (p0) {
                 PeerConnection.IceGatheringState.GATHERING -> {
                     gatheredCandidatesCount = 0
+                    gatheredUsableCandidate = false
                     startIceGatheringSafetyTimeout()
                 }
                 PeerConnection.IceGatheringState.COMPLETE -> clearIceGatheringSafetyTimeout()
@@ -759,6 +789,13 @@ internal class Peer(
             // Count gathered candidates for the gathering safety watchdog (JS parity)
             if (candidate != null) {
                 gatheredCandidatesCount++
+                // Android gathers continually, so iceGatheringState never reaches COMPLETE
+                // in time (#10): the first srflx or relay candidate proves the gathering
+                // produced a usable route and clears the watchdog there.
+                if (Peer.isUsableIceCandidateSdp(candidate.sdp)) {
+                    gatheredUsableCandidate = true
+                    clearIceGatheringSafetyTimeout()
+                }
                 v2CaptureToken?.let { client.callReportV2?.candidate(it, candidate.sdp, remote = false,
                     ufrag = peerConnection?.localDescription?.description?.lineSequence()?.firstOrNull { line -> line.startsWith("a=ice-ufrag:") }?.removePrefix("a=ice-ufrag:")?.trim(),
                     // JS uses trickle || !peer.iceDone: this is eligibility, not write acceptance.
@@ -2318,7 +2355,9 @@ internal class Peer(
      * Fires a structured warning when gathering does not complete within
      * [ICE_GATHERING_SAFETY_TIMEOUT_MS]: [TelnyxWarningCode.ICE_GATHERING_EMPTY]
      * when no candidates were gathered at all, otherwise
-     * [TelnyxWarningCode.ICE_GATHERING_TIMEOUT].
+     * [TelnyxWarningCode.ICE_GATHERING_TIMEOUT] when every candidate was host-only
+     * (no srflx/relay — #10). A peer that gathered a srflx or relay candidate in
+     * time cleared the timer on that candidate and never fires here.
      */
     private fun startIceGatheringSafetyTimeout() {
         clearIceGatheringSafetyTimeout()
@@ -2327,25 +2366,29 @@ internal class Peer(
         iceGatheringSafetyTimer = Timer().apply {
             schedule(object : TimerTask() {
                 override fun run() {
-                    if (isDisposed.get()) return
+                    if (isDisposed.get() || gatheredUsableCandidate) return
                     val elapsedMs = iceGatheringSafetyArmedElapsedMs
                         ?.let { (android.os.SystemClock.elapsedRealtime() - it).toDouble() }
-                    if (gatheredCandidatesCount == 0) {
-                        Logger.w(
-                            tag = ICE_DIAG_TAG,
-                            message = "ICE gathering produced no candidates within timeout",
-                        )
-                        emitCallWarning(TelnyxWarningCode.ICE_GATHERING_EMPTY.code,
-                            metric = "ice_gathering_ms", value = elapsedMs,
-                            threshold = ICE_GATHERING_SAFETY_TIMEOUT_MS.toDouble())
-                    } else {
-                        Logger.w(
-                            tag = ICE_DIAG_TAG,
-                            message = "ICE gathering did not complete within timeout",
-                        )
-                        emitCallWarning(TelnyxWarningCode.ICE_GATHERING_TIMEOUT.code,
-                            metric = "ice_gathering_ms", value = elapsedMs,
-                            threshold = ICE_GATHERING_SAFETY_TIMEOUT_MS.toDouble())
+                    when (Peer.iceGatheringSafetyWarning(gatheredCandidatesCount, gatheredUsableCandidate)) {
+                        TelnyxWarningCode.ICE_GATHERING_EMPTY -> {
+                            Logger.w(
+                                tag = ICE_DIAG_TAG,
+                                message = "ICE gathering produced no candidates within timeout",
+                            )
+                            emitCallWarning(TelnyxWarningCode.ICE_GATHERING_EMPTY.code,
+                                metric = "ice_gathering_ms", value = elapsedMs,
+                                threshold = ICE_GATHERING_SAFETY_TIMEOUT_MS.toDouble())
+                        }
+                        TelnyxWarningCode.ICE_GATHERING_TIMEOUT -> {
+                            Logger.w(
+                                tag = ICE_DIAG_TAG,
+                                message = "ICE gathering produced no srflx or relay candidate within timeout",
+                            )
+                            emitCallWarning(TelnyxWarningCode.ICE_GATHERING_TIMEOUT.code,
+                                metric = "ice_gathering_ms", value = elapsedMs,
+                                threshold = ICE_GATHERING_SAFETY_TIMEOUT_MS.toDouble())
+                        }
+                        else -> Unit
                     }
                 }
             }, ICE_GATHERING_SAFETY_TIMEOUT_MS)
@@ -2567,6 +2610,7 @@ internal class Peer(
         cancelFirstCandidateAwaiter()
         stopNegotiationTimer()
         stopEndOfCandidatesTimer()
+        clearIceGatheringSafetyTimeout()
         // Clear queued candidates and reset flags
         candidateLock.lock()
         try {
