@@ -208,9 +208,13 @@ class TxSocket(
                         this@TxSocket.javaClass.simpleName)
                     )
                     // t027: the final URL is the one OkHttp actually opened (response request URL).
+                    // V2 parity (#6): the negotiated subprotocol and extensions ride on
+                    // socket_connected.extra, "" when the server sent none.
                     listener.callReportV2?.socketOpened(configuredUrl, configuredFinalUrl,
                         region = listener.v2RegionHint,
-                        resumeVoiceSdkId = listener.v2ResumeVoiceSdkId())
+                        resumeVoiceSdkId = listener.v2ResumeVoiceSdkId(),
+                        protocol = response.header("Sec-WebSocket-Protocol").orEmpty(),
+                        extensions = response.header("Sec-WebSocket-Extensions").orEmpty())
                     isConnected = true
                     onConnected(true)
                     listener.onConnectionEstablished()

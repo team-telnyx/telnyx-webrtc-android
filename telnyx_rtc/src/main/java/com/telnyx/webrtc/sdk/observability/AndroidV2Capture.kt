@@ -1381,7 +1381,8 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             }
     }
 
-    fun AndroidV2Capture.socketOpenedImpl(url: String, finalUrl: String, region: String?, resumeVoiceSdkId: String?) {
+    fun AndroidV2Capture.socketOpenedImpl(url: String, finalUrl: String, region: String?, resumeVoiceSdkId: String?,
+            protocol: String, extensions: String) {
             val timestamp = clock.wallTimestamp(); val observedAt = clock.monotonicMs()
             submit {
                 openedAt = observedAt; connectedOnce = true; socketClosed = false; attemptOpened = true
@@ -1394,7 +1395,12 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                     use_canary_server = false,
                     skip_last_voice_sdk_id = false, skip_trailing = false,
                     connect_duration_ms = (observedAt - (socketAt ?: observedAt)).toDouble(),
-                    extra = buildJsonObject { put("attempt", socketAttempts) })), timestamp)
+                    // JS parity (#6): ws.protocol / ws.extensions are "" when the server sent none.
+                    extra = buildJsonObject {
+                        put("attempt", socketAttempts)
+                        put("protocol", protocol)
+                        put("extensions", extensions)
+                    })), timestamp)
             }
     }
 
@@ -2091,7 +2097,8 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
 
         override fun socketStarting(url: String, finalUrl: String, region: String?, resumeVoiceSdkId: String?) = with(SessionIngressOps) { socketStartingImpl(url, finalUrl, region, resumeVoiceSdkId) }
 
-        override fun socketOpened(url: String, finalUrl: String, region: String?, resumeVoiceSdkId: String?) = with(SessionIngressOps) { socketOpenedImpl(url, finalUrl, region, resumeVoiceSdkId) }
+        override fun socketOpened(url: String, finalUrl: String, region: String?, resumeVoiceSdkId: String?,
+            protocol: String, extensions: String) = with(SessionIngressOps) { socketOpenedImpl(url, finalUrl, region, resumeVoiceSdkId, protocol, extensions) }
 
         override fun socketClosed(code: Int?, reason: String?, failed: Boolean, byClient: Boolean, willReconnect: Boolean?,
             wasClean: Boolean?, bufferedBytes: Long?) = with(SessionIngressOps) { socketClosedImpl(code, reason, failed, byClient, willReconnect, wasClean, bufferedBytes) }
