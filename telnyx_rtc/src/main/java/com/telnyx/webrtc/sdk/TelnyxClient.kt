@@ -8,6 +8,7 @@ import android.content.Context
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -361,6 +362,11 @@ class TelnyxClient private constructor(
     private var useTrickleIce: Boolean = false
     @Volatile
     private var reconnecting = false
+    // V2 parity (JS single reattach): the network the socket recovered on. A loss reported
+    // for a different network while this one still hosts a connected socket is a stale callback
+    // (registerNetworkCallback reports every network) and must not re-enter recovery.
+    @Volatile
+    internal var socketNetwork: Network? = null
     // Signaling call IDs whose recovery reattach must rebuild the peer with
     // relay-only ICE (a failed direct VPN path). Kept per call so another
     // call's attach can never consume the override.
@@ -1838,6 +1844,20 @@ class TelnyxClient private constructor(
             }
         }
 
+        override fun onNetworkLost(network: Network) {
+            if (isStaleNetworkLoss(network)) {
+                observeV2Network()
+                v2Logger.d(
+                    message = v2Logger.formatMessage(
+                        "[%s] :: ignoring network loss for a non-socket network: socket already recovered",
+                        this@TelnyxClient.javaClass.simpleName
+                    )
+                )
+                return
+            }
+            onNetworkUnavailable()
+        }
+
         override fun onNetworkUnavailable() {
             observeV2Network()
             if (isDeclinePushConnection) {
@@ -1888,6 +1908,25 @@ class TelnyxClient private constructor(
      * connect attempt is in flight (an already open socket keeps the recovery path open). */
     internal fun shouldLaunchReconnectOnOnline(): Boolean =
         reconnecting && (credentialSessionConfig != null || tokenSessionConfig != null) && !socket.isConnectAttemptInFlight
+
+    /**
+     * V2 parity (JS single reattach): true when a network-loss callback is stale — it reports
+     * a network other than the one the recovered socket uses, that socket network is still
+     * validated, and the socket is open, logged in, and not connecting. The recovery already
+     * happened on that network, so a second reattach must not be triggered.
+     */
+    internal fun isStaleNetworkLoss(network: Network?): Boolean {
+        val known = socketNetwork
+        val caps = (context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)
+            ?.getNetworkCapabilities(known)
+        val validated = caps?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+        return when {
+            known == null -> false
+            network == known -> false
+            !validated -> false
+            else -> !socket.isConnectAttemptInFlight && socket.isConnected
+        }
+    }
 
     private fun notifyCallPeersOfNetworkPathChange() {
         calls.values
@@ -4138,6 +4177,12 @@ class TelnyxClient private constructor(
             )
         )
         sessid = receivedLoginSessionId
+        // V2 parity (JS single reattach): remember the network the socket is usable on, so a later loss of a
+        // different network can be told apart from a loss of this one. Best effort: a missing or failing
+        // ConnectivityManager leaves it null, which keeps today's reconnect path.
+        socketNetwork = runCatching {
+            (context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)?.activeNetwork
+        }.getOrNull()
         // JS parity (VSDK-393): re-check token expiry after every successful
         // login — a refreshed token re-arms the TOKEN_EXPIRING_SOON timer.
         checkTokenExpiry()
@@ -5620,7 +5665,9 @@ class TelnyxClient private constructor(
         invalidateGatewayResponseTimer()
         resetGatewayCounters()
         unregisterNetworkCallback()
-        
+        // V2 parity (JS single reattach): the socket is gone, so no network can be its recovery network.
+        socketNetwork = null
+
         // Reset reconnection state
         reconnecting = false
         forceRelayRecoveredCallIds.clear()

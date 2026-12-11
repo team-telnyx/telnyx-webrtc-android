@@ -15,6 +15,7 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -38,6 +39,11 @@ class TelnyxClientNetworkDebounceTest : BaseTest() {
 
     private fun inFlightSocket(inFlight: Boolean): TxSocket =
         mockk<TxSocket>(relaxed = true) { every { isConnectAttemptInFlight } returns inFlight }
+
+    private fun connectedSocket(): TxSocket = mockk<TxSocket>(relaxed = true) {
+        every { isConnectAttemptInFlight } returns false
+        every { isConnected } returns true
+    }
 
     @Before
     fun setUp() {
@@ -101,4 +107,33 @@ class TelnyxClientNetworkDebounceTest : BaseTest() {
         client.socket = inFlightSocket(false)
         assertTrue(client.shouldLaunchReconnectOnOnline())
     }
+
+    /** V2 parity (JS single reattach): a duplicate network-unavailable for a network other
+     * than the one the recovered socket uses must not re-enter recovery. */
+    @Test fun `a network loss for another network after recovery is ignored`() {
+        val socket = connectedSocket()
+        client.socket = socket
+        client.socketNetwork = activeNetwork
+        callback().onLost(mockk())
+        assertFalse(client.v2ReconnectingNow())
+        assertNull(reconnectJob())
+        verify(exactly = 0) { socket.destroy() }
+        verify(exactly = 1) { capture.network(any(), any(), any()) }
+    }
+
+    @Test fun `a loss of the socket network itself still re-enters recovery`() {
+        client.socket = connectedSocket()
+        client.socketNetwork = activeNetwork
+        callback().onLost(activeNetwork)
+        assertTrue(client.v2ReconnectingNow())
+    }
+
+    @Test fun `a network loss without a socket network keeps today's path`() {
+        client.socket = connectedSocket()
+        callback().onLost(activeNetwork)
+        assertTrue(client.v2ReconnectingNow())
+    }
+
+    private fun reconnectJob(): Any? =
+        TelnyxClient::class.java.getDeclaredField("reconnectJob").apply { isAccessible = true }.get(client)
 }
