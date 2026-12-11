@@ -117,6 +117,118 @@ class AndroidV2CaptureTest {
             assertEquals("sdk:reconnection-timeout", ended["extra"]!!.jsonObject["hangup_initiator"]!!.jsonPrimitive.content)
         } finally { capture.shutdown() }
     }
+
+    /** #3: the drop keeps a live V2 leg active; the recovering transition happens at the attach. */
+    @Test fun `a live call stays active through the drop and recovers only at the reattach`() = runBlocking {
+        val client = client("drop-order"); val capture = AndroidV2Capture(client)
+        try {
+            val sink = client.callReportV2!!; val original = V2CaptureToken(); val reattached = V2CaptureToken()
+            sink.started(original, "drop-call", false, false, true, options)
+            sink.state(original, CallState.ACTIVE)
+            sink.state(original, CallState.DROPPED(com.telnyx.webrtc.sdk.model.CallNetworkChangeReason.NETWORK_LOST))
+            val afterDrop = params(capture.capturedFrames()).filter { it["name"]!!.jsonPrimitive.content == "call_state" }
+                .map { it["payload"]!!.jsonObject.let { p -> "${p["previous_state"]?.jsonPrimitive?.content}->${p["state"]!!.jsonPrimitive.content}" } }
+            assertEquals("the drop itself reports no call_state change", listOf("new->new", "new->active"), afterDrop)
+            sink.started(reattached, "drop-call", false, true, true, options)
+            val events = params(capture.capturedFrames())
+            val transitions = events.filter { it["name"]!!.jsonPrimitive.content == "call_state" }
+                .map { it["payload"]!!.jsonObject.let { p -> "${p["previous_state"]?.jsonPrimitive?.content}->${p["state"]!!.jsonPrimitive.content}" } }
+            assertEquals(listOf("new->new", "new->active", "active->recovering", "new->recovering"), transitions)
+            val names = events.map { it["name"]!!.jsonPrimitive.content }
+            val oldRecovering = events.withIndex().first { it.value["name"]!!.jsonPrimitive.content == "call_state" &&
+                it.value["payload"]!!.jsonObject["state"]!!.jsonPrimitive.content == "recovering" &&
+                it.value["payload"]!!.jsonObject["previous_state"]!!.jsonPrimitive.content == "active" }
+            val endIdx = names.indexOf("call_ended")
+            assertTrue("active->recovering precedes call_ended with no state change between",
+                oldRecovering.index < endIdx &&
+                    names.subList(oldRecovering.index + 1, endIdx).all { it == "call_timings" })
+            val ended = events.single { it["name"]!!.jsonPrimitive.content == "call_ended" }["payload"]!!.jsonObject
+            assertEquals("network_lost", ended["end_reason"]!!.jsonPrimitive.content)
+            assertEquals("NORMAL_CLEARING", ended["cause"]!!.jsonPrimitive.content)
+            assertEquals("sdk:attach-recovery", ended["extra"]!!.jsonObject["hangup_initiator"]!!.jsonPrimitive.content)
+        } finally { capture.shutdown() }
+    }
+
+    /** #3: the new leg queues its activation and reports it after client_ready/session_timings. */
+    @Test fun `the reattached leg activates only after its reconnect client_ready`() = runBlocking {
+        val client = client("reattach-order"); val capture = AndroidV2Capture(client)
+        try {
+            val sink = client.callReportV2!!; val original = V2CaptureToken(); val reattached = V2CaptureToken()
+            sink.started(original, "order-call", false, false, true, options)
+            sink.state(original, CallState.ACTIVE)
+            sink.state(original, CallState.DROPPED(com.telnyx.webrtc.sdk.model.CallNetworkChangeReason.NETWORK_LOST))
+            // Reconnect login: the attach lands after the login answer but before client_ready.
+            sink.authenticate("sip_credentials", "recover-user", null)
+            sink.signalingWriteStarted("""{"method":"telnyx_rtc.login","id":"login-r2"}""")
+            sink.signalingFrame("""{"id":"login-r2","result":{"message":"logged in","sessid":"s-2"}}""", false)
+            sink.started(reattached, "order-call", false, true, true, options)
+            sink.state(reattached, CallState.ACTIVE)
+            val beforeReady = params(capture.capturedFrames())
+            assertFalse(beforeReady.any { it["name"]!!.jsonPrimitive.content == "client_ready" })
+            assertEquals(listOf("new->recovering"),
+                beforeReady.filter { it["name"]!!.jsonPrimitive.content == "call_state" }
+                    .map { p -> "${p["payload"]!!.jsonObject["previous_state"]?.jsonPrimitive?.content}->${p["payload"]!!.jsonObject["state"]!!.jsonPrimitive.content}" }
+                    .takeLast(1))
+            sink.gatewayCheckStarted("gw-order-r2")
+            sink.ready()
+            val events = params(capture.capturedFrames())
+            val names = events.map { it["name"]!!.jsonPrimitive.content }
+            val lastCallStateIndex = names.lastIndexOf("call_state")
+            assertTrue("gateway check before client_ready",
+                names.indexOf("gateway_check_started") < names.indexOf("client_ready"))
+            assertTrue("client_ready before session_timings",
+                names.indexOf("client_ready") < names.indexOf("session_timings"))
+            assertTrue("session_timings before the queued activation",
+                names.indexOf("session_timings") < lastCallStateIndex)
+            val lastState = events[lastCallStateIndex]["payload"]!!.jsonObject
+            assertEquals("recovering", lastState["previous_state"]!!.jsonPrimitive.content)
+            assertEquals("active", lastState["state"]!!.jsonPrimitive.content)
+        } finally { capture.shutdown() }
+    }
+
+    /** #3: when the reconnect's client_ready already fired before the attach, the leg activates immediately. */
+    @Test fun `a client_ready before the reattach keeps the recovering leg immediate`() = runBlocking {
+        val client = client("reattach-immediate"); val capture = AndroidV2Capture(client)
+        try {
+            val sink = client.callReportV2!!; val original = V2CaptureToken(); val reattached = V2CaptureToken()
+            sink.started(original, "immediate-call", false, false, true, options)
+            sink.state(original, CallState.ACTIVE)
+            sink.state(original, CallState.DROPPED(com.telnyx.webrtc.sdk.model.CallNetworkChangeReason.NETWORK_LOST))
+            // The reconnect login and its client_ready land before the attach.
+            sink.authenticate("sip_credentials", "recover-user", null)
+            sink.signalingWriteStarted("""{"method":"telnyx_rtc.login","id":"login-r3"}""")
+            sink.signalingFrame("""{"id":"login-r3","result":{"message":"logged in","sessid":"s-3"}}""", false)
+            sink.ready()
+            sink.started(reattached, "immediate-call", false, true, true, options)
+            sink.state(reattached, CallState.ACTIVE)
+            val events = params(capture.capturedFrames())
+            val transitions = events.filter { it["name"]!!.jsonPrimitive.content == "call_state" }
+                .map { it["payload"]!!.jsonObject.let { p -> "${p["previous_state"]?.jsonPrimitive?.content}->${p["state"]!!.jsonPrimitive.content}" } }
+            assertEquals(listOf("new->new", "new->active", "active->recovering", "new->recovering", "recovering->active"), transitions)
+        } finally { capture.shutdown() }
+    }
+
+    /** #3: a terminal while still recovering after the drop ends network_lost from active. */
+    @Test fun `a call that becomes terminal while still recovering hangs up from active`() = runBlocking {
+        val client = client("terminal-recovering"); val capture = AndroidV2Capture(client)
+        try {
+            val sink = client.callReportV2!!; val token = V2CaptureToken()
+            sink.started(token, "terminal-call", false, false, true, options)
+            sink.state(token, CallState.ACTIVE)
+            sink.state(token, CallState.DROPPED(com.telnyx.webrtc.sdk.model.CallNetworkChangeReason.NETWORK_LOST))
+            sink.state(token, CallState.ERROR)
+            sink.peerClosing(token, null)
+            val events = params(capture.capturedFrames())
+            val transitions = events.filter { it["name"]!!.jsonPrimitive.content == "call_state" }
+                .map { it["payload"]!!.jsonObject.let { p -> "${p["previous_state"]?.jsonPrimitive?.content}->${p["state"]!!.jsonPrimitive.content}" } }
+            assertEquals(listOf("new->new", "new->active", "active->hangup", "hangup->destroy"), transitions)
+            val ended = events.single { it["name"]!!.jsonPrimitive.content == "call_ended" }["payload"]!!.jsonObject
+            assertEquals("network_lost", ended["end_reason"]!!.jsonPrimitive.content)
+            assertEquals("RECOVERY_ON_TIMER_EXPIRE", ended["cause"]!!.jsonPrimitive.content)
+            assertEquals(102.0, ended["cause_code"]!!.jsonPrimitive.double, 0.0)
+            assertEquals("sdk:reconnection-timeout", ended["extra"]!!.jsonObject["hangup_initiator"]!!.jsonPrimitive.content)
+        } finally { capture.shutdown() }
+    }
     @Test fun `media_permission is call scoped and carries the denial`() = runBlocking {
         val client = client("media-permission"); val capture = AndroidV2Capture(client)
         try {

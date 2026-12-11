@@ -168,6 +168,17 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         var lastRtcpRttMeasurements: Double? = null,
         // FIX4: the call was still recovering a network loss when it became terminal.
         var recoveryExhausted: Boolean = false,
+        // #3 (JS call_state parity): a drop while the call is live no longer moves the
+        // emitted V2 state out of active; recovery is only remembered here until the
+        // reattach reports the recovering transition.
+        var recoveringAfterDrop: Boolean = false,
+        // #3 (JS call_state parity): the reattached leg awaits its reconnect's client_ready
+        // before the recovering -> active transition; the ready attempt value when the leg
+        // was attached marks the baseline (a client_ready after that is the reconnect's).
+        var awaitedReadyBaseline: Double? = null,
+        // #3 (JS call_state parity): media/answer activated before the reconnect's
+        // client_ready; the recovering -> active transition is queued for that moment.
+        var pendingActiveAfterReady: Boolean = false,
         // E5 (JS sdk:media-error): the SDK ended this call because the microphone was denied.
         var mediaFailed: Boolean = false,
         // W37 (JS call_state.extra): the last observed peer states (JS readPeerStates) and when
@@ -292,6 +303,54 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
     }
     /** True while this capture is still the active reporting owner for its client. */
     private fun stillCurrentOwner(): Boolean = client.callReportV2 === sink
+    /**
+     * JS parity (#3): call_state recovering follows the JS reattach timing. The drop keeps a
+     * live leg active; the old leg goes recovering only at the recovery attach, and the
+     * reattached leg reports active only after its reconnect's client_ready.
+     */
+    private object CallRecoveryOps {
+        /** A call that ends while still recovering exhausted its recovery (network_lost). */
+        fun markRecoveryExhausted(call: Capture, terminalState: Boolean) {
+            val recovering = call.state == CallState.RECOVERING || call.recoveringAfterDrop
+            if (terminalState && call.terminal == null && recovering) call.recoveryExhausted = true
+        }
+
+        /** True when [mapped] must not be emitted now (absorbed drop or deferred activation). */
+        fun holdsRecoveryTransition(owner: AndroidV2Capture, call: Capture, mapped: CallState, state: NativeCallState): Boolean =
+            absorbsDrop(call, mapped, state) || defersActiveUntilReady(owner, call, mapped)
+
+        // The drop itself does not move a live V2 leg out of active.
+        private fun absorbsDrop(call: Capture, mapped: CallState, state: NativeCallState): Boolean {
+            val drop = state is NativeCallState.RECONNECTING || state is NativeCallState.DROPPED
+            val absorbed = drop && mapped == CallState.RECOVERING && call.state == CallState.ACTIVE
+            if (absorbed) call.recoveringAfterDrop = true
+            if (state is NativeCallState.ACTIVE) call.recoveringAfterDrop = false
+            return absorbed
+        }
+
+        // An activation before the reconnect's client_ready is queued for that moment.
+        private fun defersActiveUntilReady(owner: AndroidV2Capture, call: Capture, mapped: CallState): Boolean {
+            val baseline = call.awaitedReadyBaseline
+            if (mapped != CallState.ACTIVE || baseline == null) return false
+            val waiting = owner.readyAttempt == baseline
+            if (waiting) call.pendingActiveAfterReady = true else call.awaitedReadyBaseline = null
+            return waiting
+        }
+
+        /**
+         * The reattached segment starts in recovery, then goes active. The deferral only arms
+         * while the reconnect's login already succeeded and its client_ready is still pending;
+         * otherwise the transition is emitted on the first activation as before.
+         */
+        suspend fun startReattachedLeg(owner: AndroidV2Capture, capture: Capture, timestamp: String, began: Long) {
+            with(CallIngressOps) { owner.observeCallState(capture, CallState.RECOVERING, CallState.NEW, timestamp, began) }
+            capture.state = CallState.RECOVERING
+            capture.answered = true
+            val readyPending = owner.loginSucceededAt != null && owner.readyAttempt != owner.loginAttempts
+            capture.awaitedReadyBaseline = owner.readyAttempt.takeIf { readyPending }
+        }
+    }
+
     /** Call/media/push/stats ingress implementations, owned by the reporting sink. */
     private object CallIngressOps {
 
@@ -530,12 +589,7 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
                     observeCallState(capture, CallState.RINGING, CallState.NEW, timestamp, began)
                     capture.state = CallState.RINGING
                 }
-                if (recovered != null) {
-                    // JS parity: the reattached segment starts in recovery, then goes active.
-                    observeCallState(capture, CallState.RECOVERING, CallState.NEW, timestamp, began)
-                    capture.state = CallState.RECOVERING
-                    capture.answered = true
-                }
+                if (recovered != null) CallRecoveryOps.startReattachedLeg(this@startedImpl, capture, timestamp, began)
                 // JS: the output in use when the call starts, announced once with initial = true.
                 outputDevice?.let { device ->
                     runtime.observe(EventPayload.OutputDeviceChanged(DeviceChangedPayload(DeviceInfo(device.id, device.label),
@@ -585,11 +639,12 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
             val observedAt = clock.monotonicMs()
             submit {
                 val call = calls[token] ?: return@submit
-                if (isTerminalCallState(state) && call.terminal == null && call.state == CallState.RECOVERING) call.recoveryExhausted = true
+                CallRecoveryOps.markRecoveryExhausted(call, isTerminalCallState(state))
                 if (observeTerminalState(call, state, timestamp)) return@submit
                 // Terminal teardown may race a delayed nonterminal callback.
                 if (call.terminal != null) return@submit
                 val mapped = mapCallState(state, call.inbound) ?: return@submit
+                if (CallRecoveryOps.holdsRecoveryTransition(this@stateImpl, call, mapped, state)) return@submit
                 // JS: a late reply never moves an outbound call from trying back to requesting.
                 if (mapped == call.state || (mapped == CallState.REQUESTING && call.state == CallState.TRYING)) return@submit
                 observeCallState(call, mapped, call.state, timestamp, observedAt)
@@ -649,6 +704,19 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         if (call.answeredAt == null) call.answeredAt = observedAt
         call.timings.putIfAbsent("call_active_ms", (observedAt - call.began).toDouble())
         maybeEmitTimings(call, timestamp)
+    }
+
+    /**
+     * #3 (JS call_state parity): the queued recovering -> active transition of a reattached
+     * leg, emitted right after its reconnect's client_ready and session_timings.
+     */
+    suspend fun AndroidV2Capture.emitDeferredActive(call: Capture, observedAt: Long, timestamp: String) {
+        if (call.terminal != null) return
+        if (call.state != CallState.RECOVERING) return
+        call.awaitedReadyBaseline = null
+        observeCallState(call, CallState.ACTIVE, CallState.RECOVERING, timestamp, observedAt)
+        call.state = CallState.ACTIVE
+        callAnsweredNow(call, observedAt, timestamp)
     }
 
 
@@ -1623,6 +1691,12 @@ class AndroidV2Capture internal constructor(private val client: TelnyxClient,
         observeSessionTimings(observedAt, timestamp, readyElapsed())
         firstTimingsEmitted = true
         chainStartedAt = null
+        // JS parity (#3): the reattached leg's recovering -> active follows client_ready
+        // and session_timings; an earlier activation is flushed here.
+        calls.values.filter { call -> call.pendingActiveAfterReady }.forEach { call ->
+            call.pendingActiveAfterReady = false
+            with(CallIngressOps) { emitDeferredActive(call, observedAt, timestamp) }
+        }
     }
 
     private fun readyExtraFrom(params: JsonObject?): JsonObject? {
