@@ -560,6 +560,48 @@ class AndroidV2CaptureMediaTest {
                 "foundation" to "f2", "priority" to 41, "address" to "10.0.0.3", "port" to 2)))
         return mockk<RTCStatsReport>().also { every { it.statsMap } returns rows.associateBy { r -> r.id } }
     }
+    @Test fun `attach recovery call_ended carries the last observed counters peer snapshot and rtcp rtt`() = runBlocking {
+        val client = client("attach-recovery"); val capture = AndroidV2Capture(client)
+        try {
+            val sink = client.callReportV2!!
+            val token = V2CaptureToken()
+            sink.started(token, "call", false, false, true, options)
+            sink.peerState(token, "peer_connection_state", "CONNECTED")
+            sink.candidate(token, "candidate:1 1 udp 2122260223 192.168.1.2 54321 typ host generation 0",
+                remote = false, ufrag = "u1")
+            sink.candidate(token, "candidate:2 1 udp 1686052607 85.1.2.3 54321 typ srflx raddr 192.168.1.2 rport 54321 generation 0",
+                remote = false, ufrag = "u1")
+            sink.candidate(token, "candidate:3 1 udp 2122260223 10.0.0.9 40000 typ host generation 0", remote = true, ufrag = "r1")
+            sink.stats(token, rtcpReport())
+            sink.peerClosing(token, null)
+            sink.started(V2CaptureToken(), "call", true, true, true, options)
+            val ended = named(params(capture.capturedFrames()), "call_ended").single()["payload"]!!.jsonObject
+            val extra = ended["extra"]!!.jsonObject
+            assertEquals("sdk:attach-recovery", extra["hangup_initiator"]!!.jsonPrimitive.content)
+            assertEquals("last_observed_snapshot", extra["final_stats_source"]!!.jsonPrimitive.content)
+            assertEquals(false, extra["final_stats"]!!.jsonPrimitive.boolean)
+            assertEquals(0.0, extra["stats_failures"]!!.jsonPrimitive.double, 0.0)
+            assertEquals(2.0, extra["peer_connections"]!!.jsonPrimitive.double, 0.0)
+            assertEquals(1.0, extra["ice_restarts"]!!.jsonPrimitive.double, 0.0)
+            assertEquals(2.0, extra["local_candidates"]!!.jsonPrimitive.double, 0.0)
+            assertEquals(1.0, extra["remote_candidates"]!!.jsonPrimitive.double, 0.0)
+            assertEquals("connected", extra["peer"]!!.jsonObject["connection_state"]!!.jsonPrimitive.content)
+            assertEquals("network_lost", ended["end_reason"]!!.jsonPrimitive.content)
+            assertEquals("NORMAL_CLEARING", ended["cause"]!!.jsonPrimitive.content)
+            assertEquals(16.0, ended["cause_code"]!!.jsonPrimitive.double, 0.0)
+            assertEquals(50.0, ended["totals"]!!.jsonObject["rtcp_rtt_avg_ms"]!!.jsonPrimitive.double, 0.0)
+        } finally { capture.shutdown() }
+    }
+    private fun rtcpReport(totalSeconds: Double = 0.1, measurements: Double = 2.0): RTCStatsReport {
+        fun row(id: String, type: String, members: Map<String, Any?>): RTCStats = mockk<RTCStats>().also {
+            every { it.id } returns id; every { it.type } returns type; every { it.members } returns members
+        }
+        val rows = listOf(
+            row("rin", "remote-inbound-rtp", mapOf("kind" to "audio", "totalRoundTripTime" to totalSeconds,
+                "roundTripTimeMeasurements" to measurements, "roundTripTime" to totalSeconds)),
+            row("in", "inbound-rtp", mapOf("kind" to "audio", "packetsReceived" to 12.0)))
+        return mockk<RTCStatsReport>().also { every { it.statsMap } returns rows.associateBy { r -> r.id } }
+    }
     @Test fun `rtc endpoint parser reads url encoded values and tolerates malformed urls`() {
         assertEquals("10.0.0.5" to 5678.0, parseRtcEndpoint("https://h/?rtc_ip=10.0.0.5&rtc_port=5678"))
         assertEquals("a b" to null, parseRtcEndpoint("https://h/?rtc_ip=a%20b&rtc_port=x"))
