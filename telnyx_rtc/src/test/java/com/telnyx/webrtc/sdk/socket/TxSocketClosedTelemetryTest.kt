@@ -61,6 +61,28 @@ class TxSocketClosedTelemetryTest : BaseTest() {
         verify(exactly = 0) { capture.socketClosed(any(), any(), any(), any(), any(), any(), any()) }
     }
 
+    @Test fun `a server close frame reports the server code and reason`() {
+        val socket = TxSocket(host_address = "rtc.telnyx.com", port = 443)
+        reportingClientOf(socket)
+        every { client.v2ReconnectingNow() } returns false
+        socket.reportServerClose(client, 4014, "gateway_down", bufferedBytes = 0)
+        verify(exactly = 1) {
+            capture.socketClosed(4014, "gateway_down", failed = false, byClient = false,
+                willReconnect = null, wasClean = true, bufferedBytes = 0)
+        }
+    }
+
+    @Test fun `a server close frame without a reason reports a null reason`() {
+        val socket = TxSocket(host_address = "rtc.telnyx.com", port = 443)
+        reportingClientOf(socket)
+        every { client.v2ReconnectingNow() } returns true
+        socket.reportServerClose(client, 1001, "", bufferedBytes = null)
+        verify(exactly = 1) {
+            capture.socketClosed(1001, null, failed = false, byClient = false,
+                willReconnect = true, wasClean = true, bufferedBytes = null)
+        }
+    }
+
     @Test fun `destroy of an opened socket reports the client close`() {
         val socket = TxSocket(host_address = "rtc.telnyx.com", port = 443)
         reportingClientOf(socket)

@@ -117,6 +117,27 @@ class AndroidV2CaptureSessionFanoutTest {
         } finally { capture.shutdown() }
     }
 
+    @Test fun `a server close frame is the socket end and the teardown close is not a second one`() = runBlocking {
+        val clock = SteppingClock(1_000)
+        val client = client("server-close"); val capture = AndroidV2Capture(client, clock = clock)
+        try {
+            val sink = client.callReportV2!!
+            sink.socketStarting("wss://rtc.telnyx.com:14938")
+            sink.socketOpened("wss://rtc.telnyx.com:14938")
+            clock.nowMs = 2_340
+            // TxSocket.onClosing (PROD 4014 gateway_down), then onDisconnect -> destroy() client close.
+            sink.socketClosed(4014, "gateway_down", failed = false, willReconnect = true, wasClean = true, bufferedBytes = 0)
+            sink.socketClosed(1000, "client_disconnect", failed = false, byClient = true, willReconnect = true, bufferedBytes = 0)
+            val closed = params(capture.capturedFrames()).named("socket_closed").single().payload()
+            assertEquals(4014.0, closed["close_code"]!!.jsonPrimitive.double, 0.0)
+            assertEquals("gateway_down", closed["reason"]!!.jsonPrimitive.content)
+            assertEquals("server", closed["closed_by"]!!.jsonPrimitive.content)
+            assertEquals(1340.0, closed["open_duration_ms"]!!.jsonPrimitive.double, 0.0)
+            assertTrue(closed["will_reconnect"]!!.jsonPrimitive.boolean)
+            assertTrue(closed["extra"]!!.jsonObject["was_clean"]!!.jsonPrimitive.boolean)
+        } finally { capture.shutdown() }
+    }
+
     @Test fun `log levels stay within the JS vocabulary and trace maps to debug`() = runBlocking {
         val client = client("log-levels"); val capture = AndroidV2Capture(client)
         try {

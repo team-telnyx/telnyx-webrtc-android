@@ -451,6 +451,8 @@ class TxSocket(
 
                     super.onClosing(webSocket, code, reason)
                     v2Logger.i(tag = "TxSocket", message = "Socket is closing: $code :: $reason")
+                    reportServerClose(listener, code, reason,
+                        bufferedBytes = runCatching { webSocket.queueSize() }.getOrNull())
                     listener.onDisconnect()
                 }
 
@@ -634,6 +636,20 @@ class TxSocket(
             gatewayChecks.rejected(gatewayCheckId)
         }
         accepted
+    }
+
+    /**
+     * V2 parity (JS socketEnded on a server close frame, e.g. PROD 4014 "gateway_down"):
+     * the server's close frame is the socket's end. It is reported with the server's code and
+     * reason (closed_by server, was_clean true) before [TelnyxClient.onDisconnect] tears the
+     * socket down; the client_disconnect that teardown reports for the same socket is then a
+     * duplicate end and the capture keeps the first one. Without this, onClosed is never
+     * delivered (destroy() marks the socket destroyed first) and the close code/reason are lost.
+     */
+    internal fun reportServerClose(listener: TelnyxClient, code: Int, reason: String, bufferedBytes: Long?) {
+        listener.callReportV2?.socketClosed(code, reason.ifEmpty { null }, failed = false,
+            willReconnect = if (listener.v2ReconnectingNow()) true else null,
+            wasClean = true, bufferedBytes = bufferedBytes)
     }
 
     /**
