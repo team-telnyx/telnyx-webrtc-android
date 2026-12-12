@@ -136,6 +136,15 @@ object ConnectivityHelper {
          */
         abstract fun onNetworkUnavailable()
 
+        /**
+         * Called when a specific network is lost. Subclasses may inspect [network] (for example
+         * to ignore the loss of a network the socket is not using); the default treats every
+         * loss as an unavailable network.
+         */
+        open fun onNetworkLost(network: Network) {
+            onNetworkUnavailable()
+        }
+
         override fun onAvailable(network: Network) {
             onNetworkAvailable()
         }
@@ -145,7 +154,7 @@ object ConnectivityHelper {
         }
 
         override fun onLost(network: Network) {
-            onNetworkUnavailable()
+            onNetworkLost(network)
         }
     }
 }

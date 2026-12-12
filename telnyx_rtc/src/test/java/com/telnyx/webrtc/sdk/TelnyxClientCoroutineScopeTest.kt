@@ -41,9 +41,15 @@ class TelnyxClientCoroutineScopeTest {
             "TxSocket should own its connect coroutine scope."
         )
         assertTrue(
-            Regex("""\):\s*Job\s*\{\s*isDestroyed\s*=\s*false\s*return\s+launch\s*\(\s*Dispatchers\.IO\s*\)""")
+            Regex("""\):\s*Job\s*\{\s*isDestroyed\s*=\s*false(?:\s+\w+\s*=\s*false)*\s*return\s+launch\s*\(\s*Dispatchers\.IO\s*\)""")
                 .containsMatchIn(socketSource),
             "TxSocket connect should return the owned Dispatchers.IO launch job."
+        )
+
+        assertTrue(
+            Regex("""return\s+launch\s*\(\s*Dispatchers\.IO\s*\)\s*\{\s*(?:try\s*\{\s*)?reportingClient\s*=\s*listener""")
+                .containsMatchIn(socketSource),
+            "TxSocket connect must assign reportingClient first inside its owned coroutine."
         )
     }
 

@@ -8,6 +8,7 @@ import android.content.Context
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -24,7 +25,10 @@ import com.telnyx.webrtc.sdk.TelnyxClient.SpeakerMode.SPEAKER
 import com.telnyx.webrtc.sdk.TelnyxClient.SpeakerMode.UNASSIGNED
 import com.telnyx.webrtc.sdk.model.*
 import com.telnyx.webrtc.sdk.model.AudioConstraints
+import com.telnyx.webrtc.sdk.observability.CallReportV2NativePushObservation
+import com.telnyx.webrtc.sdk.observability.NATIVE_V2_TYPED_PUSH_SUPPORTED
 import com.telnyx.webrtc.sdk.peer.Peer
+import com.telnyx.webrtc.sdk.socket.OfflineReconnectScheduler
 import com.telnyx.webrtc.sdk.socket.TxSocket
 import com.telnyx.webrtc.sdk.socket.TxSocketListener
 import com.telnyx.webrtc.sdk.stats.DebugDataCollector
@@ -69,6 +73,192 @@ class TelnyxClient private constructor(
 ) : TxSocketListener {
     constructor(context: Context) : this(context, false, SdkIdentity.default())
     constructor(context: Context, sdkIdentity: SdkIdentity) : this(context, false, sdkIdentity)
+
+    private val v2Logger = com.telnyx.webrtc.sdk.observability.V2ScopedLogger { callReportV2 }
+    /** Stable per-client identity; never an account ID or signaling session ID. */
+    internal val callReportV2CreatedAtMs: Long = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime())
+    internal var callReportV2CreationDurationMs: Long = 0
+        private set
+    internal val callReportV2InstanceId: String = UUID.randomUUID().toString()
+    private val callReportV2Sequence = java.util.concurrent.atomic.AtomicLong()
+    internal fun nextCallReportV2Sequence(): Long = callReportV2Sequence.incrementAndGet()
+    internal val callReportV2DisabledByServer = java.util.concurrent.atomic.AtomicBoolean(false)
+    private var callReportV2ServerSessionId: String? = null
+    /** Set by the installer while holding the client lock; sticky for the client's lifetime. */
+    @Volatile internal var callReportV2ExplicitlyConfigured = false
+        internal set
+    /** Null while no V2 owner is installed; otherwise the telemetry configuration in effect. */
+    internal val callReportV2InstalledConfig: com.telnyx.webrtc.sdk.observability.CallReportV2Config?
+        get() = com.telnyx.webrtc.sdk.observability.AndroidV2Installer.installedConfigFor(this)
+    @Volatile internal var callReportV2: com.telnyx.webrtc.sdk.observability.CallReportV2Ingress? = null
+
+    /**
+     * Push wiring as this client observed it, for call report V2 option reporting. FCM
+     * is observed exactly when the SDK saw a genuine FCM boundary: a push delivery the
+     * SDK processed, or a real push token handed to it at login. The constructor-time
+     * options frame honestly reports nothing observed; call-time frames report the
+     * current observation.
+     */
+    @Volatile
+    internal var callReportV2ObservedPushProvider: com.telnyx.webrtc.mobile.shared.observability.contract.v2.SdkOptionsPushProvider =
+        com.telnyx.webrtc.mobile.shared.observability.contract.v2.SdkOptionsPushProvider.NONE
+
+    internal fun observePushProviderFcm() {
+        callReportV2ObservedPushProvider =
+            com.telnyx.webrtc.mobile.shared.observability.contract.v2.SdkOptionsPushProvider.FCM
+    }
+
+    /**
+     * Whether this client currently has a bound login session (socket connected and
+     * logged in). Additive, non-breaking accessor: integrations use it to hand
+     * pre-session observations only to a client that can currently report, and to
+     * hold them while it cannot (for example between a disconnect and the next
+     * push-triggered login). Never derived from a call UUID.
+     */
+    val isSessionBound: Boolean
+        get() = synchronized(this) {
+            val currentSocket = socket
+            currentSocket.isConnected && currentSocket.isLoggedIn
+        }
+
+    /**
+     * Invoked after a login session binds (socket connected and logged in), at the
+     * point where the reporting owner's environment is known. Additive hook: the
+     * integration uses it to deliver buffered pre-session observations. Contained
+     * by the invocation sites; telemetry can never affect login behavior.
+     */
+    @Volatile
+    var onSessionBound: (() -> Unit)? = null
+
+    /** True once a login session bound: telemetry credentials and environment are known. */
+    @Volatile
+    private var callReportV2SessionBoundOnce = false
+
+    /**
+     * Whether this client can deliver native-push observations while it has no bound
+     * session: it bound a session before (telemetry credentials and environment are
+     * known) and its reporting owner is still installed. The telemetry transport is
+     * independent of signaling, so a missed-call or other cleanup push that arrives
+     * after the app's background disconnect can still be reported before the process
+     * is killed.
+     */
+    val canReportCallReportV2WhileDisconnected: Boolean
+        get() = callReportV2SessionBoundOnce && callReportV2 != null && NATIVE_V2_TYPED_PUSH_SUPPORTED
+
+    /**
+     * Records native-push observations (in order, each with its occurrence time) on a
+     * client without a bound session, briefly resumes the independent telemetry
+     * transport, waits at most [timeoutMs] for them to leave the local queue, then
+     * suspends the transport again unless the signaling socket connected meanwhile.
+     * Blocks the calling thread: call it off the main thread (FCM callbacks qualify).
+     * Returns false, recording nothing, when [canReportCallReportV2WhileDisconnected]
+     * is false. Best effort only: true is not a server acknowledgement.
+     */
+    fun recordCallReportV2NativePushObservationsWhileDisconnected(
+        observations: List<Pair<CallReportV2NativePushObservation, Long?>>,
+        timeoutMs: Long = CALL_REPORT_V2_DISCONNECTED_PUSH_DRAIN_TIMEOUT_MS,
+        pushCallId: UUID? = null,
+        endPushCallAsCleanup: Boolean = false,
+        suspendAfter: Boolean = true
+    ): Boolean {
+        val reporter = callReportV2
+        if (reporter == null || !canReportCallReportV2WhileDisconnected) return false
+        // [pushCallId]: the push metadata call these observations belong to; they carry
+        // ids.call_id instead of staying SDK-wide. [endPushCallAsCleanup]: a cleanup push
+        // ended that call here, so its record is finished with one call_ended.
+        try { pushCallId?.let { reporter.pushPendingCall(it) } } catch (_: Exception) { }
+        observations.forEach { (observation, occurrence) ->
+            recordCallReportV2NativePushObservation(observation, occurrence)
+        }
+        if (endPushCallAsCleanup) {
+            try { reporter.releasePendingPushCallAsCleanup() } catch (_: Exception) { }
+        }
+        if (!isSessionBound) {
+            finishDisconnectedPushReporting(reporter, timeoutMs, suspendAfter)
+        }
+        return true
+    }
+
+    private fun finishDisconnectedPushReporting(
+        reporter: com.telnyx.webrtc.sdk.observability.CallReportV2Ingress,
+        timeoutMs: Long,
+        suspendAfter: Boolean
+    ) {
+        try {
+            reporter.resumeTelemetry()
+            // Same flush contract as [awaitCallReportV2Flush]: drain the local queue, then
+            // linger so the proxy forwards the handed frames before the transport closes
+            // (Samsung DEV missed call 574c8d99 lost seq 60-64 to a close 0.7 s after the
+            // burst). Linger happens regardless of the drain outcome so partially handed
+            // frames still get forwarded.
+            kotlinx.coroutines.runBlocking {
+                callReportV2DrainThenLinger(reporter, timeoutMs,
+                    if (suspendAfter) CALL_REPORT_V2_DISCONNECTED_PUSH_LINGER_MS else 0L)
+            }
+        } catch (_: Exception) {
+            /* Telemetry cannot fail push handling. */
+        } finally {
+            if (suspendAfter) {
+                try { reporter.suspendTelemetryIf { !socket.isConnected } }
+                catch (_: Exception) { /* Telemetry cannot fail push handling. */ }
+            }
+        }
+    }
+
+    /**
+     * The shared Call Report V2 flush contract: a bounded drain of the local pending queue
+     * (records handed to the telemetry socket), then a linger so the proxy forwards the
+     * handed frames before the transport is closed. The linger runs regardless of the drain
+     * outcome so partially handed frames still get forwarded. Best effort only: true is NOT
+     * a server acknowledgement.
+     */
+    private suspend fun callReportV2DrainThenLinger(
+        reporter: com.telnyx.webrtc.sdk.observability.CallReportV2Ingress,
+        drainBudgetMs: Long,
+        lingerMs: Long
+    ): Boolean {
+        val drained = withTimeoutOrNull(drainBudgetMs) { reporter.awaitDrain(drainBudgetMs) } ?: false
+        if (lingerMs > 0) delay(lingerMs)
+        return drained
+    }
+
+    /** Configure reporting before login/call creation; identical settings preserve the owner. */
+    fun configureCallReportV2(config: com.telnyx.webrtc.sdk.observability.CallReportV2Config): Boolean =
+        try {
+            com.telnyx.webrtc.sdk.observability.AndroidV2Installer.install(this, config, explicit = true)
+            true
+        } catch (_: Exception) { false } catch (_: LinkageError) { false }
+
+    /**
+     * Keeps telemetry on the signaling environment the app connected with unless the app
+     * explicitly configured Call Report V2; a custom host is treated as production and no
+     * prod-to-dev fallback exists. Check and install are serialized on the client lock so an
+     * explicit configuration can never be overwritten by a concurrent auto-apply.
+     */
+    internal fun applyCallReportV2Environment(providedServerConfig: TxServerConfiguration) {
+        synchronized(this) {
+            val installed = installedV2ConfigForEnvironmentRetarget() ?: return
+            val derived = installed.copy(development = providedServerConfig.host == Config.TELNYX_DEV_HOST_ADDRESS)
+            if (derived == installed) return
+            runCatching { com.telnyx.webrtc.sdk.observability.AndroidV2Installer.install(this, derived) }
+                .onFailure { failure ->
+                    v2Logger.d(
+                        message = v2Logger.formatMessage(
+                            "Call Report V2 environment retarget not applied: %s", failure.message ?: failure::class.java.simpleName
+                        )
+                    )
+                }
+        }
+    }
+
+    /** Null when this client cannot silently retarget the reporting environment right now. */
+    private fun installedV2ConfigForEnvironmentRetarget(): com.telnyx.webrtc.sdk.observability.CallReportV2Config? =
+        if (canApplyEnvironmentRetarget()) {
+            com.telnyx.webrtc.sdk.observability.AndroidV2Installer.installedConfigFor(this)
+        } else null
+
+    private fun canApplyEnvironmentRetarget(): Boolean = !callReportV2ExplicitlyConfigured &&
+        !callReportV2DisabledByServer.get() && calls.isEmpty() && callReportV2?.hasActiveCall() != true
 
     internal var webRTCReportersMap: ConcurrentHashMap<UUID, WebRTCReporter> =
         ConcurrentHashMap<UUID, WebRTCReporter>()
@@ -133,6 +323,7 @@ class TelnyxClient private constructor(
 
         /** Minimum delay in ms before retrying after a WebSocket parse error */
         private const val RECONNECT_AFTER_PARSE_ERROR_MIN_MS: Long = 500
+        private const val CALL_QUALITY_REPORT_INTERVAL_MS: Long = 5000
 
         /** JSON-RPC server error code for auth failures (Token_Error in the Verto protocol). */
         const val JSON_RPC_AUTH_ERROR = -32000
@@ -143,6 +334,14 @@ class TelnyxClient private constructor(
         /** Timeout in milliseconds for reconnection attempts (60 seconds) */
         const val RECONNECT_TIMEOUT: Long = 60000
         internal const val PUSH_INVITE_TIMEOUT_MS: Long = 10000
+
+        /** Upper bound for awaiting the local Call Report V2 observation queue to drain. */
+        internal const val CALL_REPORT_V2_DRAIN_TIMEOUT_MS: Long = 1500
+        internal const val CALL_REPORT_V2_DISCONNECTED_PUSH_DRAIN_TIMEOUT_MS = 4_000L
+        internal const val CALL_REPORT_V2_DISCONNECTED_PUSH_LINGER_MS = 2_000L
+
+        /** Upper bound for awaiting a full Call Report V2 flush (drain + linger). */
+        internal const val CALL_REPORT_V2_FLUSH_TIMEOUT_MS: Long = 4_000L
 
         /** Maximum number of reconnection retries when server closes connection during reconnection */
         const val MAX_RECONNECTION_RETRIES = 3
@@ -163,6 +362,11 @@ class TelnyxClient private constructor(
     private var useTrickleIce: Boolean = false
     @Volatile
     private var reconnecting = false
+    // V2 parity (JS single reattach): the network the socket recovered on. A loss reported
+    // for a different network while this one still hosts a connected socket is a stale callback
+    // (registerNetworkCallback reports every network) and must not re-enter recovery.
+    @Volatile
+    internal var socketNetwork: Network? = null
     // Signaling call IDs whose recovery reattach must rebuild the peer with
     // relay-only ICE (a failed direct VPN path). Kept per call so another
     // call's attach can never consume the override.
@@ -177,9 +381,19 @@ class TelnyxClient private constructor(
 
     // Reconnection timeout timer
     private var reconnectTimeOutJob: Job? = null
+    // t027: monotonic owner epoch of the reconnection timer; an old job can only
+    // decide/tear down/clear when it still owns the current job+epoch pair.
+    private var v2TimerEpoch: Long = 0
     private var socketConnectJob: Job? = null
     private val acceptCallJobs = ConcurrentHashMap<UUID, Job>()
     private var reconnectJob: Job? = null
+
+    // V2 parity (#2): while offline and reconnecting with live calls, the offline recovery
+    // loop keeps making real connect attempts with the JS backoff until the network returns
+    // or the reconnection timeout fires. The loop and its pending attempt job are owned by
+    // the same monitor as the reconnection timer.
+    private var offlineRecoveryLoop: OfflineReconnectScheduler? = null
+    private var offlineRecoveryLoopJob: Job? = null
 
     // JS parity (VSDK-393): token expiry warning timer — fires TOKEN_EXPIRING_SOON
     // TOKEN_EXPIRY_WARNING_SECONDS before the login_token JWT expires.
@@ -192,6 +406,11 @@ class TelnyxClient private constructor(
     private val isDedicatedDeclinePushClient = startsInDeclinePushMode
     @Volatile
     private var isDeclinePushConnection = startsInDeclinePushMode
+    // Termination classification for a push decline: the callee rejected the call, which
+    // the shared termination vocabulary reports as end_reason `rejected` (see
+    // AndroidV2Capture.missedEndReason). Both values are the mapper's existing inputs;
+    // no new vocabulary is invented here.
+    private val declinePushTermination = CallTerminationReason(cause = "CALL_REJECTED", causeCode = 21)
     private var registrationRetryCounter = 0
     private var connectRetryCounter = 0
     private var gatewayState = "idle"
@@ -202,6 +421,16 @@ class TelnyxClient private constructor(
     private var providedPort: Int? = null
     internal var providedTurn: String? = null
     internal var providedStun: String? = null
+    // t027: region applied to the current connection (null until a non-AUTO region is configured),
+    // reported in sdk-creation and socket lifecycle events.
+    internal var v2RegionHint: String? = null
+    // JS sdk_options.region: the region the current login configuration asked for, "auto" included.
+    internal var v2ConfiguredRegion: String? = null
+    // t027: latest outstanding LOGIN publication (rpc id + owning socket + auth epoch),
+    // guarded by the same monitor as the commit in onLoginResponseConfirmedImpl so the
+    // response-to-session transition is linearizable.
+    private var v2PendingLogin: PendingLogin? = null
+    private var v2LoginAttemptEpoch: Long = 0
     private var voiceSDKID: String? = null
     // Host address (region) that issued the cached voiceSDKID. The cached id may only be
     // reused while connecting to the same host, otherwise it would resume a proxy session
@@ -211,7 +440,7 @@ class TelnyxClient private constructor(
 
     private var isSocketDebug = false
     private var enableCallQualityReports = false
-    private var callQualityReportInterval: Long = 5000L
+    private var callQualityReportInterval: Long = CALL_QUALITY_REPORT_INTERVAL_MS
     private var sendWebRTCStatsViaSocket = false
 
     // MediaPlayer for ringtone / ringbacktone
@@ -334,9 +563,16 @@ class TelnyxClient private constructor(
      * @param code The registry error code (e.g. [TelnyxErrorRegistry] 45004).
      * @param customMessage Optional override for the registry's default message.
      */
-    internal fun emitError(code: Int, customMessage: String? = null) {
+    internal fun emitError(
+        code: Int,
+        customMessage: String? = null,
+        token: com.telnyx.webrtc.sdk.observability.V2CaptureToken? = null,
+        recordV2: Boolean = true
+    ) {
         val baseError = TelnyxErrorRegistry.get(code) ?: TelnyxErrorRegistry.get(TelnyxErrorCode.UNEXPECTED_ERROR.code)!!
         val finalError = if (customMessage != null) baseError.copy(message = customMessage) else baseError
+        // Observe at the source, never from the replaying app flow or legacy response.
+        if (recordV2) runCatching { callReportV2?.error(finalError, token) }
         _errorFlow.tryEmit(finalError)
         emitSocketResponse(SocketResponse.error(finalError.message, code))
     }
@@ -346,8 +582,18 @@ class TelnyxClient private constructor(
      *
      * @param code The registry warning code (e.g. 33001 ICE_CONNECTIVITY_LOST).
      */
-    internal fun emitWarning(code: Int) {
+    /**
+     * Emits a structured warning to [warningFlow]. Unknown codes are ignored.
+     *
+     * @param code The registry warning code (e.g. 33001 ICE_CONNECTIVITY_LOST).
+     * @param measurement Optional owned measurement (value/threshold) that tripped
+     *   the warning; null stays null in the report — never a fabricated constant.
+     */
+    internal fun emitWarning(code: Int, token: com.telnyx.webrtc.sdk.observability.V2CaptureToken? = null,
+        measurement: com.telnyx.webrtc.sdk.observability.V2WarningMeasurement? = null,
+        extra: Map<String, String> = emptyMap()) {
         val warning = TelnyxWarningRegistry.get(code) ?: return
+        runCatching { callReportV2?.warning(warning, token, measurement, extra) }
         _warningFlow.tryEmit(warning)
     }
 
@@ -448,6 +694,13 @@ class TelnyxClient private constructor(
     private var isCallPendingFromPush: Boolean = false
     private var pushMetaData: PushMetaData? = null
     private var pendingPushAppCallId: UUID? = null
+    // Telemetry-only identity. Never reuse attachCallId, which controls actual RPC error routing.
+    private data class PendingPushAttachAttempt(val callId: UUID, val originId: UUID, val attemptId: String)
+    private var pushTelemetryAttachAttempt: PendingPushAttachAttempt? = null
+    // Integration-created correlation for one forwarded push delivery; never a provider ID
+    // and never inferred from a call UUID.
+    private var pushTelemetryPushId: String? = null
+    private data class PendingPushClaim(val callId: UUID?, val pushId: String?, val attemptId: String?)
     private var pushInviteTimeoutJob: Job? = null
     internal var pushInviteTimeoutMs: Long = PUSH_INVITE_TIMEOUT_MS
 
@@ -456,19 +709,271 @@ class TelnyxClient private constructor(
      *
      * @param metaData The push notification metadata containing call information
      */
+    /** Records an app-owned real receipt/action without associating it with another active call. */
+    fun recordCallReportV2PushEvent(event: com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent) {
+        try { callReportV2?.pushEvent(event) } catch (_: Exception) { /* Telemetry cannot fail call handling. */ }
+    }
+
+    /**
+     * Host hook for typed native-push observations: custom notification UI, declared
+     * instrumentation coverage, and genuinely observed platform callbacks. Correlation
+     * is optional and only belongs here when the host actually observed it; the SDK
+     * never invents provider delivery IDs from call UUIDs. [occurrenceEpochMs] carries
+     * the host's real callback time so pre-initialization or queued reporting never
+     * rewrites when the event happened. [call] scopes the observation to a call the
+     * host can identify: the capture token is taken from the call before enqueue, and a
+     * call this reporting owner does not own (unknown or already torn down) is rejected
+     * instead of being attributed elsewhere; when omitted the observation stays SDK-wide
+     * under the existing per-active-call fanout rule.
+     */
+    fun recordCallReportV2NativePushObservation(observation: CallReportV2NativePushObservation,
+        occurrenceEpochMs: Long? = null, call: Call? = null) {
+        try { callReportV2?.pushObservation(observation, call?.v2CaptureToken, occurrenceEpochMs) }
+        catch (_: Exception) { /* Telemetry cannot fail call handling. */ }
+    }
+
+    /**
+     * Whether this build can record typed native-push observations. The shared
+     * observability runtime 0.2.4 owns the typed native-push decoders; an
+     * unavailable report here would state a real capability gap and is never a
+     * delivery acknowledgement.
+     */
+    fun isCallReportV2NativePushTypedSupported(): Boolean = NATIVE_V2_TYPED_PUSH_SUPPORTED
+
+    /** Narrow telemetry isolation: a throwing or malformed observation never changes call handling. */
+    private fun recordV2PushObservation(observation: CallReportV2NativePushObservation,
+        token: com.telnyx.webrtc.sdk.observability.V2CaptureToken? = null) {
+        try { callReportV2?.pushObservation(observation, token) }
+        catch (_: Exception) { /* Telemetry cannot fail call handling. */ }
+    }
+
+    /**
+     * A real push credential was handed to this client at login. The token value is
+     * never recorded; only the observed availability is, exactly as it arrived. This
+     * is the SDK boundary of the token hand-off, so the event is attributable to the
+     * client instance that logs in. Without a reporting runtime that owns the typed
+     * decoders the capture reports typed unavailability instead of inventing an event.
+     */
+    private fun reportPushRegistrationToken(fcmToken: String?) {
+        if (fcmToken.isNullOrBlank()) return
+        observePushProviderFcm()
+        recordV2PushObservation(CallReportV2NativePushObservation.PushRegistration(
+            state = CallReportV2NativePushObservation.REGISTRATION_TOKEN_AVAILABLE,
+            source = CallReportV2NativePushObservation.SOURCE_SDK_ENTRY,
+            provider = "fcm"))
+    }
+
+    /**
+     * Waits at most 1500ms for already-observed V2 events to leave the local pending queue.
+     * Best effort only: true is NOT a server acknowledgement or proof of persistence.
+     * Intended for background cleanup after the call action has completed, not its critical path.
+     */
+    suspend fun awaitCallReportV2Drain(timeoutMs: Long = CALL_REPORT_V2_DRAIN_TIMEOUT_MS): Boolean {
+        val reporter = callReportV2 ?: return true
+        val boundedTimeout = timeoutMs.coerceIn(0L, CALL_REPORT_V2_DRAIN_TIMEOUT_MS)
+        return try {
+            withTimeoutOrNull(boundedTimeout) { reporter.awaitDrain(boundedTimeout) } ?: false
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) { false }
+    }
+
+    /**
+     * Waits at most [timeoutMs] (hard cap [CALL_REPORT_V2_FLUSH_TIMEOUT_MS]) for every locally
+     * recorded Call Report V2 frame to leave this process: first a bounded drain of the pending
+     * queue (records handed to the telemetry socket), then a linger so the proxy forwards the
+     * handed frames before the transport is closed or the network is blocked again.
+     *
+     * This is a drain plus linger, not an acknowledged flush: the shared reporting runtime
+     * (telnyx-shared-module 0.2.10) exposes no acknowledgement or in-flight count —
+     * `runtime.snapshot()` carries only pending/dropped/queued-byte counters and the
+     * transport-ws protocol has no per-frame acks — so a returned true means the records left
+     * the local queue and lingered, never that the server received them.
+     *
+     * Returns promptly (true, nothing to wait for) when reporting is disabled, capture-only,
+     * disabled by the server, or no reporting owner is attached. Best effort only; never
+     * intended to block a call's critical path: run it off the main thread (app-scoped
+     * cleanup after the call action completed, e.g. before a call foreground service stops).
+     */
+    suspend fun awaitCallReportV2Flush(timeoutMs: Long = CALL_REPORT_V2_FLUSH_TIMEOUT_MS): Boolean {
+        val reporter = callReportV2
+        if (reporter == null || callReportV2DisabledByServer.get() || !reporter.sendsToServer()) {
+            return true
+        }
+        val boundedTimeout = timeoutMs.coerceIn(0L, CALL_REPORT_V2_FLUSH_TIMEOUT_MS)
+        return try {
+            // The drain bound leaves room for the linger inside the overall cap; the shared
+            // runtime caps the drain internally at 1500ms either way.
+            val drainBudget = (boundedTimeout - CALL_REPORT_V2_DISCONNECTED_PUSH_LINGER_MS).coerceAtLeast(0L)
+            callReportV2DrainThenLinger(reporter, drainBudget, CALL_REPORT_V2_DISCONNECTED_PUSH_LINGER_MS)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) { false }
+    }
+
+    private fun reportPushMilestone(fact: com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Fact,
+        callId: UUID?, reason: com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Reason? = null) {
+        if (callId != null) {
+            val origin = if (fact.name.startsWith("PUSH_ATTACH_")) synchronized(this) {
+                pushTelemetryAttachAttempt?.takeIf { it.callId == callId }?.originId
+            } else null
+            recordCallReportV2PushEvent(com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent(
+                fact, callId, reason = reason,
+                originId = origin ?: com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.originFor(fact, callId)))
+        }
+    }
+
+    /** Login's attach_call=true is an actual attach attempt too; gathering metadata alone is not. */
+    private fun reportPendingPushAttachStarted(requestId: String) {
+        val origin = requestId.toUuidOrNull() ?: return
+        val callId = synchronized(this) {
+            if (!isCallPendingFromPush) return@synchronized null
+            val pending = pushMetaData?.callId.toUuidOrNull() ?: pendingPushAppCallId ?: return@synchronized null
+            pushTelemetryAttachAttempt = PendingPushAttachAttempt(pending, origin, requestId)
+            pending
+        }
+        if (NATIVE_V2_TYPED_PUSH_SUPPORTED) {
+            callId ?: return
+            recordV2PushObservation(CallReportV2NativePushObservation.PushAttachment(
+                stage = CallReportV2NativePushObservation.ATTACHMENT_STARTED,
+                source = CallReportV2NativePushObservation.SOURCE_SDK_ENTRY,
+                push = pendingPushCorrelation(),
+                attemptId = requestId))
+        } else {
+            reportPushMilestone(com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Fact.PUSH_ATTACH_STARTED, callId)
+        }
+    }
+
+    /** The SDK-owned correlation currently attached to pending push state, when known. */
+    private fun pendingPushCorrelation(): CallReportV2NativePushObservation.Push? =
+        synchronized(this) { pushCorrelation(pushTelemetryPushId) }
+
+    private fun pushCorrelation(pushId: String?): CallReportV2NativePushObservation.Push? = pushId?.let { id ->
+        CallReportV2NativePushObservation.Push(
+            pushId = id,
+            messageKind = CallReportV2NativePushObservation.MESSAGE_KIND_INCOMING_CALL)
+    }
+
+    /**
+     * Attributes pre-call push families (push_notification, call_notification, push_attachment)
+     * to the push metadata call_id: the capture holds a pending lease for that call id until
+     * the push call resolves or is cleaned up, so the envelope carries ids.call_id from the
+     * push metadata instead of staying empty. Narrow telemetry isolation: never affects
+     * push handling.
+     */
+    private fun reportPendingPushCallId(metaData: PushMetaData?) {
+        val callId = metaData?.callId?.toUuidOrNull() ?: return
+        try { callReportV2?.pushPendingCall(callId) } catch (_: Exception) { /* Telemetry cannot fail call handling. */ }
+    }
+
+    /**
+     * Ends the pending push call's reporting lifetime at the pending-state boundary.
+     * `resolved` means the real signaling call took over (INVITE arrived): no record is
+     * invented for the pending identity. Otherwise the pending lease is finished with
+     * exactly one call_ended (answered=false) so a callee-side record exists for the
+     * push metadata call_id and the lease cannot linger past the cleanup.
+     */
+    private fun releasePendingPushCallReporting(resolved: Boolean,
+        terminated: CallTerminationReason? = null) {
+        try { callReportV2?.releasePendingPushCall(resolved, terminated) }
+        catch (_: Exception) { /* Telemetry cannot fail call handling. */ }
+    }
+
+    /**
+     * Completes the decline-push call record at the SDK boundary: exactly one
+     * call_action(decline) — the same shape as the in-app decline in endCall — followed by
+     * one call_ended classified as a callee rejection, both attributed to the pending push
+     * lease (the push metadata call_id). The background decline service calls this BEFORE
+     * its socket disconnect, so the bounded drain that follows can flush both frames while
+     * the transport is still alive and the backend gets a callee call record. A repeat
+     * completion is a no-op: the pending push state is claimed exactly once, and the
+     * capture-side pending lease release no-ops once it is gone. Telemetry isolation:
+     * never throws and never affects the decline itself.
+     */
+    fun completeDeclinePushCallReporting() {
+        if (!isDeclinePushConnection) return
+        val metaData = synchronized(this) { pushMetaData } ?: return
+        synchronized(this) { pushMetaData = null }
+        recordV2PushObservation(CallReportV2NativePushObservation.CallAction(
+            action = CallReportV2NativePushObservation.CALL_ACTION_DECLINE,
+            source = CallReportV2NativePushObservation.SOURCE_SDK_ENTRY,
+            // The protobuf wire requires call_action.push.push_id: without it the frame is
+            // dropped after its sequence is allocated (a silent gap). Reuse the helper's
+            // push_id when forwarded, else the SDK's own, else mint one for this decline.
+            push = pushCorrelation(metaData.telemetryPushId?.takeIf { it.isNotBlank() }
+                ?: synchronized(this) { pushTelemetryPushId }?.takeIf { it.isNotBlank() }
+                ?: UUID.randomUUID().toString()),
+            interactionSource = CallReportV2NativePushObservation.INTERACTION_SDK_API))
+        releasePendingPushCallReporting(resolved = false, terminated = declinePushTermination)
+    }
+
+    /** The attach attempt one push delivery is superseding, exactly once, at its boundary. */
+    private fun reportSupersededAttachOutcome() {
+        val superseded = synchronized(this) { pushTelemetryAttachAttempt }
+        if (NATIVE_V2_TYPED_PUSH_SUPPORTED) {
+            if (superseded == null) return
+            recordV2PushObservation(CallReportV2NativePushObservation.PushAttachment(
+                stage = CallReportV2NativePushObservation.ATTACHMENT_RESULT,
+                source = CallReportV2NativePushObservation.SOURCE_SDK_ENTRY,
+                push = pendingPushCorrelation(),
+                outcome = CallReportV2NativePushObservation.OUTCOME_SUPERSEDED,
+                reason = "superseded",
+                attemptId = superseded.attemptId))
+        } else {
+            reportPushMilestone(com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Fact.PUSH_ATTACH_FAILED,
+                superseded?.callId)
+        }
+    }
+
     private fun processCallFromPush(metaData: PushMetaData, pushWhenActive: Boolean = false) {
-        Logger.d("processCallFromPush PushMetaData", metaData.toJson())
+        // SDK-forwarded boundary: the SDK only ever reports processing stages, never an OS
+        // receipt it did not observe. The correlation comes from the helper when it carried
+        // one (one push delivery, one push_id end to end), is minted here otherwise, and is
+        // never derived from a call UUID; it is preserved until the pending push state is
+        // claimed or cleared.
+        // A newer push delivery supersedes the previous pending push: its attach attempt
+        // (if one was started) gets exactly one terminal outcome, and the previous pending
+        // call record ends (never connected, cleanup before any INVITE).
+        observePushProviderFcm()
+        val supersededPending = synchronized(this) { isCallPendingFromPush }
+        reportSupersededAttachOutcome()
+        if (supersededPending) releasePendingPushCallReporting(resolved = false)
+        val telemetryPushId = if (NATIVE_V2_TYPED_PUSH_SUPPORTED) {
+            metaData.telemetryPushId?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
+        } else null
+        if (NATIVE_V2_TYPED_PUSH_SUPPORTED) {
+            recordV2PushObservation(CallReportV2NativePushObservation.PushNotification(
+                stage = CallReportV2NativePushObservation.STAGE_PROCESSING_STARTED,
+                source = CallReportV2NativePushObservation.SOURCE_SDK_ENTRY,
+                push = pushCorrelation(telemetryPushId)))
+        } else {
+            reportPushMilestone(com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Fact.PUSH_METADATA_PROCESSED,
+                metaData.callId.toUuidOrNull())
+        }
+        v2Logger.d("processCallFromPush PushMetaData", metaData.toJson())
         // Write pending push state under the same synchronized(this) lock used by
-        // claimPendingPushCall(), clearPendingPushCall(), inviteAppCallId(), and
+        // claimPendingPushTelemetry(), clearPendingPushCall(), inviteAppCallId(), and
         // startPushInviteTimeout() so the compound invariant across these fields
         // is preserved atomically.
         synchronized(this) {
             isCallPendingFromPush = true
             this.pushMetaData = metaData
+            pushTelemetryAttachAttempt = null
             // Push path: use the app-visible push call_id and remap it to the socket callID when INVITE arrives.
             // Pass the config's pushWhenActive directly because the session config may not be saved yet
             // (tokenLogin/credentialLogin runs after processCallFromPush in the connect() flow).
             pendingPushAppCallId = pushAppCallId(metaData, pushWhenActive)
+            pushTelemetryPushId = telemetryPushId
+        }
+        // Pre-call push families carry the push metadata call_id: the capture holds a
+        // pending lease for it until the push call resolves or is cleaned up.
+        reportPendingPushCallId(metaData)
+        if (NATIVE_V2_TYPED_PUSH_SUPPORTED) {
+            recordV2PushObservation(CallReportV2NativePushObservation.PushNotification(
+                stage = CallReportV2NativePushObservation.STAGE_PROCESSING_RESULT,
+                source = CallReportV2NativePushObservation.SOURCE_SDK_ENTRY,
+                push = pushCorrelation(telemetryPushId),
+                outcome = CallReportV2NativePushObservation.OUTCOME_ACCEPTED))
         }
     }
 
@@ -561,6 +1066,15 @@ class TelnyxClient private constructor(
         val acceptCall =
             calls[callId] ?: throw IllegalStateException("Call not found for ID: $callId")
 
+        if (NATIVE_V2_TYPED_PUSH_SUPPORTED) {
+            recordV2PushObservation(CallReportV2NativePushObservation.CallAction(
+                action = CallReportV2NativePushObservation.CALL_ACTION_ANSWER,
+                source = CallReportV2NativePushObservation.SOURCE_SDK_ENTRY,
+                push = acceptCall.pushObservationCorrelation,
+                interactionSource = CallReportV2NativePushObservation.INTERACTION_SDK_API),
+                token = acceptCall.v2CaptureToken)
+        }
+
         // JS parity (VSDK-393): warn when accepting a call while other
         // non-terminal calls are still active (ANSWER_WHILE_PEER_ACTIVE).
         val otherActiveCalls = calls.values.filter { it.currentSignalingCallId() != callId }
@@ -568,7 +1082,7 @@ class TelnyxClient private constructor(
             Logger.w(
                 message = "Answering call $callId while ${otherActiveCalls.size} other call(s) active"
             )
-            emitWarning(TelnyxWarningCode.ANSWER_WHILE_PEER_ACTIVE.code)
+            emitWarning(TelnyxWarningCode.ANSWER_WHILE_PEER_ACTIVE.code, acceptCall.v2CaptureToken)
         }
 
         // The mode was captured when the inbound Call was created. Changing
@@ -586,12 +1100,13 @@ class TelnyxClient private constructor(
         // Mark that user initiated answering the call (for answer delay calculation)
         // Note: Tracking already started in onOfferReceived when invite was received
         latencyTracker.markAnswerInitiated(callId)
+        callReportV2?.timing(acceptCall.v2CaptureToken, "answer_called_ms")
 
         // Use apply block to get the correct context for Call members/extensions
         acceptCall.apply {
             val originalOfferSdp = inviteResponse?.sdp
             if (originalOfferSdp == null) {
-                Logger.e(message = "Cannot accept call $callId, original offer SDP is missing.")
+                v2Logger.e(message = "Cannot accept call $callId, original offer SDP is missing.")
                 updateCallState(CallState.ERROR)
                 CallTimingBenchmark.reset()
                 client.latencyTracker.cancelCallTracking(callId)
@@ -608,6 +1123,7 @@ class TelnyxClient private constructor(
                 setMuteState(true)
             }
 
+            observeV2MicrophonePermission()
             // Start local audio capture with provided constraints before creating answer
             peerConnection?.startLocalAudioCapture(audioConstraints)
             
@@ -621,9 +1137,9 @@ class TelnyxClient private constructor(
             fun sendAnswerImmediately() {
                 val generatedAnswerSdp = peerConnection?.getLocalDescription()?.description
                 if (generatedAnswerSdp == null) {
+                    client.emitError(TelnyxErrorCode.SDP_CREATE_ANSWER_FAILED.code, token = v2CaptureToken) // SDP_CREATE_ANSWER_FAILED
                     updateCallState(CallState.ERROR)
-                    client.emitError(TelnyxErrorCode.SDP_CREATE_ANSWER_FAILED.code) // SDP_CREATE_ANSWER_FAILED
-                    Logger.e(message = "Failed to generate local description (Answer SDP) for call $callId")
+                    v2Logger.e(message = "Failed to generate local description (Answer SDP) for call $callId")
                 } else {
                     // Use the SdpUtils to modify the SDP
                     var finalAnswerSdp = SdpUtils.modifyAnswerSdpToIncludeOfferCodecs(
@@ -634,7 +1150,7 @@ class TelnyxClient private constructor(
                     // Add trickle ICE capability to SDP
                     finalAnswerSdp = SdpUtils.addTrickleIceCapability(finalAnswerSdp)
 
-                    Logger.d(
+                    v2Logger.d(
                         tag = "AcceptCall",
                         message = "Sending answer immediately with trickle ICE for call $callId"
                     )
@@ -659,10 +1175,10 @@ class TelnyxClient private constructor(
                     if (!socket.sendReturning(answerBodyMessage)) {
                         // JS parity (VSDK-393): send failure -> SDP_SEND_FAILED
                         Logger.e(message = "Failed to send ANSWER (trickle) for call $callId")
-                        emitError(TelnyxErrorCode.SDP_SEND_FAILED.code)
+                        emitError(TelnyxErrorCode.SDP_SEND_FAILED.code, token = v2CaptureToken)
                     }
                     CallTimingBenchmark.mark("answer_sent")
-                    Logger.d(tag = "ICE_DIAG", message = {
+                    v2Logger.d(tag = "ICE_DIAG", message = {
                         "ANSWER sent via socket for call $callId [${SystemClock.elapsedRealtime()}ms]"
                     })
                     client.debugDataCollector.onIceDiagnostic(
@@ -693,7 +1209,8 @@ class TelnyxClient private constructor(
                             enableCallQualityReports,
                             callQualityReportInterval,
                             sendWebRTCStatsViaSocket,
-                            debugDataCollector
+                            debugDataCollector,
+                            v2CaptureToken
                         )
                         webRTCReporter.onCallQualityChange = { metrics ->
                             onCallQualityChange?.invoke(metrics)
@@ -702,7 +1219,7 @@ class TelnyxClient private constructor(
                         addWebRTCReporter(callId, webRTCReporter)
                     }
 
-                    Logger.d(
+                    v2Logger.d(
                         tag = "AcceptCall",
                         message = "Answer sent successfully with trickle ICE for call $callId"
                     )
@@ -713,7 +1230,7 @@ class TelnyxClient private constructor(
                 try {
                     if (acceptUseTrickleIce) {
                         // For trickle ICE, send ANSWER immediately without waiting for candidates
-                        Logger.d(
+                        v2Logger.d(
                             tag = "AcceptCall",
                             message = "Trickle ICE enabled. Sending answer immediately for call $callId"
                         )
@@ -721,25 +1238,25 @@ class TelnyxClient private constructor(
                         sendAnswerImmediately()
                     } else {
                         // For traditional ICE, wait for candidates
-                        Logger.d(tag = "AcceptCall", message = "Waiting for first ICE candidate...")
+                        v2Logger.d(tag = "AcceptCall", message = "Waiting for first ICE candidate...")
                         peerConnection?.firstCandidateDeferred?.await() // Wait for first candidate
-                        Logger.d(
+                        v2Logger.d(
                             tag = "AcceptCall",
                             message = "First ICE candidate received. Setting up negotiation complete callback."
                         )
 
                         // Now set the callback for when ICE negotiation stabilizes (timer expires)
                         peerConnection?.setOnNegotiationComplete { // This also starts the negotiation timer
-                            Logger.d(
+                            v2Logger.d(
                                 tag = "AcceptCall",
                                 message = "ICE negotiation complete. Proceeding to send answer."
                             )
                             val generatedAnswerSdp =
                                 peerConnection?.getLocalDescription()?.description
                             if (generatedAnswerSdp == null) {
+                                client.emitError(TelnyxErrorCode.SDP_CREATE_ANSWER_FAILED.code, token = v2CaptureToken) // SDP_CREATE_ANSWER_FAILED
                                 updateCallState(CallState.ERROR)
-                                client.emitError(TelnyxErrorCode.SDP_CREATE_ANSWER_FAILED.code) // SDP_CREATE_ANSWER_FAILED
-                                Logger.e(message = "Failed to generate local description (Answer SDP) after negotiation for call $callId")
+                                v2Logger.e(message = "Failed to generate local description (Answer SDP) after negotiation for call $callId")
                             } else {
                                 // Use the SdpUtils to modify the SDP
                                 var finalAnswerSdp = SdpUtils.modifyAnswerSdpToIncludeOfferCodecs(
@@ -753,11 +1270,11 @@ class TelnyxClient private constructor(
                                         SdpUtils.addTrickleIceCapability(finalAnswerSdp)
                                 }
 
-                                Logger.d(
+                                v2Logger.d(
                                     tag = "SDP_Modify",
                                     message = "[Original Answer SDP After Wait]:\n$generatedAnswerSdp"
                                 )
-                                Logger.d(
+                                v2Logger.d(
                                     tag = "SDP_Modify",
                                     message = "[Final Answer SDP After Wait]:\n$finalAnswerSdp"
                                 )
@@ -783,10 +1300,10 @@ class TelnyxClient private constructor(
                                 if (!socket.sendReturning(answerBodyMessage)) {
                                     // JS parity (VSDK-393): send failure -> SDP_SEND_FAILED
                                     Logger.e(message = "Failed to send ANSWER (non-trickle) for call $callId")
-                                    emitError(TelnyxErrorCode.SDP_SEND_FAILED.code)
+                                    emitError(TelnyxErrorCode.SDP_SEND_FAILED.code, token = v2CaptureToken)
                                 }
                                 CallTimingBenchmark.mark("answer_sdp_sent")
-                                Logger.d(tag = "ICE_DIAG", message = {
+                                v2Logger.d(tag = "ICE_DIAG", message = {
                                     "ANSWER sent (non-trickle) via socket for call $callId [${SystemClock.elapsedRealtime()}ms]"
                                 })
                                 client.debugDataCollector.onIceDiagnostic(
@@ -813,7 +1330,8 @@ class TelnyxClient private constructor(
                                         enableCallQualityReports,
                                         callQualityReportInterval,
                             sendWebRTCStatsViaSocket,
-                                        debugDataCollector
+                                        debugDataCollector,
+                                        v2CaptureToken
                                     )
                                     webRTCReporter.onCallQualityChange = { metrics ->
                                         onCallQualityChange?.invoke(metrics)
@@ -822,7 +1340,7 @@ class TelnyxClient private constructor(
                                     addWebRTCReporter(callId, webRTCReporter)
                                 }
 
-                                Logger.d(
+                                v2Logger.d(
                                     tag = "AcceptCall",
                                     message = "Answer sent successfully for call $callId"
                                 )
@@ -830,13 +1348,13 @@ class TelnyxClient private constructor(
                         }
                     }
                 } catch (e: CancellationException) {
-                    Logger.d(
+                    v2Logger.d(
                         tag = "AcceptCall",
                         message = "Async accept process cancelled for call $callId",
                         throwable = e
                     )
                 } catch (e: Exception) {
-                    Logger.e(
+                    v2Logger.e(
                         tag = "AcceptCall",
                         message = "Error during async accept process for call $callId: ${e.message}"
                     )
@@ -872,6 +1390,22 @@ class TelnyxClient private constructor(
         val configured = (credentialSessionConfig?.fcmToken ?: tokenSessionConfig?.fcmToken)
         return configured?.trim()?.takeIf { it.isNotEmpty() }
     }
+
+    /**
+     * The push-family call_action reported when the host ends a call through the SDK API.
+     * Ending an unanswered inbound call is a decline at the SDK boundary (the same path the
+     * terminal reporting classifies as rejected); an answered call or an outbound call is
+     * an end. Marked `internal` (not `private`) so unit tests in the same module can
+     * exercise the mapping without standing up the full endCall signaling machinery.
+     */
+    internal fun v2EndCallAction(call: Call?): String =
+        if (call?.inviteResponse != null &&
+            (call.callStateFlow.value == CallState.NEW || call.callStateFlow.value == CallState.RINGING)
+        ) {
+            CallReportV2NativePushObservation.CALL_ACTION_DECLINE
+        } else {
+            CallReportV2NativePushObservation.CALL_ACTION_END
+        }
 
     private fun pushWhenActiveEnabled(): Boolean =
         credentialSessionConfig?.pushWhenActive == true || tokenSessionConfig?.pushWhenActive == true
@@ -912,7 +1446,7 @@ class TelnyxClient private constructor(
     private fun inviteAppCallId(socketCallId: UUID): UUID? {
         if (!pushWhenActiveEnabled()) return null
         // Only remap when the SDK already learned the app-facing ID from the push path.
-        // Read under synchronized to avoid a TOCTOU race with claimPendingPushCall()
+        // Read under synchronized to avoid a TOCTOU race with claimPendingPushTelemetry()
         // or clearPendingPushCall() which mutate these fields under the same lock.
         return synchronized(this) {
             pendingPushAppCallId.takeIf { isCallPendingFromPush }
@@ -981,6 +1515,7 @@ class TelnyxClient private constructor(
         // Trickle ICE is session-wide: read the value configured on the client
         // (set at login via CredentialConfig/TokenConfig, or through setUseTrickleIce()).
         val inviteUseTrickleIce = useTrickleIce
+        var micGranted = true
 
         // Start latency tracking for outbound call
         latencyTracker.startCallTracking(inviteCallId, isOutbound = true, useTrickleIce = inviteUseTrickleIce)
@@ -995,6 +1530,14 @@ class TelnyxClient private constructor(
             providedStun = providedStun!!
         ).apply {
             callId = inviteCallId
+            beginV2Capture(inbound = false, callerName = callerName, callerNumber = callerNumber,
+                destinationNumber = destinationNumber, clientState = clientState,
+                customHeaders = customHeaders, preferredCodecs = preferredCodecs,
+                debug = callDebug, mutedMicOnStart = mutedMicOnStart, audioConstraints = audioConstraints)
+            // JS parity (E5): a denied microphone is a getUserMedia failure. The call never
+            // sends its invite and ends failed (sdk:media-error) once the app holds it.
+            micGranted = observeV2MicrophonePermission()
+            if (!micGranted) return@apply
             updateCallState(CallState.RINGING)
 
             // Notify debug data collector that a new call has started
@@ -1018,8 +1561,10 @@ class TelnyxClient private constructor(
                 onIceCandidateAdd = { candidate ->
                     addIceCandidateInternal(candidate)
                 },
-                audioConstraints = audioConstraints
+                audioConstraints = audioConstraints,
+                initialV2CaptureToken = v2CaptureToken
             ).also {
+                it.v2CaptureToken = v2CaptureToken
 
                 // Create reporter - interval is adjusted internally based on debug flags
                 val webRTCReporter =
@@ -1033,7 +1578,8 @@ class TelnyxClient private constructor(
                         enableCallQualityReports,
                         callQualityReportInterval,
                             sendWebRTCStatsViaSocket,
-                        client.debugDataCollector
+                        client.debugDataCollector,
+                        v2CaptureToken
                     )
                 webRTCReporter.onCallQualityChange = { metrics ->
                     onCallQualityChange?.invoke(metrics)
@@ -1066,7 +1612,28 @@ class TelnyxClient private constructor(
             client.playRingBackTone()
         }
         this.addToCalls(inviteCall)
+        if (!micGranted) endCallOnMicrophoneDenied(inviteCall)
         return inviteCall
+    }
+
+    /**
+     * JS parity (E5, `sdk:media-error`): an outbound call whose microphone permission is denied
+     * never sends its invite. It ends right after [newInvite] returns, so the app sees an
+     * ordinary end (BYE + DONE, USER_BUSY/17 like JS pre-answer) of a call it already holds,
+     * never a call-less session error. The report records 42001 and end_reason failed.
+     */
+    private fun endCallOnMicrophoneDenied(deniedCall: Call) {
+        Handler(Looper.getMainLooper()).post {
+            val signalingCallId = deniedCall.currentSignalingCallId()
+            if (calls[signalingCallId] !== deniedCall) return@post // the app already ended it
+            callReportV2?.mediaError(deniedCall.v2CaptureToken)
+            val reason = CallTerminationReason(cause = CauseCode.USER_BUSY.name, causeCode = CauseCode.USER_BUSY.code)
+            emitSocketResponse(SocketResponse.messageReceived(ReceivedMessageBody(SocketMethod.BYE.methodName,
+                ByeResponse(callId = appCallId(signalingCallId), cause = reason.cause, causeCode = reason.causeCode))))
+            deniedCall.updateCallState(CallState.DONE(reason))
+            removeFromCalls(signalingCallId)
+            latencyTracker.cancelCallTracking(deniedCall.callId)
+        }
     }
 
 
@@ -1080,6 +1647,16 @@ class TelnyxClient private constructor(
         val appFacingCallId = appCallId(signalingCallId)
         val endCall = calls[signalingCallId]
         endCall?.apply {
+            if (NATIVE_V2_TYPED_PUSH_SUPPORTED) {
+                // JS/iOS parity: the action follows the SDK boundary semantics of v2EndCallAction.
+                recordV2PushObservation(CallReportV2NativePushObservation.CallAction(
+                    action = v2EndCallAction(this),
+                    source = CallReportV2NativePushObservation.SOURCE_SDK_ENTRY,
+                    push = pushObservationCorrelation,
+                    interactionSource = CallReportV2NativePushObservation.INTERACTION_SDK_API),
+                    token = v2CaptureToken)
+            }
+            callReportV2?.termination(v2CaptureToken, local = true)
             val uuid: String = UUID.randomUUID().toString()
             // Determine cause code and name based on call state
             val (causeCode, causeName) = when (callStateFlow.value) {
@@ -1092,7 +1669,7 @@ class TelnyxClient private constructor(
             }
             val terminationReason = CallTerminationReason(cause = causeName, causeCode = causeCode)
 
-            Logger.d(
+            v2Logger.d(
                 tag = "EndCall",
                 message = "Ending call with ID: $signalingCallId, current state: ${callStateFlow.value}, cause: $causeName ($causeCode)"
             )
@@ -1137,7 +1714,7 @@ class TelnyxClient private constructor(
             if (!socket.sendReturning(byeMessageBody)) {
                 // JS parity (VSDK-393): BYE send failure -> BYE_SEND_FAILED
                 Logger.e(message = "Failed to send BYE for call $signalingCallId")
-                client.emitError(TelnyxErrorCode.BYE_SEND_FAILED.code)
+                client.emitError(TelnyxErrorCode.BYE_SEND_FAILED.code, token = v2CaptureToken)
             }
             resetCallOptions()
             client.stopMediaPlayer()
@@ -1162,7 +1739,7 @@ class TelnyxClient private constructor(
             Logger.w(
                 message = "Multiple active calls detected: ${otherActiveCalls.size} existing call(s) while adding ${call.currentSignalingCallId()}"
             )
-            emitWarning(TelnyxWarningCode.MULTIPLE_ACTIVE_CALLS_DETECTED.code)
+            emitWarning(TelnyxWarningCode.MULTIPLE_ACTIVE_CALLS_DETECTED.code, call.v2CaptureToken)
         }
         calls[call.currentSignalingCallId()] = call
     }
@@ -1205,7 +1782,7 @@ class TelnyxClient private constructor(
         synchronized(pendingIceCandidates) {
             val removedCandidates = pendingIceCandidates.remove(callId)
             removedCandidates?.let {
-                Logger.d(
+                v2Logger.d(
                     tag = "removeFromCalls",
                     message = "Cleaned up ${it.size} pending ICE candidates for ended call $callId"
                 )
@@ -1216,32 +1793,79 @@ class TelnyxClient private constructor(
     private var socketReconnection: TxSocket? = null
 
     internal var isNetworkCallbackRegistered = false
+    /** #4: the last observed validated-network fact, to debounce duplicate online callbacks. */
+    @Volatile
+    internal var lastObservedNetworkOnline: Boolean? = null
+    internal fun observeV2Network() {
+        runCatching {
+            val manager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+            val network = manager.activeNetwork
+            val caps = manager.getNetworkCapabilities(network)
+            val type = when {
+                network == null -> "NONE"
+                caps == null -> "UNKNOWN"
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN) -> "VPN"
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) -> "WIFI"
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) -> "CELLULAR"
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET) -> "ETHERNET"
+                else -> "UNKNOWN"
+            }
+            val online = caps?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+            lastObservedNetworkOnline = online
+            callReportV2?.network(type, online, caps?.linkDownstreamBandwidthKbps)
+        }
+    }
     private val networkCallback = object : ConnectivityHelper.NetworkCallback() {
+        override fun onCapabilitiesChanged(network: android.net.Network, capabilities: android.net.NetworkCapabilities) {
+            observeV2Network()
+            super.onCapabilitiesChanged(network, capabilities)
+        }
         override fun onNetworkAvailable() {
+            val debounced = shouldDebounceOnlineCallback()
+            if (!debounced) observeV2Network()
+            if (debounced) return
             if (isDeclinePushConnection) {
                 return
             }
 
-            Logger.d(
-                message = Logger.formatMessage(
+            v2Logger.d(
+                message = v2Logger.formatMessage(
                     "[%s] :: There is a network available",
                     this@TelnyxClient.javaClass.simpleName
                 )
             )
+            // #2: the network is back — stop the offline recovery loop so the normal
+            // reconnect owns the next connect (immediately, as today).
+            stopOfflineRecoveryLoop()
             // User has been logged in
             resetGatewayCounters()
-            if (reconnecting && (credentialSessionConfig != null || tokenSessionConfig != null)) {
+            if (shouldLaunchReconnectOnOnline()) {
                 launchReconnectJob()
             }
         }
 
+        override fun onNetworkLost(network: Network) {
+            if (isStaleNetworkLoss(network)) {
+                observeV2Network()
+                v2Logger.d(
+                    message = v2Logger.formatMessage(
+                        "[%s] :: ignoring network loss for a non-socket network: socket already recovered",
+                        this@TelnyxClient.javaClass.simpleName
+                    )
+                )
+                return
+            }
+            onNetworkUnavailable()
+        }
+
         override fun onNetworkUnavailable() {
+            observeV2Network()
             if (isDeclinePushConnection) {
                 return
             }
 
-            Logger.d(
-                message = Logger.formatMessage(
+            v2Logger.d(
+                message = v2Logger.formatMessage(
                     "[%s] :: There is no network available",
                     this@TelnyxClient.javaClass.simpleName
                 )
@@ -1251,6 +1875,10 @@ class TelnyxClient private constructor(
 
             Handler(Looper.getMainLooper()).postDelayed({
                 if (!ConnectivityHelper.isNetworkEnabled(context)) {
+                    // The lost-network callback can still see the old active network; once the
+                    // drop is confirmed the report records the offline transition explicitly.
+                    lastObservedNetworkOnline = false
+                    callReportV2?.network("NONE", false)
                     getActiveCalls().forEach { (_, call) ->
                         call.updateCallState(CallState.DROPPED(CallNetworkChangeReason.NETWORK_LOST))
                     }
@@ -1259,11 +1887,44 @@ class TelnyxClient private constructor(
 
                     // Start the reconnection timer to track timeout
                     startReconnectionTimer()
+
+                    // #2: while offline, keep making real connect attempts with the JS
+                    // backoff until the network returns or this timer fires.
+                    startOfflineRecoveryLoop()
                 } else {
                     //Network is switched here. Either from Wifi to LTE or vice-versa
                     launchReconnectJob()
                 }
             }, RECONNECT_DELAY)
+        }
+    }
+
+    /** #4: a duplicate online callback while a connect attempt is in flight must neither re-emit
+     * the transition nor restart the connect; an open (stale) socket never blocks recovery. */
+    private fun shouldDebounceOnlineCallback(): Boolean =
+        lastObservedNetworkOnline == true && socket.isConnectAttemptInFlight
+
+    /** #4: an online callback restarts the connect only when reconnecting, configured, and no
+     * connect attempt is in flight (an already open socket keeps the recovery path open). */
+    internal fun shouldLaunchReconnectOnOnline(): Boolean =
+        reconnecting && (credentialSessionConfig != null || tokenSessionConfig != null) && !socket.isConnectAttemptInFlight
+
+    /**
+     * V2 parity (JS single reattach): true when a network-loss callback is stale — it reports
+     * a network other than the one the recovered socket uses, that socket network is still
+     * validated, and the socket is open, logged in, and not connecting. The recovery already
+     * happened on that network, so a second reattach must not be triggered.
+     */
+    internal fun isStaleNetworkLoss(network: Network?): Boolean {
+        val known = socketNetwork
+        val caps = (context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)
+            ?.getNetworkCapabilities(known)
+        val validated = caps?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+        return when {
+            known == null -> false
+            network == known -> false
+            !validated -> false
+            else -> !socket.isConnectAttemptInFlight && socket.isConnected
         }
     }
 
@@ -1281,7 +1942,22 @@ class TelnyxClient private constructor(
                 delay(delayMs)
             }
             if (reconnecting) {
-                reconnectToSocket()
+                try {
+                    reconnectToSocket()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    // A failed reconnection attempt must never reach the hosting
+                    // process's uncaught handler: log and leave the owned
+                    // reconnection timer to drive the next step of the cycle.
+                    v2Logger.e(
+                        message = v2Logger.formatMessage(
+                            "[%s] :: Reconnection attempt failed: %s",
+                            this@TelnyxClient.javaClass.simpleName,
+                            failure.javaClass.simpleName
+                        )
+                    )
+                }
             }
         }
         reconnectJob = job
@@ -1291,6 +1967,49 @@ class TelnyxClient private constructor(
             }
         }
     }
+
+    /**
+     * #2: starts the offline recovery loop (JS parity: reconnect with the JS backoff while
+     * offline instead of waiting for the connectivity callback). The loop is owned by the
+     * monitor shared with the reconnection timer, so a second offline callback while the
+     * loop is already armed is ignored.
+     */
+    private fun startOfflineRecoveryLoop() {
+        synchronized(this) {
+            if (offlineRecoveryLoop != null) {
+                return
+            }
+            val scheduler = OfflineReconnectScheduler(
+                attempt = { offlineRecoveryAttempt() },
+                stopWhen = { !reconnecting || isDeclinePushConnection },
+                schedule = { delayMs, block ->
+                    val job = clientScope.launch {
+                        delay(delayMs)
+                        block()
+                    }
+                    offlineRecoveryLoopJob?.cancel()
+                    offlineRecoveryLoopJob = job
+                },
+            )
+            offlineRecoveryLoop = scheduler
+            scheduler.start()
+        }
+        v2Logger.d(message = "Offline recovery loop started")
+    }
+
+    /** #2: stops the offline recovery loop (network back, timeout, or teardown). */
+    private fun stopOfflineRecoveryLoop() {
+        synchronized(this) {
+            offlineRecoveryLoop?.cancel()
+            offlineRecoveryLoop = null
+            offlineRecoveryLoopJob?.cancel()
+            offlineRecoveryLoopJob = null
+        }
+    }
+
+    /** #2: true while the offline recovery loop owns the connect attempts. */
+    internal fun offlineRecoveryActive(): Boolean =
+        synchronized(this) { offlineRecoveryLoop?.isRunning == true }
 
     /**
      * JS parity (VSDK-393): mirrors BaseSession._checkTokenExpiry.
@@ -1352,7 +2071,7 @@ class TelnyxClient private constructor(
      * the id from [explicitPush] or publishes reconnect metadata for the cached id.
      *
      * Runs under the same `synchronized(this)` monitor as [processCallFromPush],
-     * [clearPendingPushCall] and [claimPendingPushCall]. Every connect path advances the
+     * [clearPendingPushCall] and [claimPendingPushTelemetry]. Every connect path advances the
      * connection generation before it touches pending-push state, so checking
      * [isCurrentConnection] here stops a superseded attempt from overwriting or clearing
      * the routing of the connection that replaced it.
@@ -1479,6 +2198,18 @@ class TelnyxClient private constructor(
             return@withContext
         }
 
+        connectRecoveringSocket(offlineRetry = false)
+    }
+
+    /**
+     * One connect cycle of a recovery loop: swap to a fresh TxSocket and connect.
+     * [offlineRetry] marks attempts driven by the offline recovery loop (#2): they do not
+     * restart the reconnection timer (it is owned by the cycle that detected the loss) and
+     * their never-opened failures report the session's canonical connect error.
+     */
+    private fun connectRecoveringSocket(offlineRetry: Boolean) {
+        val credentialConfig = credentialSessionConfig
+        val tokenConfig = tokenSessionConfig
         val generation = nextConnectionGeneration()
         val reconnectSocket = TxSocket(
             socket.host_address,
@@ -1496,8 +2227,12 @@ class TelnyxClient private constructor(
                 return@launchSocketConnect
             }
 
-            // Socket is now the reconnectionSocket
-            socket = reconnectSocket
+            // Socket is now the reconnectionSocket — the swap is owned by the
+            // same guard as auth publication and the commit in
+            // onLoginResponseConfirmedImpl so a response in flight can never
+            // bind across a half-swapped socket: it either sees the old socket
+            // (binds, then the newer cycle supersedes) or is rejected.
+            synchronized(this) { socket = reconnectSocket }
 
             if (providedHostAddress == null) {
                 providedHostAddress =
@@ -1520,7 +2255,8 @@ class TelnyxClient private constructor(
                 providedHostAddress,
                 providedPort,
                 routing.pushMetaData,
-                isCurrentConnection = { isCurrentConnectionGeneration(generation, reconnectSocket) }
+                isCurrentConnection = { isCurrentConnectionGeneration(generation, reconnectSocket) },
+                offlineRetry = offlineRetry
             ) socketConnect@ {
                 if (!isCurrentConnectionGeneration(generation, reconnectSocket)) {
                     return@socketConnect
@@ -1544,26 +2280,54 @@ class TelnyxClient private constructor(
         }
     }
 
+    /**
+     * One attempt of the offline recovery loop (#2): a real connect cycle on the existing
+     * TxSocket path. The reconnection timer is owned by the cycle that detected the loss
+     * and is not restarted per attempt; the reconnecting status and the call disconnect
+     * already ran when the loss was confirmed.
+     */
+    private fun offlineRecoveryAttempt() {
+        val hasRecoveryConfig = credentialSessionConfig != null || tokenSessionConfig != null
+        if (isDeclinePushConnection || !reconnecting || !hasRecoveryConfig) {
+            return
+        }
+        connectRecoveringSocket(offlineRetry = true)
+    }
+
     init {
-        // Generate random UUID for sessid param, convert it to string and set globally
-        sessid = UUID.randomUUID().toString()
+        if (!BuildConfig.IS_TESTING.get()) {
+            try { com.telnyx.webrtc.sdk.observability.AndroidV2Installer.install(this,
+                com.telnyx.webrtc.sdk.observability.CallReportV2Config(), constructing = true) }
+            catch (_: Exception) { /* Reporting must not prevent SDK construction. */ }
+            catch (_: LinkageError) { /* Optional reporting runtime unavailable. */ }
+        }
+        try {
+            // Generate random UUID for sessid param, convert it to string and set globally
+            sessid = UUID.randomUUID().toString()
 
-        // Initialize deprecated LiveData for backward compatibility
-        socketResponseLiveData =
-            MutableLiveData<SocketResponse<ReceivedMessageBody>>(SocketResponse.initialised())
+            // Initialize deprecated LiveData for backward compatibility
+            socketResponseLiveData =
+                MutableLiveData<SocketResponse<ReceivedMessageBody>>(SocketResponse.initialised())
 
-        // Initialize both SharedFlow and LiveData with initial state
-        emitSocketResponse(SocketResponse.initialised())
+            // Initialize both SharedFlow and LiveData with initial state
+            emitSocketResponse(SocketResponse.initialised())
 
-        // Initialize connection status as disconnected
-        emitConnectionStatus(ConnectionStatus.DISCONNECTED)
+            // Initialize connection status as disconnected
+            emitConnectionStatus(ConnectionStatus.DISCONNECTED)
 
-        socket = TxSocket(
-            host_address = Config.TELNYX_PROD_HOST_ADDRESS,
-            port = Config.TELNYX_PORT
-        )
-        if (!isDeclinePushConnection) {
-            registerNetworkCallback()
+            socket = TxSocket(
+                host_address = Config.TELNYX_PROD_HOST_ADDRESS,
+                port = Config.TELNYX_PORT
+            )
+            if (!isDeclinePushConnection) {
+                registerNetworkCallback()
+            }
+
+            callReportV2CreationDurationMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime()) - callReportV2CreatedAtMs
+            runCatching { callReportV2?.creationFinished(callReportV2CreationDurationMs) }
+        } catch (failure: Exception) {
+            runCatching { callReportV2?.creationFailed(failure.javaClass.simpleName) }
+            throw failure
         }
     }
 
@@ -1640,8 +2404,8 @@ class TelnyxClient private constructor(
             return false
         }
 
-        Logger.d(
-            message = Logger.formatMessage(
+        v2Logger.d(
+            message = v2Logger.formatMessage(
                 "[%s] :: Ignoring %s during decline push connection",
                 this@TelnyxClient.javaClass.simpleName,
                 methodName
@@ -1671,6 +2435,7 @@ class TelnyxClient private constructor(
     ) {
 
         clearTransientDeclinePushMode()
+        applyCallReportV2Environment(providedServerConfig)
         emitSocketResponse(SocketResponse.initialised())
         waitingForReg = true
         invalidateGatewayResponseTimer()
@@ -1696,13 +2461,15 @@ class TelnyxClient private constructor(
             host_address = providedHostAddress!!,
             port = providedServerConfig.port
         )
-        socket = connectSocket
+        // t027: every socket replacement participates in the login-commit ownership
+        // guard so a response in flight can never bind across a half-swapped socket.
+        synchronized(this) { socket = connectSocket }
 
         providedPort = providedServerConfig.port
         providedTurn = providedServerConfig.turn
         providedStun = providedServerConfig.stun
         if (ConnectivityHelper.isNetworkEnabled(context)) {
-            Logger.d(message = "Provided Host Address: $providedHostAddress")
+            v2Logger.d(message = "Provided Host Address: $providedHostAddress")
             launchSocketConnect {
                 connectSocket.connectWithConnectionGuard(
                     this@TelnyxClient,
@@ -1743,6 +2510,8 @@ class TelnyxClient private constructor(
         autoLogin: Boolean = true,
     ) {
         clearTransientDeclinePushMode()
+        applyCallReportV2Environment(providedServerConfig)
+        reportPushRegistrationToken(credentialConfig.fcmToken)
         isSocketDebug = credentialConfig.debug
         enableCallQualityReports = credentialConfig.enableCallQualityReports
         callQualityReportInterval = credentialConfig.callQualityReportInterval
@@ -1770,21 +2539,26 @@ class TelnyxClient private constructor(
             providedServerConfig.host
         }
 
-        if (credentialConfig.region != Region.AUTO)
+        v2ConfiguredRegion = credentialConfig.region.value
+        if (credentialConfig.region != Region.AUTO) {
+            v2RegionHint = credentialConfig.region.value
             providedHostAddress = "${credentialConfig.region.value}.$providedHostAddress"
+        }
 
         socket.destroy()
         val connectSocket = TxSocket(
             host_address = providedHostAddress!!,
             port = providedServerConfig.port
         )
-        socket = connectSocket
+        // t027: every socket replacement participates in the login-commit ownership
+        // guard so a response in flight can never bind across a half-swapped socket.
+        synchronized(this) { socket = connectSocket }
 
         providedPort = providedServerConfig.port
         providedTurn = providedServerConfig.turn
         providedStun = providedServerConfig.stun
         if (ConnectivityHelper.isNetworkEnabled(context)) {
-            Logger.d(message = "Provided Host Address: $providedHostAddress")
+            v2Logger.d(message = "Provided Host Address: $providedHostAddress")
 
             launchSocketConnect {
                 if (!isCurrentConnectionGeneration(generation, connectSocket)) {
@@ -1797,7 +2571,7 @@ class TelnyxClient private constructor(
                         providedHostAddress!!,
                         providedPort!!
                     )
-                    Logger.d(message = "Verified Host Address: $providedHostAddress")
+                    v2Logger.d(message = "Verified Host Address: $providedHostAddress")
                 }
 
                 if (!isCurrentConnectionGeneration(generation, connectSocket)) {
@@ -1853,6 +2627,8 @@ class TelnyxClient private constructor(
         autoLogin: Boolean = true,
     ) {
         clearTransientDeclinePushMode()
+        applyCallReportV2Environment(providedServerConfig)
+        reportPushRegistrationToken(tokenConfig.fcmToken)
         isSocketDebug = tokenConfig.debug
         enableCallQualityReports = tokenConfig.enableCallQualityReports
         callQualityReportInterval = tokenConfig.callQualityReportInterval
@@ -1879,21 +2655,26 @@ class TelnyxClient private constructor(
             providedServerConfig.host
         }
 
-        if (tokenConfig.region != Region.AUTO)
+        v2ConfiguredRegion = tokenConfig.region.value
+        if (tokenConfig.region != Region.AUTO) {
+            v2RegionHint = tokenConfig.region.value
             providedHostAddress = "${tokenConfig.region.value}.$providedHostAddress"
+        }
 
         socket.destroy()
         val connectSocket = TxSocket(
             host_address = providedHostAddress!!,
             port = providedServerConfig.port
         )
-        socket = connectSocket
+        // t027: every socket replacement participates in the login-commit ownership
+        // guard so a response in flight can never bind across a half-swapped socket.
+        synchronized(this) { socket = connectSocket }
 
         providedPort = providedServerConfig.port
         providedTurn = providedServerConfig.turn
         providedStun = providedServerConfig.stun
         if (ConnectivityHelper.isNetworkEnabled(context)) {
-            Logger.d(message = "Provided Host Address: $providedHostAddress")
+            v2Logger.d(message = "Provided Host Address: $providedHostAddress")
 
             launchSocketConnect {
                 if (!isCurrentConnectionGeneration(generation, connectSocket)) {
@@ -1906,7 +2687,7 @@ class TelnyxClient private constructor(
                         providedHostAddress!!,
                         providedPort!!
                     )
-                    Logger.d(message = "Verified Host Address: $providedHostAddress")
+                    v2Logger.d(message = "Verified Host Address: $providedHostAddress")
                 }
 
                 if (!isCurrentConnectionGeneration(generation, connectSocket)) {
@@ -1965,6 +2746,7 @@ class TelnyxClient private constructor(
         logLevel: LogLevel = LogLevel.NONE,
     ) {
         clearTransientDeclinePushMode()
+        applyCallReportV2Environment(providedServerConfig)
         emitSocketResponse(SocketResponse.initialised())
         waitingForReg = true
         invalidateGatewayResponseTimer()
@@ -1980,14 +2762,16 @@ class TelnyxClient private constructor(
             host_address = providedHostAddress!!,
             port = providedServerConfig.port
         )
-        socket = connectSocket
+        // t027: every socket replacement participates in the login-commit ownership
+        // guard so a response in flight can never bind across a half-swapped socket.
+        synchronized(this) { socket = connectSocket }
 
         providedPort = providedServerConfig.port
         providedTurn = providedServerConfig.turn
         providedStun = providedServerConfig.stun
 
         if (ConnectivityHelper.isNetworkEnabled(context)) {
-            Logger.d(message = "Provided Host Address: $providedHostAddress")
+            v2Logger.d(message = "Provided Host Address: $providedHostAddress")
 
             launchSocketConnect {
                 if (!isCurrentConnectionGeneration(generation, connectSocket)) {
@@ -2041,11 +2825,31 @@ class TelnyxClient private constructor(
         txPushMetaData: String? = null,
     ) {
         isDeclinePushConnection = true
+        applyCallReportV2Environment(providedServerConfig)
         val declineConfig = when (config) {
             is CredentialConfig -> config.copy(autoReconnect = false)
             is TokenConfig -> config.copy(autoReconnect = false)
         }
+        reportPushRegistrationToken(when (config) {
+            is CredentialConfig -> config.fcmToken
+            is TokenConfig -> config.fcmToken
+        })
         try {
+            // One push delivery, one push_id: the helper correlation carried in the
+            // forwarded metadata is reused for the SDK-owned observations of this decline.
+            val pushMetadata = if (txPushMetaData != null) {
+                Gson().fromJson(txPushMetaData, PushMetaData::class.java)
+            } else null
+            if (txPushMetaData != null) {
+                observePushProviderFcm()
+                // The decline push is attributed to the push call it declines: the pending
+                // lease carries the push metadata call_id for the call_action and the
+                // terminal call record, exactly like the answer-from-push flow. The
+                // decline's own call_action is emitted by [completeDeclinePushCallReporting]
+                // before the background decline disconnects, so it follows the push
+                // families drained at session bind.
+                reportPendingPushCallId(pushMetadata)
+            }
             emitSocketResponse(SocketResponse.initialised())
             waitingForReg = true
             invalidateGatewayResponseTimer()
@@ -2053,9 +2857,8 @@ class TelnyxClient private constructor(
 
             // Claim the connection before touching push state (see connect()).
             val generation = nextConnectionGeneration()
-            val explicitPush = txPushMetaData?.let { Gson().fromJson(it, PushMetaData::class.java) }
-            providedHostAddress = if (explicitPush != null) {
-                synchronized(this) { pushMetaData = explicitPush }
+            providedHostAddress = if (txPushMetaData != null) {
+                synchronized(this) { pushMetaData = pushMetadata }
                 providedServerConfig.host
             } else {
                 providedServerConfig.host
@@ -2066,15 +2869,17 @@ class TelnyxClient private constructor(
                 host_address = providedHostAddress!!,
                 port = providedServerConfig.port
             )
-            socket = connectSocket
+            // t027: every socket replacement participates in the login-commit ownership
+        // guard so a response in flight can never bind across a half-swapped socket.
+        synchronized(this) { socket = connectSocket }
 
             providedPort = providedServerConfig.port
             providedTurn = providedServerConfig.turn
             providedStun = providedServerConfig.stun
 
             if (ConnectivityHelper.isNetworkEnabled(context)) {
-                Logger.d(message = "Provided Host Address: $providedHostAddress")
-                val routing = resolveConnectionRouting(providedHostAddress, explicitPush) {
+                v2Logger.d(message = "Provided Host Address: $providedHostAddress")
+                val routing = resolveConnectionRouting(providedHostAddress, pushMetadata) {
                     isCurrentConnectionGeneration(generation, connectSocket)
                 }
                 if (routing == null) {
@@ -2267,6 +3072,8 @@ class TelnyxClient private constructor(
             id = uuid,
             method = SocketMethod.LOGIN.methodName,
             params = LoginParam(
+                sdkInstanceId = callReportV2InstanceId,
+                telemetryEnabled = callReportV2?.sendsToServerForLogin() == true,
                 loginToken = null,
                 login = user,
                 passwd = password,
@@ -2277,7 +3084,7 @@ class TelnyxClient private constructor(
                 mobileSdkVersion = sdkIdentity.version,
             )
         )
-        Logger.d(message = "Auto login with credentialConfig")
+        v2Logger.d(message = "Auto login with credentialConfig")
         
         // Start registration latency tracking
         latencyTracker.startRegistrationTracking()
@@ -2286,6 +3093,13 @@ class TelnyxClient private constructor(
         if (!canSend()) {
             return
         }
+        // t027 B-WIN: publish/invalidate the auth owner (which also clears the
+        // recorder session under the same guard) BEFORE any new capture auth/clear
+        // effect, so an older response can never bind under an already-new auth.
+        v2NotePendingLogin(uuid, targetSocket)
+        callReportV2?.loginRpc(uuid)
+        callReportV2?.authenticate("sip_credentials", user, password)
+        reportPendingPushAttachStarted(uuid)
         targetSocket.send(loginMessage)
     }
 
@@ -2322,7 +3136,7 @@ class TelnyxClient private constructor(
             params = params
         )
         val message = Gson().toJson(disablePushMessage)
-        Logger.d("disablePushMessage", message)
+        v2Logger.d("disablePushMessage", message)
         socket.send(disablePushMessage)
     }
 
@@ -2336,6 +3150,7 @@ class TelnyxClient private constructor(
     private fun attachCall() {
 
         attachCallId = UUID.randomUUID().toString()
+        reportPendingPushAttachStarted(attachCallId!!)
         val params = AttachCallParams(
             userVariables = AttachUserVariables(),
             mobileSdkName = sdkIdentity.name,
@@ -2347,28 +3162,33 @@ class TelnyxClient private constructor(
             method = SocketMethod.ATTACH_CALL.methodName,
             params = params
         )
-        Logger.d("sending attach Call", attachPushMessage.toString())
+        v2Logger.d("sending attach Call", attachPushMessage.toString())
         socket.send(attachPushMessage)
         startPushInviteTimeout()
     }
 
     private fun startPushInviteTimeout() {
         pushInviteTimeoutJob?.cancel()
-        // Read pending callId under the same lock used by claimPendingPushCall()
+        // Read pending callId under the same lock used by claimPendingPushTelemetry()
         // and clearPendingPushCall() to avoid a TOCTOU race where the pending
         // state is cleared between this read and the coroutine's claim.
         val pendingCallId = synchronized(this) {
             pushMetaData?.callId.toUuidOrNull() ?: pendingPushAppCallId
         }
         if (pendingCallId == null) {
-            Logger.w(message = "Cannot start push INVITE timeout without a valid push call_id")
+            v2Logger.w(message = "Cannot start push INVITE timeout without a valid push call_id")
             return
         }
 
-        Logger.d(message = "Starting post-attach INVITE timeout for push call $pendingCallId")
+        v2Logger.d(message = "Starting post-attach INVITE timeout for push call $pendingCallId")
         pushInviteTimeoutJob = clientScope.launch {
             delay(pushInviteTimeoutMs)
-            val claimedCallId = claimPendingPushCall() ?: return@launch
+            val claimed = claimPendingPushTelemetry() ?: return@launch
+            val claimedCallId = claimed.callId ?: return@launch
+            reportPushAttachOutcome(claimed, succeeded = false,
+                outcome = CallReportV2NativePushObservation.OUTCOME_FAILED, reason = "invite_timeout",
+                token = null,
+                legacyReason = com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Reason.INVITE_TIMEOUT)
 
             val terminationReason = CallTerminationReason(
                 cause = "ORIGINATOR_CANCEL",
@@ -2383,19 +3203,45 @@ class TelnyxClient private constructor(
                 sipCode = terminationReason.sipCode,
                 sipReason = terminationReason.sipReason
             )
+            // Missed-call cleanup: the pending push call never received its INVITE. The
+            // pending lease is finished with exactly one call_ended (answered=false) so a
+            // callee-side record exists for the push metadata call_id.
+            releasePendingPushCallReporting(resolved = false, terminated = terminationReason)
         }
     }
 
-    /** Atomically takes ownership of pending push cleanup for INVITE/BYE/timeout races. */
-    private fun claimPendingPushCall(): UUID? = synchronized(this) {
+    private fun claimPendingPushTelemetry(): PendingPushClaim? = synchronized(this) {
         if (!isCallPendingFromPush) return@synchronized null
         val callId = pushMetaData?.callId.toUuidOrNull() ?: pendingPushAppCallId
+        val pushId = pushTelemetryPushId
+        val attemptId = pushTelemetryAttachAttempt?.takeIf { it.callId == callId }?.attemptId
         isCallPendingFromPush = false
         pendingPushAppCallId = null
         pushMetaData = null
+        pushTelemetryPushId = null
         pushInviteTimeoutJob?.cancel()
         pushInviteTimeoutJob = null
-        callId
+        PendingPushClaim(callId, pushId, attemptId)
+    }
+
+    /** One attach start/result pair, emitted exactly once at the observed boundary. */
+    private fun reportPushAttachOutcome(claimed: PendingPushClaim?, succeeded: Boolean,
+        outcome: String?, reason: String?, token: com.telnyx.webrtc.sdk.observability.V2CaptureToken?,
+        legacyReason: com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Reason?) {
+        if (claimed == null) return
+        if (NATIVE_V2_TYPED_PUSH_SUPPORTED) {
+            recordV2PushObservation(CallReportV2NativePushObservation.PushAttachment(
+                stage = CallReportV2NativePushObservation.ATTACHMENT_RESULT,
+                source = CallReportV2NativePushObservation.SOURCE_SDK_ENTRY,
+                push = pushCorrelation(claimed.pushId),
+                outcome = outcome,
+                reason = reason,
+                attemptId = claimed.attemptId), token = token)
+        } else {
+            reportPushMilestone(if (succeeded) com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Fact.PUSH_ATTACH_SUCCEEDED
+                else com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Fact.PUSH_ATTACH_FAILED,
+                claimed.callId, legacyReason)
+        }
     }
 
     private fun emitPendingPushBye(
@@ -2480,6 +3326,8 @@ class TelnyxClient private constructor(
             id = uuid,
             method = SocketMethod.LOGIN.methodName,
             params = LoginParam(
+                sdkInstanceId = callReportV2InstanceId,
+                telemetryEnabled = callReportV2?.sendsToServerForLogin() == true,
                 loginToken = token,
                 login = null,
                 passwd = null,
@@ -2498,6 +3346,11 @@ class TelnyxClient private constructor(
         if (!canSend()) {
             return
         }
+        // t027 B-WIN: owner publication precedes the capture auth (see above).
+        v2NotePendingLogin(uuid, targetSocket)
+        callReportV2?.loginRpc(uuid)
+        callReportV2?.authenticate("token", null, token)
+        reportPendingPushAttachStarted(uuid)
         targetSocket.send(loginMessage)
     }
 
@@ -2554,6 +3407,8 @@ class TelnyxClient private constructor(
         )
 
         val anonymousLoginParams = AnonymousLoginParams(
+            sdkInstanceId = callReportV2InstanceId,
+            telemetryEnabled = false,
             targetType = targetType,
             targetId = targetId,
             targetVersionId = targetVersionId,
@@ -2572,10 +3427,14 @@ class TelnyxClient private constructor(
             params = anonymousLoginParams
         )
 
-        Logger.d(message = "Anonymous Login Message: ${Gson().toJson(loginMessage)}")
+        v2Logger.d(message = "Anonymous Login Message: ${Gson().toJson(loginMessage)}")
         if (!canSend()) {
             return
         }
+        // t027 B-WIN: owner publication precedes the capture auth (see above).
+        v2NotePendingLogin(uuid, targetSocket)
+        callReportV2?.loginRpc(uuid)
+        callReportV2?.authenticate("anonymous", targetId, targetType)
         targetSocket.send(loginMessage)
     }
 
@@ -2617,7 +3476,7 @@ class TelnyxClient private constructor(
             params = aiConversationParams
         )
 
-        Logger.d(message = "AI Conversation Message: ${Gson().toJson(aiConversationMessage)}")
+        v2Logger.d(message = "AI Conversation Message: ${Gson().toJson(aiConversationMessage)}")
         socket.send(aiConversationMessage)
     }
 
@@ -2680,7 +3539,7 @@ class TelnyxClient private constructor(
             params = modifyParams
         )
 
-        Logger.d(message = "Update Media Message: ${Gson().toJson(modifyMessage)}")
+        v2Logger.d(message = "Update Media Message: ${Gson().toJson(modifyMessage)}")
         socket.send(modifyMessage)
     }
 
@@ -2760,6 +3619,8 @@ class TelnyxClient private constructor(
             id = uuid,
             method = SocketMethod.LOGIN.methodName,
             params = LoginParam(
+                sdkInstanceId = callReportV2InstanceId,
+                telemetryEnabled = callReportV2?.sendsToServerForLogin() == true,
                 loginToken = null,
                 login = user,
                 passwd = password,
@@ -2768,11 +3629,15 @@ class TelnyxClient private constructor(
                 sessid = sessid
             )
         )
-        Logger.d(message = "Auto login with credentialConfig for decline push")
+        v2Logger.d(message = "Auto login with credentialConfig for decline push")
 
         if (!canSend()) {
             return
         }
+        // t027 B-WIN: owner publication precedes the capture auth (see above).
+        v2NotePendingLogin(uuid, targetSocket)
+        callReportV2?.loginRpc(uuid)
+        callReportV2?.authenticate("sip_credentials", user, password)
         targetSocket.send(loginMessage)
     }
 
@@ -2832,6 +3697,8 @@ class TelnyxClient private constructor(
             id = uuid,
             method = SocketMethod.LOGIN.methodName,
             params = LoginParam(
+                sdkInstanceId = callReportV2InstanceId,
+                telemetryEnabled = callReportV2?.sendsToServerForLogin() == true,
                 loginToken = token,
                 login = null,
                 passwd = null,
@@ -2840,11 +3707,15 @@ class TelnyxClient private constructor(
                 sessid = sessid
             )
         )
-        Logger.d(message = "Auto login with tokenConfig for decline push")
+        v2Logger.d(message = "Auto login with tokenConfig for decline push")
 
         if (!canSend()) {
             return
         }
+        // t027 B-WIN: owner publication precedes the capture auth (see above).
+        v2NotePendingLogin(uuid, targetSocket)
+        callReportV2?.loginRpc(uuid)
+        callReportV2?.authenticate("token", null, token)
         targetSocket.send(loginMessage)
     }
 
@@ -2860,7 +3731,7 @@ class TelnyxClient private constructor(
      * @see [TxLogger]
      */
     private fun setSDKLogLevel(logLevel: LogLevel, customLogger: TxLogger? = null) {
-        Logger.init(logLevel, customLogger)
+        v2Logger.init(logLevel, customLogger)
     }
 
     /**
@@ -2884,6 +3755,7 @@ class TelnyxClient private constructor(
      * @see [AudioDevice]
      */
     fun setAudioOutputDevice(audioDevice: AudioDevice) {
+        callReportV2?.nativeFact(com.telnyx.webrtc.sdk.observability.V2NativeFact.AudioOutputRequested(audioDevice))
         val availableTypes = getAvailableAudioOutputTypes()
         when (audioDevice) {
             AudioDevice.BLUETOOTH -> {
@@ -2891,8 +3763,8 @@ class TelnyxClient private constructor(
                     audioManager?.mode = AudioManager.MODE_IN_COMMUNICATION
                     audioManager?.isBluetoothScoOn = true
                 } else {
-                    Logger.d(
-                        message = Logger.formatMessage(
+                    v2Logger.d(
+                        message = v2Logger.formatMessage(
                             "[%s] :: No Bluetooth device detected",
                             this@TelnyxClient.javaClass.simpleName
                         )
@@ -2949,7 +3821,7 @@ class TelnyxClient private constructor(
                     mediaPlayer = MediaPlayer.create(context, it as Int)
                 }
                 val player = mediaPlayer ?: kotlin.run {
-                    Logger.d(message = "Ringtone not valid:: No ringtone will be played")
+                    v2Logger.d(message = "Ringtone not valid:: No ringtone will be played")
                     return
                 }
                 player.setWakeMode(context, PowerManager.PARTIAL_WAKE_LOCK)
@@ -2957,14 +3829,14 @@ class TelnyxClient private constructor(
                     player.start()
                     player.isLooping = true
                 }
-                Logger.d(message = "Ringtone playing")
+                v2Logger.d(message = "Ringtone playing")
             } catch (e: TypeCastException) {
-                Logger.e(message = "Exception: ${e.message}")
+                v2Logger.e(message = "Exception: ${e.message}")
             } catch (e: RuntimeException) {
                 releaseMediaPlayerAfterPlaybackFailure(e)
             }
         } ?: run {
-            Logger.d(message = "No ringtone specified :: No ringtone will be played")
+            v2Logger.d(message = "No ringtone specified :: No ringtone will be played")
         }
     }
 
@@ -3002,7 +3874,7 @@ class TelnyxClient private constructor(
             try {
                 mediaPlayer = MediaPlayer.create(context, it)
                 val player = mediaPlayer ?: kotlin.run {
-                    Logger.d(message = "Ringback tone not valid:: No ringback tone will be played")
+                    v2Logger.d(message = "Ringback tone not valid:: No ringback tone will be played")
                     return
                 }
                 player.setWakeMode(context, PowerManager.PARTIAL_WAKE_LOCK)
@@ -3014,12 +3886,12 @@ class TelnyxClient private constructor(
                 releaseMediaPlayerAfterPlaybackFailure(e)
             }
         } ?: run {
-            Logger.d(message = "No ringtone specified :: No ringtone will be played")
+            v2Logger.d(message = "No ringtone specified :: No ringtone will be played")
         }
     }
 
     private fun releaseMediaPlayerAfterPlaybackFailure(exception: Exception) {
-        Logger.e(message = "Exception: ${exception.message}")
+        v2Logger.e(message = "Exception: ${exception.message}")
         mediaPlayer?.release()
         mediaPlayer = null
     }
@@ -3035,7 +3907,7 @@ class TelnyxClient private constructor(
             mediaPlayer!!.release()
             mediaPlayer = null
         }
-        Logger.d(message = "ringtone/ringback media player stopped and released")
+        v2Logger.d(message = "ringtone/ringback media player stopped and released")
 
         // reset audio mode to communication
         audioManager?.mode = AudioManager.MODE_IN_COMMUNICATION
@@ -3043,9 +3915,17 @@ class TelnyxClient private constructor(
 
     private fun requestGatewayStatus() {
         if (waitingForReg) {
+            val gatewayRpcId = UUID.randomUUID().toString()
+            // t027 B-GW: publish/invalidate the gateway-RPC owner under the same
+            // guard as the login commit, BEFORE the RPC is sent, so a stale REGED
+            // response can never complete a newer auth's registration.
+            synchronized(this) {
+                v2LoginAttemptEpoch += 1
+                v2PendingGateway = PendingGatewayState(gatewayRpcId, socket, v2LoginAttemptEpoch, connectionGeneration.get())
+            }
             socket.send(
                 SendingMessageBody(
-                    id = UUID.randomUUID().toString(),
+                    id = gatewayRpcId,
                     method = SocketMethod.GATEWAY_STATE.methodName,
                     params = StateParams(
                         state = null
@@ -3056,21 +3936,258 @@ class TelnyxClient private constructor(
     }
 
     /**
+     * JS parity (VertoHandler ClientReady -> _checkGateway): every client_ready, a reconnect's
+     * included, polls gatewayState, so a reconnect during a call reports
+     * gateway_check_started/succeeded and gateway_state on that call. Observation only, and only
+     * while call reporting is on: the answer never touches registration, timers or errors
+     * (see [onGatewayStateResponseConfirmed]).
+     */
+    private fun requestGatewayObservation() {
+        if (callReportV2 == null) return
+        val rpcId = UUID.randomUUID().toString()
+        v2ObservedGatewayRpcId = rpcId
+        socket.send(
+            SendingMessageBody(
+                id = rpcId,
+                method = SocketMethod.GATEWAY_STATE.methodName,
+                params = StateParams(state = null)
+            )
+        )
+    }
+
+    /** The outstanding observation-only gateway poll sent by [requestGatewayObservation]. */
+    @Volatile private var v2ObservedGatewayRpcId: String? = null
+
+    /** Current outstanding gateway-RPC publication, guarded like the login commit. */
+    private data class PendingGatewayState(val rpcId: String, val socket: TxSocket, val epoch: Long, val generation: Int)
+
+    @Volatile private var v2PendingGateway: PendingGatewayState? = null
+
+    /**
+     * t027 B-GW: internal Native-client dispatch seam for the correlated gateway
+     * RPC response. The public TxSocketListener ABI is unchanged; a REGED state
+     * can complete the registration only when it correlates with the CURRENT
+     * outstanding gateway RPC (exact rpcId + socket + auth epoch + connection
+     * generation). Uncorrelated states remain observations.
+     */
+    internal fun onGatewayStateResponseConfirmed(
+        sentOn: TxSocket,
+        responseId: String?,
+        gatewayState: String,
+        sessionId: String?,
+    ) {
+        if (responseId != null && responseId == v2ObservedGatewayRpcId) {
+            v2ObservedGatewayRpcId = null
+            callReportV2?.gateway(gatewayState, "result")
+            return
+        }
+        val correlated = synchronized(this) {
+            val published = v2PendingGateway
+            val ok = published != null && responseId == published.rpcId &&
+                    published.socket === sentOn && socket === sentOn &&
+                    published.epoch == v2LoginAttemptEpoch &&
+                    published.generation == connectionGeneration.get()
+            if (ok) v2PendingGateway = null
+            ok
+        }
+        processGatewayState(gatewayState, sessionId, regedCorrelated = correlated, source = "result")
+    }
+
+    override fun onGatewayStateReceived(gatewayState: String, receivedSessionId: String?) {
+        // Uncorrelated gateway states (server pushes) are observations: a pushed
+        // REGED can never complete a registration (no outstanding correlated RPC).
+        processGatewayState(gatewayState, receivedSessionId, regedCorrelated = false, source = "notification")
+    }
+
+    private fun processGatewayState(gatewayState: String, sessionId: String?, regedCorrelated: Boolean, source: String) {
+        callReportV2?.gateway(gatewayState, source)
+        when (gatewayState) {
+            GatewayState.REGED.state -> processRegisteredGateway(sessionId, regedCorrelated)
+            GatewayState.NOREG.state -> reportGatewayFailure()
+            GatewayState.FAILED.state -> reportGatewayFailure()
+            (GatewayState.FAIL_WAIT.state), (GatewayState.DOWN.state) -> processGatewayRecovery()
+            GatewayState.EXPIRED.state -> reportGatewayFailure()
+            GatewayState.UNREGED.state -> Unit  // NOOP - logged within TxSocket
+            GatewayState.TRYING.state -> Unit   // NOOP - logged within TxSocket
+            GatewayState.REGISTER.state -> Unit // NOOP - logged within TxSocket
+            GatewayState.UNREGISTER.state -> Unit // NOOP - logged within TxSocket
+            else -> {
+                invalidateGatewayResponseTimer()
+                emitError(TelnyxErrorCode.UNEXPECTED_ERROR.code) // UNEXPECTED_ERROR
+            }
+        }
+    }
+
+    private fun processRegisteredGateway(sessionId: String?, regedCorrelated: Boolean) {
+        if (!regedCorrelated) return  // uncorrelated observation — never completes a registration
+        invalidateGatewayResponseTimer()
+        waitingForReg = false
+        sessionId?.let {
+            resetGatewayCounters()
+            onLoginSuccessful(it)
+        } ?: kotlin.run {
+            resetGatewayCounters()
+            onLoginSuccessful(sessid, providerConfirmed = false)
+        }
+    }
+
+    private fun reportGatewayFailure() {
+        invalidateGatewayResponseTimer()
+        emitError(TelnyxErrorCode.GATEWAY_FAILED.code) // GATEWAY_FAILED
+        disconnectTransientDeclinePushConnection()
+    }
+
+    private fun processGatewayRecovery() {
+        if (!isDeclinePushConnection && autoReconnectLogin && connectRetryCounter < RETRY_CONNECT_TIME) {
+            connectRetryCounter++
+            v2Logger.d(
+                message = v2Logger.formatMessage(
+                    "[%s] :: Attempting reconnection :: attempt $connectRetryCounter / $RETRY_CONNECT_TIME",
+                    this@TelnyxClient.javaClass.simpleName
+                )
+            )
+            launchReconnectJob()
+        } else {
+            reportGatewayFailure()
+        }
+    }
+
+    /**
+     * t027: Fires when a login success response arrives on a socket where the
+     * login is not yet marked complete. [sentOn] is the socket that received the
+     * response; [responseId] is the JSON-RPC id; [response] is the full frame.
+     *
+     * The response is honored only when it correlates with the LATEST outstanding
+     * LOGIN RPC on this same live socket, and that decision is made as a single
+     * linearizable owned transition: validation and every side effect
+     * (session identity, recorder context, isLoggedIn, reconnect resolution and
+     * timer cancellation) are executed under one guard, so a newer same-socket
+     * auth (or a socket replacement) that publishes after this response was read
+     * but before the commit wins and the stale response binds nothing. Stale
+     * ownership is rejected — never corrected later by an eventual newer bind.
+     *
+     * Untrusted data parsing happens before the guard; the guard is never held
+     * across network/suspend/blocking work (the capture publication is a
+     * non-blocking queue submission).
+     */
+    internal fun onLoginResponseConfirmed(sentOn: TxSocket, responseId: String?, response: JsonObject) {
+        onLoginResponseConfirmedImpl(sentOn, responseId, response, commitBarrier = {})
+    }
+
+    /**
+     * Linearizable owned login-confirmation transition. [commitBarrier] runs
+     * inside the owned guard after the response has passed the socket dispatch
+     * checks and BEFORE any session/capture/isLoggedIn/timer side effect; it is
+     * a no-op in production and is the deterministic (after-only) invariant test
+     * barrier. The functional fail-before of the snapshot-vs-apply race uses the
+     * mocked capture log seam instead (see TelnyxClientReconnectLifecycleTest).
+     */
+    internal fun onLoginResponseConfirmedImpl(
+        sentOn: TxSocket,
+        responseId: String?,
+        response: JsonObject,
+        commitBarrier: () -> Unit,
+    ) {
+        // Parse untrusted data outside the guard; failure here binds nothing.
+        val confirmedSessionId = response?.getAsJsonObject("result")?.get("sessid")
+            ?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }
+            ?.asString?.takeIf { it.isNotBlank() } ?: return
+        synchronized(this) {
+            // Owned guard section: publication, validation and commit are
+            // serialized. A newer auth publishing here (same socket or socket
+            // replacement) supersedes this response before any side effect.
+            commitBarrier()
+            val published = v2PendingLogin
+            val rejection = published?.let { loginResponseRejection(sentOn, responseId, response, it) }
+            if (published == null || rejection != null) return
+            // --- commit: all side effects under the same guard ---
+            commitLoginResponse(sentOn, published, confirmedSessionId)
+        }
+        // Logging is pure observation; it stays outside the guard so test seams can
+        // never hold the commit monitor. Publication ordering is unaffected: the
+        // recorder update above was enqueued inside the guard.
+        v2Logger.d(
+            message = v2Logger.formatMessage(
+                "[%s] :: onLoginResponseConfirmed :: [%s] :: session bound from correlated login response",
+                this@TelnyxClient.javaClass.simpleName,
+                confirmedSessionId
+            )
+        )
+        // Post-commit observation: the session is bound and the reporting owner's
+        // environment is known. Contained so telemetry can never affect login.
+        callReportV2SessionBoundOnce = true
+        runCatching { onSessionBound?.invoke() }
+    }
+
+    /** Non-null reason string when the response must not bind; null when it is the accepted owner response. */
+    private fun loginResponseRejection(sentOn: TxSocket, responseId: String?, response: JsonObject, published: PendingLogin): String? = when {
+        responseId == null || responseId != published.rpcId -> "stale/unknown id"
+        published.socket !== sentOn -> "superseded socket"
+        socket !== sentOn -> "live socket liveness"
+        published.epoch != v2LoginAttemptEpoch -> "superseded auth attempt"
+        published.generation != connectionGeneration.get() -> "superseded connection"
+        response.has("error") -> "failed login"
+        else -> null
+    }
+
+    private fun commitLoginResponse(sentOn: TxSocket, published: PendingLogin, confirmedSessionId: String) {
+        sessid = confirmedSessionId
+        callReportV2ServerSessionId = confirmedSessionId
+        sentOn.isLoggedIn = true
+        // The recorder context is stamped with the connection generation and the
+        // locally parsed/validated session of THIS correlated response — never a
+        // re-read of a mutable field that the auth entrypoints may null.
+        callReportV2?.signaling(published.generation.toLong(), voiceSDKID, confirmedSessionId)
+        if (reconnecting) {
+            // Resolve the reconnection state machine on a confirmed session: the
+            // 60s timer must not outlive a successful relogin (t027 ROOT_CAUSE.md B).
+            clearReconnectingStateUnderGuard()
+        }
+        if (v2PendingLogin === published) v2PendingLogin = null
+    }
+
+    /** Latest outstanding LOGIN publication; only its exact correlated response may bind. */
+    private data class PendingLogin(val rpcId: String, val socket: TxSocket, val epoch: Long, val generation: Int)
+
+    /**
+     * Records the latest outstanding LOGIN RPC and clears the recorder session in
+     * the same guarded section. t027 B-WIN: publication/invalidation of the auth
+     * owner is atomic with the commit guard and PRECEDES any new capture
+     * auth/clear effect, so an older response can never bind under an
+     * already-new capture auth (its rpcId no longer matches the publication).
+     */
+    private fun v2NotePendingLogin(rpcId: String, sentOn: TxSocket) {
+        synchronized(this) {
+            v2LoginAttemptEpoch += 1
+            v2PendingLogin = PendingLogin(rpcId, sentOn, v2LoginAttemptEpoch, connectionGeneration.get())
+            callReportV2ServerSessionId = null
+        }
+    }
+
+    /**
      * Fires once we have successfully received a 'REGED' gateway response, meaning login was successful
      * @param receivedLoginSessionId, the session ID of the successfully registered session.
      */
-    internal fun onLoginSuccessful(receivedLoginSessionId: String) {
-        Logger.d(
-            message = Logger.formatMessage(
+    internal fun onLoginSuccessful(receivedLoginSessionId: String, providerConfirmed: Boolean = true) {
+        v2Logger.d(
+            message = v2Logger.formatMessage(
                 "[%s] :: onLoginSuccessful :: [%s] :: Ready to make calls",
                 this@TelnyxClient.javaClass.simpleName,
                 receivedLoginSessionId
             )
         )
         sessid = receivedLoginSessionId
+        // V2 parity (JS single reattach): remember the network the socket is usable on, so a later loss of a
+        // different network can be told apart from a loss of this one. Best effort: a missing or failing
+        // ConnectivityManager leaves it null, which keeps today's reconnect path.
+        socketNetwork = runCatching {
+            (context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)?.activeNetwork
+        }.getOrNull()
         // JS parity (VSDK-393): re-check token expiry after every successful
         // login — a refreshed token re-arms the TOKEN_EXPIRING_SOON timer.
         checkTokenExpiry()
+        if (providerConfirmed) callReportV2ServerSessionId = receivedLoginSessionId
+        callReportV2?.signaling(connectionGeneration.get().toLong(), voiceSDKID, callReportV2ServerSessionId)
         emitSocketResponse(
             SocketResponse.messageReceived(
                 ReceivedMessageBody(
@@ -3082,10 +4199,18 @@ class TelnyxClient private constructor(
 
         socket.isLoggedIn = true
 
-        if (reconnecting && getActiveCalls().isEmpty()) {
-            reconnecting = false
-            reconnectionRetryCounter.set(0)
-            cancelReconnectionTimer()
+        // The session is bound on the configured environment; buffered pre-session
+        // observations can be delivered. Contained so telemetry can never affect login.
+        callReportV2SessionBoundOnce = true
+        runCatching { onSessionBound?.invoke() }
+
+        if (reconnecting) {
+            // t027: resolve the reconnection state machine on a confirmed
+            // registration, regardless of active calls. The previous
+            // `getActiveCalls().isEmpty()` gate left the 60s timer armed while an
+            // answered call recovered, and the stale expiry killed the live call
+            // with RECONNECTION_EXHAUSTED (45003) even though media flowed.
+            clearReconnectingState()
         }
 
         if (isDeclinePushConnection && !isDedicatedDeclinePushClient) {
@@ -3093,7 +4218,7 @@ class TelnyxClient private constructor(
             return
         }
 
-        Logger.d(message = "isCallPendingFromPush $isCallPendingFromPush")
+        v2Logger.d(message = "isCallPendingFromPush $isCallPendingFromPush")
         //if there is a call pending from push, attach it
         if (!isDeclinePushConnection && isCallPendingFromPush) {
             attachCall()
@@ -3112,6 +4237,7 @@ class TelnyxClient private constructor(
                 )
             )
 
+            callReportV2?.ready()
             emitConnectionStatus(ConnectionStatus.CLIENT_READY)
         }
     }
@@ -3120,20 +4246,21 @@ class TelnyxClient private constructor(
     override fun onClientReady(jsonObject: JsonObject) {
         val voiceSdkID = jsonObject.getAsJsonPrimitive("voice_sdk_id")?.asString
         if (voiceSdkID != null) {
-            Logger.d(message = "Voice SDK ID _ $voiceSdkID")
+            v2Logger.d(message = "Voice SDK ID _ $voiceSdkID")
             this@TelnyxClient.cacheVoiceSdkId(voiceSdkID)
+            callReportV2?.signaling(connectionGeneration.get().toLong(), voiceSDKID, callReportV2ServerSessionId)
         } else {
-            Logger.e(message = "No Voice SDK ID")
+            v2Logger.e(message = "No Voice SDK ID")
         }
 
         if (gatewayState != GatewayState.REGED.state) {
-            Logger.d(
-                message = Logger.formatMessage(
-                    "[%s] :: onClientReady :: retrieving gateway state",
-                    this@TelnyxClient.javaClass.simpleName
-                )
-            )
             if (waitingForReg) {
+                v2Logger.d(
+                    message = v2Logger.formatMessage(
+                        "[%s] :: onClientReady :: retrieving gateway state",
+                        this@TelnyxClient.javaClass.simpleName
+                    )
+                )
                 requestGatewayStatus()
                 gatewayResponseTimer = Timer()
                 gatewayResponseTimer?.schedule(
@@ -3144,8 +4271,8 @@ class TelnyxClient private constructor(
                             }
                             registrationRetryCounter++
                         } else {
-                            Logger.d(
-                                message = Logger.formatMessage(
+                            v2Logger.d(
+                                message = v2Logger.formatMessage(
                                     "[%s] :: Gateway registration has timed out",
                                     this@TelnyxClient.javaClass.simpleName
                                 )
@@ -3156,102 +4283,44 @@ class TelnyxClient private constructor(
                     },
                     GATEWAY_RESPONSE_DELAY
                 )
+            } else if (socket.isLoggedIn) {
+                // t027: reconnect path. The session was confirmed by the login
+                // response (onLoginConfirmed) and the server pushed client_ready
+                // immediately after; no gateway re-poll is required (canonical:
+                // the gateway state poll happens after the first login only).
+                // This is where client_ready/session_timings are emitted for a
+                // successful reconnect, restoring the metrics-acceptance context.
+                requestGatewayObservation()
+                onClientReadySessionConfirmed()
             }
         } else {
-            Logger.d(
-                message = Logger.formatMessage(
-                    "[%s] :: onClientReady :: Ready to make calls",
-                    this@TelnyxClient.javaClass.simpleName
-                )
-            )
-            
-            // Complete registration latency tracking
-            latencyTracker.completeRegistrationTracking()
-
-            emitSocketResponse(
-                SocketResponse.messageReceived(
-                    ReceivedMessageBody(
-                        SocketMethod.CLIENT_READY.methodName,
-                        null
-                    )
-                )
-            )
-
-            emitConnectionStatus(ConnectionStatus.CLIENT_READY)
+            onClientReadySessionConfirmed()
         }
     }
 
-    override fun onGatewayStateReceived(gatewayState: String, receivedSessionId: String?) {
-        when (gatewayState) {
-            GatewayState.REGED.state -> {
-                invalidateGatewayResponseTimer()
-                waitingForReg = false
-                receivedSessionId?.let {
-                    resetGatewayCounters()
-                    onLoginSuccessful(it)
-                } ?: kotlin.run {
-                    resetGatewayCounters()
-                    onLoginSuccessful(sessid)
-                }
-            }
+    /** Shared completion: the session is ready and the recorder context is bound. */
+    private fun onClientReadySessionConfirmed() {
+        v2Logger.d(
+            message = v2Logger.formatMessage(
+                "[%s] :: onClientReady :: Ready to make calls",
+                this@TelnyxClient.javaClass.simpleName
+            )
+        )
 
+        // Complete registration latency tracking
+        latencyTracker.completeRegistrationTracking()
 
-            GatewayState.NOREG.state -> {
-                invalidateGatewayResponseTimer()
-                emitError(TelnyxErrorCode.GATEWAY_FAILED.code) // GATEWAY_FAILED
-                disconnectTransientDeclinePushConnection()
-            }
+        emitSocketResponse(
+            SocketResponse.messageReceived(
+                ReceivedMessageBody(
+                    SocketMethod.CLIENT_READY.methodName,
+                    null
+                )
+            )
+        )
 
-            GatewayState.FAILED.state -> {
-                invalidateGatewayResponseTimer()
-                emitError(TelnyxErrorCode.GATEWAY_FAILED.code) // GATEWAY_FAILED
-                disconnectTransientDeclinePushConnection()
-            }
-
-            (GatewayState.FAIL_WAIT.state), (GatewayState.DOWN.state) -> {
-                if (!isDeclinePushConnection && autoReconnectLogin && connectRetryCounter < RETRY_CONNECT_TIME) {
-                    connectRetryCounter++
-                    Logger.d(
-                        message = Logger.formatMessage(
-                            "[%s] :: Attempting reconnection :: attempt $connectRetryCounter / $RETRY_CONNECT_TIME",
-                            this@TelnyxClient.javaClass.simpleName
-                        )
-                    )
-                    launchReconnectJob()
-                } else {
-                    invalidateGatewayResponseTimer()
-                    emitError(TelnyxErrorCode.GATEWAY_FAILED.code) // GATEWAY_FAILED
-                    disconnectTransientDeclinePushConnection()
-                }
-            }
-
-            GatewayState.EXPIRED.state -> {
-                invalidateGatewayResponseTimer()
-                emitError(TelnyxErrorCode.GATEWAY_FAILED.code) // GATEWAY_FAILED
-                disconnectTransientDeclinePushConnection()
-            }
-
-            GatewayState.UNREGED.state -> {
-                // NOOP - logged within TxSocket
-            }
-
-            GatewayState.TRYING.state -> {
-                // NOOP - logged within TxSocket
-            }
-
-            GatewayState.REGISTER.state -> {
-                // NOOP - logged within TxSocket
-            }
-
-            GatewayState.UNREGISTER.state -> {
-                // NOOP - logged within TxSocket
-            }
-
-            else -> {
-                invalidateGatewayResponseTimer()
-                emitError(TelnyxErrorCode.UNEXPECTED_ERROR.code) // UNEXPECTED_ERROR
-            }
-        }
+        callReportV2?.ready()
+        emitConnectionStatus(ConnectionStatus.CLIENT_READY)
     }
 
     private fun invalidateGatewayResponseTimer() {
@@ -3263,6 +4332,44 @@ class TelnyxClient private constructor(
     private fun resetGatewayCounters() {
         registrationRetryCounter = 0
         connectRetryCounter = 0
+    }
+
+    /** t027: voice_sdk_id the client would resume with on the current socket (may be null). */
+    internal fun v2ResumeVoiceSdkId(): String? = voiceSDKID
+
+    /** t027: client-level reconnect state at an observation point (socket close). */
+    internal fun v2ReconnectingNow(): Boolean = reconnecting
+
+    /** t027: the SIP identity of the logged-in session, when available (null for token/anonymous). */
+    internal fun v2LocalSipIdentity(): String? = credentialSessionConfig?.sipUser
+
+    /**
+     * Resolves the reconnection state machine once the session is registered
+     * again (REGED). The 60s reconnection timer must not outlive a successful
+     * relogin: a stale expiry tears down healthy, answered calls
+     * (t027 ROOT_CAUSE.md, B). Call-level recovery continues independently via
+     * the ATTACH push; [onAttachReceived] also clears the reconnection state.
+     */
+    internal fun clearReconnectingState() {
+        synchronized(this) { clearReconnectingStateUnderGuard() }
+    }
+
+    /**
+     * Guard-local variant: callers already holding the login-commit monitor
+     * ([TelnyxClient] itself) use this so the reconnect resolution and the
+     * reconnection-timer ownership are serialized with auth publication and the
+     * socket swap under one guard. Assumes the guard is held; never performs
+     * blocking or network work.
+     */
+    private fun clearReconnectingStateUnderGuard() {
+        reconnecting = false
+        reconnectionRetryCounter.set(0)
+        cancelReconnectionTimerUnderGuard()
+        // #2: the session registered again — stop the offline recovery loop.
+        offlineRecoveryLoop?.cancel()
+        offlineRecoveryLoop = null
+        offlineRecoveryLoopJob?.cancel()
+        offlineRecoveryLoopJob = null
     }
 
     private fun launchSocketConnect(block: suspend CoroutineScope.() -> Unit) {
@@ -3304,53 +4411,109 @@ class TelnyxClient private constructor(
     /**
      * Starts the reconnection timer to track reconnection attempts.
      * If reconnection takes longer than RECONNECT_TIMEOUT, it will trigger an error.
+     *
+     * t027: the timer's job assignment is owned by the login-commit guard so
+     * auth publication, the socket swap and timer ownership are serialized:
+     * a reconnect confirmation can never cancel a newer cycle's timer.
      */
     private fun startReconnectionTimer() {
-        Logger.d(message = "Starting reconnection timer")
-        // Cancel any existing timer
-        reconnectTimeOutJob?.cancel()
-        reconnectTimeOutJob = null
-        // Create a new timer to check for timeout
-        reconnectTimeOutJob = CoroutineScope(Dispatchers.Default).launch {
-            delay(
-                credentialSessionConfig?.reconnectionTimeout
-                    ?: tokenSessionConfig?.reconnectionTimeout ?: RECONNECT_TIMEOUT
-            )
-            if (reconnecting) {
-                Logger.d(message = "Reconnection timeout reached after ${RECONNECT_TIMEOUT}ms")
-                reconnecting = false
-                reconnectionRetryCounter.set(0)
-                // Handle the timeout by updating call states and notifying the user
-                Handler(Looper.getMainLooper()).post {
-                    getActiveCalls().forEach { (_, call) ->
-                        call.setReconnectionTimeout()
-                        // Use the signaling call ID (not the app-facing ID from
-                        // getActiveCalls keys) for teardown — calls map and
-                        // webRTCReportersMap are both keyed by signaling ID.
-                        val signalingCallId = call.currentSignalingCallId()
-                        removeWebRTCReporter(signalingCallId)?.stopStats()
-                        removeFromCalls(signalingCallId)
-                    }
-                    // Reset the ongoing call flag so the app returns to profile
-                    // selection state instead of showing a stale Disconnect button.
-                    // Note: we intentionally do NOT call peerConnection.disconnect()
-                    // because close()+dispose() on an active signaling thread causes
-                    // SIGSEGV in libjingle_peerconnection_so. The peer connections
-                    // will be garbage collected safely without explicit disposal.
-                    callNotOngoing()
-                    emitError(
-                        TelnyxErrorCode.RECONNECTION_EXHAUSTED.code,
-                        "Reconnection timeout after ${RECONNECT_TIMEOUT / TIMEOUT_DIVISOR} seconds"
-                    ) // RECONNECTION_EXHAUSTED
-
-                    // Reset reconnection state
-                    reconnecting = false
-                    reconnectionRetryCounter.set(0)
-                    cancelReconnectionTimer()
+        v2Logger.d(message = "Starting reconnection timer")
+        synchronized(this) {
+            // Cancel any existing timer
+            reconnectTimeOutJob?.cancel()
+            reconnectTimeOutJob = null
+            v2TimerEpoch += 1
+            val epoch = v2TimerEpoch
+            // Create a new timer to check for timeout
+            var job: Job? = null
+            job = CoroutineScope(Dispatchers.Default).launch {
+                delay(
+                    credentialSessionConfig?.reconnectionTimeout
+                        ?: tokenSessionConfig?.reconnectionTimeout ?: RECONNECT_TIMEOUT
+                )
+                // Guard-local expiry decision: fire only if this exact job still owns
+                // the reconnection timer with its own epoch and reconnecting is still
+                // owned. A superseded job never cancels or clears a newer timer.
+                val mayFire = synchronized(this@TelnyxClient) {
+                    reconnectTimeOutJob === job && v2TimerEpoch == epoch && reconnecting
                 }
-            } else {
-                // If we're no longer reconnecting, cancel the timer
-                cancelReconnectionTimer()
+                if (mayFire) {
+                    // Deliver through the owned revalidation: the actual teardown
+                    // action re-checks current ownership so a successful login or a
+                    // newer cycle between decision and action is never killed.
+                    Handler(Looper.getMainLooper()).post { fireReconnectionTimeoutIfOwned(job, epoch) }
+                }
+            }
+            reconnectTimeOutJob = job
+        }
+    }
+
+    /**
+     * Actual delayed teardown action of the reconnection timer. Ownership is
+     * revalidated under the guard at execution time: a successful login or a
+     * newer cycle that replaced the timer between the expiry decision and this
+     * run must not be killed, and an old job must never clear a newer timer.
+     */
+    internal fun fireReconnectionTimeoutIfOwned(job: Job?, epoch: Long) {
+        // One atomic owned commit under the shared monitor: ownership validation,
+        // the expiry claim, the victim capture (call refs + their owned reporter
+        // refs) and their irrevocable detach, serialized with auth publication,
+        // the socket swap and newer-cycle timer arming. No monitor is held across
+        // network/suspend/blocking work.
+        val victims: List<Call>
+        val victimReporters: List<WebRTCReporter?>
+        synchronized(this) {
+            val ownedNow = reconnectTimeOutJob === job && v2TimerEpoch == epoch && reconnecting
+            if (!ownedNow) return
+            reconnecting = false
+            reconnectionRetryCounter.set(0)
+            if (reconnectTimeOutJob === job && v2TimerEpoch == epoch) reconnectTimeOutJob = null
+            victims = calls.values.toList()
+            victimReporters = victims.map { call ->
+                call.currentSignalingCallId().let { signalingCallId ->
+                    // capture/detach the owned reporter ref now: no late lookup can
+                    // match a NEW reporter registered by a reused signaling ID.
+                    webRTCReportersMap.remove(signalingCallId)
+                }
+            }
+            victims.forEach { call -> calls.remove(call.currentSignalingCallId()) }
+        }
+        // Owned victims only: the destructive work below runs on the captured set.
+        // A newest successful login or a newer cycle publishing while this work runs
+        // cannot be killed: newer calls were never in the victim set and the newer
+        // timer (a newer cycle's ownership) is never cancelled afterwards.
+        //
+        // The v2Logger call is the existing production seam: a non-blocking log in
+        // production and the deterministic test barrier between the owned commit and
+        // the destructive work.
+        v2Logger.d(message = "Reconnection timeout reached after ${RECONNECT_TIMEOUT}ms")
+        victims.forEach { call ->
+            call.setReconnectionTimeout()
+        }
+        victimReporters.filterNotNull().forEach { webRTCReporter ->
+            webRTCReporter.stopStats()
+        }
+        // #2: the reconnection gave up — stop the offline recovery loop with the timer.
+        stopOfflineRecoveryLoop()
+        // Global reset/error linearized with the ownership epoch under the same
+        // monitor: both the ownership check and these (non-blocking) effects share
+        // one critical section, so a newer epoch taking over is never reset and
+        // never receives the stale error.
+        // Note: we intentionally do NOT call peerConnection.disconnect()
+        // because close()+dispose() on an active signaling thread causes
+        // SIGSEGV in libjingle_peerconnection_so. The peer connections
+        // will be garbage collected safely without explicit disposal.
+        synchronized(this) {
+            if (v2TimerEpoch == epoch) {
+                callNotOngoing()
+                // Each recovering call already recorded its own 45003 and ended network_lost
+                // (102); a second, call-less fatal 45003 for the same give-up would land after
+                // call_ended. The app still receives the client-level error unchanged.
+                emitError(
+                    TelnyxErrorCode.RECONNECTION_EXHAUSTED.code,
+                    "Reconnection timeout after ${RECONNECT_TIMEOUT / TIMEOUT_DIVISOR} seconds",
+                    recordV2 = victims.isEmpty()
+                ) // RECONNECTION_EXHAUSTED
             }
         }
     }
@@ -3359,14 +4522,19 @@ class TelnyxClient private constructor(
      * Cancels the reconnection timer if it's running.
      */
     private fun cancelReconnectionTimer() {
-        Logger.d(message = "Cancelling reconnection timer")
+        synchronized(this) { cancelReconnectionTimerUnderGuard() }
+    }
+
+    /** Guard-local cancel: callers already holding the [TelnyxClient] monitor. */
+    private fun cancelReconnectionTimerUnderGuard() {
+        v2Logger.d(message = "Cancelling reconnection timer")
         reconnectTimeOutJob?.cancel()
         reconnectTimeOutJob = null
     }
 
     override fun onConnectionEstablished() {
-        Logger.d(
-            message = Logger.formatMessage(
+        v2Logger.d(
+            message = v2Logger.formatMessage(
                 "[%s] :: onConnectionEstablished",
                 this@TelnyxClient.javaClass.simpleName
             )
@@ -3381,6 +4549,17 @@ class TelnyxClient private constructor(
         emitConnectionStatus(ConnectionStatus.CONNECTED)
     }
 
+    private fun bindV2ProviderIds(token: com.telnyx.webrtc.sdk.observability.V2CaptureToken, params: JsonObject) {
+        fun id(name: String): String? = params.get(name)?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString
+        callReportV2?.providerIds(token, id("telnyx_leg_id"), id("telnyx_session_id"))
+    }
+
+    /** #2: while the offline recovery loop owns the cycle, a failed connect still means the
+     *  loop will keep retrying (JS `will_retry` is the session's auto-reconnect state). */
+    internal fun socketFailureWillRetry(): Boolean = !socket.isLoggedIn &&
+        (!reconnecting || offlineRecoveryActive()) && !isDeclinePushConnection &&
+        (credentialSessionConfig != null || tokenSessionConfig != null)
+
     override fun onErrorReceived(jsonObject: JsonObject, errorCode: Int?) {
         @Suppress("SwallowedException")
         val id = try {
@@ -3390,14 +4569,44 @@ class TelnyxClient private constructor(
         }
         val isAttachCallError = errorCode == null && id != null && attachCallId == id
         if (isAttachCallError) {
-            Logger.d(message = "Call Failed Error Received")
-            val pendingCallId = claimPendingPushCall()
+            v2Logger.d(message = "Call Failed Error Received")
+            val claimed = claimPendingPushTelemetry()
+            reportPushAttachOutcome(claimed, succeeded = false,
+                outcome = CallReportV2NativePushObservation.OUTCOME_FAILED, reason = "server_error",
+                token = null,
+                legacyReason = com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Reason.SERVER_ERROR)
             emitError(TelnyxErrorCode.SESSION_NOT_REATTACHED.code, "Call Failed") // SESSION_NOT_REATTACHED — attach-call failure means reattach failed
-            pendingCallId?.let {
+            claimed?.callId?.let {
                 emitPendingPushBye(it, "REMOTE_ERROR", null, null, null)
             }
+            // Missed-call cleanup: the attach attempt failed with a server error, so the
+            // pending push call never connected. The pending lease is finished with exactly
+            // one call_ended (answered=false) for the push metadata call_id.
+            releasePendingPushCallReporting(resolved = false)
             disconnectTransientDeclinePushConnection()
             return
+        }
+        // Login with attach_call=true can fail before an INVITE exists. This is
+        // telemetry only; preserve the original authentication/retry behavior below.
+        val failedPushLogin: UUID? = synchronized(this) {
+            pushTelemetryAttachAttempt?.takeIf { isCallPendingFromPush && it.originId.toString() == id }?.callId
+        }
+        if (NATIVE_V2_TYPED_PUSH_SUPPORTED) {
+            if (failedPushLogin != null) {
+                val attemptId = synchronized(this) {
+                    pushTelemetryAttachAttempt?.takeIf { isCallPendingFromPush && it.callId == failedPushLogin }?.attemptId
+                }
+                recordV2PushObservation(CallReportV2NativePushObservation.PushAttachment(
+                    stage = CallReportV2NativePushObservation.ATTACHMENT_RESULT,
+                    source = CallReportV2NativePushObservation.SOURCE_SDK_ENTRY,
+                    push = pendingPushCorrelation(),
+                    outcome = CallReportV2NativePushObservation.OUTCOME_FAILED,
+                    reason = "server_error",
+                    attemptId = attemptId))
+            }
+        } else {
+            reportPushMilestone(com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Fact.PUSH_ATTACH_FAILED,
+                failedPushLogin, com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Reason.SERVER_ERROR)
         }
         @Suppress("SwallowedException")
         val errorMessage = try {
@@ -3405,7 +4614,7 @@ class TelnyxClient private constructor(
         } catch (e: Exception) {
             "Unknown error"
         } ?: "Unknown error"
-        Logger.d(message = "onErrorReceived $errorMessage, code: $errorCode")
+        v2Logger.d(message = "onErrorReceived $errorMessage, code: $errorCode")
         // JS parity (VSDK-393): the gateway returns JSON-RPC -32000 both for
         // unauthenticated requests and for auth loss mid-session. JS splits by
         // phase: pre-login -> LOGIN_FAILED (_handleLoginError), in-session ->
@@ -3422,16 +4631,16 @@ class TelnyxClient private constructor(
         // retry with a jittered delay. This handles the case where a non-JSON-object
         // WebSocket payload (e.g. duplicate login response) caused a parse error
         // during the initial connect phase — instead of hanging until the 36s
-        // socket timeout, the SDK reconnects automatically.
-        val canRetryAfterParseError = !socket.isLoggedIn &&
-            !reconnecting &&
-            !isDeclinePushConnection &&
-            (credentialSessionConfig != null || tokenSessionConfig != null)
+        // socket timeout, the SDK reconnects automatically. While the offline
+        // recovery loop owns the cycle (#2), its own backoff drives the attempts.
+        val canRetryAfterParseError = socketFailureWillRetry()
 
-        if (canRetryAfterParseError) {
+        callReportV2?.rpcFailed(id, errorCode, errorMessage, canRetryAfterParseError)
+
+        if (canRetryAfterParseError && !offlineRecoveryActive()) {
             val jitteredDelay = RECONNECT_AFTER_PARSE_ERROR_MIN_MS +
                 (Math.random() * RECONNECT_AFTER_PARSE_ERROR_JITTER_MS).toLong()
-            Logger.d(message = "Scheduling reconnect after parse error in ${jitteredDelay}ms")
+            v2Logger.d(message = "Scheduling reconnect after parse error in ${jitteredDelay}ms")
             reconnecting = true
             launchReconnectJob(jitteredDelay)
         }
@@ -3442,8 +4651,8 @@ class TelnyxClient private constructor(
             return
         }
 
-        Logger.d(
-            message = Logger.formatMessage(
+        v2Logger.d(
+            message = v2Logger.formatMessage(
                 "[%s] :: onByeReceived JSON: %s",
                 this.javaClass.simpleName,
                 jsonObject.toString()
@@ -3455,7 +4664,7 @@ class TelnyxClient private constructor(
             val callIdString = params?.get("callID")?.asString
 
             if (callIdString == null) {
-                Logger.e(message = "Received BYE without callID in params: $jsonObject")
+                v2Logger.e(message = "Received BYE without callID in params: $jsonObject")
                 return
             }
             val callId = UUID.fromString(callIdString)
@@ -3468,6 +4677,8 @@ class TelnyxClient private constructor(
             val appFacingCallId = appCallId(callId)
             val byeCall = calls[callId]
             byeCall?.apply {
+                callReportV2?.termination(v2CaptureToken, local = false,
+                    sipCallId = params.get("sip_call_id")?.takeUnless { it.isJsonNull }?.asString)
                 val terminationReason = CallTerminationReason(
                     cause = cause,
                     causeCode = causeCode,
@@ -3511,17 +4722,36 @@ class TelnyxClient private constructor(
                 _transcript.clear()
                 _transcriptUpdateFlow.tryEmit(emptyList())
             } ?: run {
-                val pendingCallId = claimPendingPushCall()
-                if (pendingCallId != null) {
-                    Logger.d(message = "Received BYE for pending push call before INVITE: signaling=$callId push=$pendingCallId")
+                val claimed = claimPendingPushTelemetry()
+                val pendingCallId = claimed?.callId
+                if (claimed != null && pendingCallId != null) {
+                    v2Logger.d(message = "Received BYE for pending push call before INVITE: signaling=$callId push=$pendingCallId")
+                    // The attach attempt this push delivery started never succeeded: record
+                    // exactly one terminal outcome before the missed-call cleanup.
+                    reportPushAttachOutcome(claimed, succeeded = false,
+                        outcome = CallReportV2NativePushObservation.OUTCOME_FAILED, reason = "rejected_by_bye",
+                        token = null,
+                        legacyReason = com.telnyx.webrtc.sdk.observability.CallReportV2PushEvent.Reason.SERVER_ERROR)
                     emitPendingPushBye(pendingCallId, cause, causeCode, sipCode, sipReason)
+                    // Missed-call cleanup: the pending push call ended with the BYE's cause
+                    // before any INVITE reached the SDK. The pending lease is finished with
+                    // exactly one call_ended (answered=false) for the push metadata call_id.
+                    releasePendingPushCallReporting(resolved = false, terminated = pendingPushTermination(cause, causeCode, sipCode, sipReason))
                 } else {
-                    Logger.w(message = "Received BYE for a callId not found in active calls: $callId")
+                    v2Logger.w(message = "Received BYE for a callId not found in active calls: $callId")
                 }
             }
         } catch (e: Exception) {
-            Logger.e(message = "Error processing onByeReceived: ${e.message}")
+            v2Logger.e(message = "Error processing onByeReceived: ${e.message}")
         }
+    }
+
+    /** A termination payload only when the BYE actually carried cause facts, never invented. */
+    private fun pendingPushTermination(cause: String?, causeCode: Int?, sipCode: Int?, sipReason: String?): CallTerminationReason? {
+        val hasCause = cause != null || causeCode != null
+        val hasSip = sipCode != null || sipReason != null
+        if (!hasCause && !hasSip) return null
+        return CallTerminationReason(cause = cause, causeCode = causeCode, sipCode = sipCode, sipReason = sipReason)
     }
 
     override fun onAnswerReceived(jsonObject: JsonObject) {
@@ -3538,6 +4768,8 @@ class TelnyxClient private constructor(
         
         val answeredCall = calls[callUuid]
         answeredCall?.apply {
+            callReportV2?.timing(v2CaptureToken, "remote_answered_ms")
+            bindV2ProviderIds(v2CaptureToken, params)
             val customHeaders =
                 params.get("dialogParams")?.asJsonObject?.get("custom_headers")?.asJsonArray
 
@@ -3560,12 +4792,12 @@ class TelnyxClient private constructor(
                     // Check if remote party supports trickle ICE
                     val remoteSupportsTrickleIce = SdpUtils.hasTrickleIceCapability(stringSdp)
                     if (remoteSupportsTrickleIce) {
-                        Logger.d(
+                        v2Logger.d(
                             tag = "TrickleICE",
                             message = "Remote party supports trickle ICE in ANSWER"
                         )
                     } else if (this.useTrickleIce) {
-                        Logger.w(
+                        v2Logger.w(
                             tag = "TrickleICE",
                             message = "Local trickle ICE enabled but remote party does not support it"
                         )
@@ -3574,7 +4806,7 @@ class TelnyxClient private constructor(
                     // Extract ICE parameters from the answer SDP for candidate enhancement
                     if (this.useTrickleIce) {
                         remoteIceParameters = SdpUtils.extractIceParameters(stringSdp)
-                        Logger.d(
+                        v2Logger.d(
                             tag = "TrickleICE",
                             message = "Extracted ICE parameters: $remoteIceParameters"
                         )
@@ -3594,7 +4826,7 @@ class TelnyxClient private constructor(
                         Logger.w(
                             message = "Duplicate inbound ANSWER for call $callId (remote description already set) — answer ignored"
                         )
-                        emitWarning(TelnyxWarningCode.DUPLICATE_INBOUND_ANSWER.code)
+                        emitWarning(TelnyxWarningCode.DUPLICATE_INBOUND_ANSWER.code, v2CaptureToken)
                     } else {
                         peerConnection?.onRemoteSessionReceived(sdp)
                         CallTimingBenchmark.mark("remote_description_set")
@@ -3678,7 +4910,7 @@ class TelnyxClient private constructor(
         synchronized(pendingIceCandidates) {
             val candidates = pendingIceCandidates.remove(callId)
             candidates?.let { queuedCandidates ->
-                Logger.d(
+                v2Logger.d(
                     tag = "processQueuedIceCandidates",
                     message = "Processing ${queuedCandidates.size} queued ICE candidates for call $callId"
                 )
@@ -3704,20 +4936,20 @@ class TelnyxClient private constructor(
                             finalCandidateString
                         )
                         it.peerConnection?.addIceCandidate(iceCandidate)
-                        Logger.d(
+                        v2Logger.d(
                             tag = "processQueuedIceCandidates",
                             message = "Added queued ICE candidate for call $callId: ${pendingCandidate.candidateString}"
                         )
                     }
-                    Logger.d(
+                    v2Logger.d(
                         tag = "processQueuedIceCandidates",
                         message = "Successfully processed all queued ICE candidates for call $callId"
                     )
-                } ?: Logger.w(
+                } ?: v2Logger.w(
                     tag = "processQueuedIceCandidates",
                     message = "No call found for ID: $callId while processing queued candidates"
                 )
-            } ?: Logger.d(
+            } ?: v2Logger.d(
                 tag = "processQueuedIceCandidates",
                 message = "No queued ICE candidates to process for call $callId"
             )
@@ -3733,6 +4965,8 @@ class TelnyxClient private constructor(
         val callId = params.get("callID").asString
         val mediaCall = calls[UUID.fromString(callId)]
         mediaCall?.apply {
+            callReportV2?.timing(v2CaptureToken, "early_media_ms")
+            bindV2ProviderIds(v2CaptureToken, params)
             if (params.has("sdp")) {
                 val stringSdp = params.get("sdp").asString
                 val sdp = SessionDescription(SessionDescription.Type.ANSWER, stringSdp)
@@ -3785,8 +5019,8 @@ class TelnyxClient private constructor(
         }
 
         if (jsonObject.has("params")) {
-            Logger.d(
-                message = Logger.formatMessage(
+            v2Logger.d(
+                message = v2Logger.formatMessage(
                     "[%s] :: onOfferReceived [%s]",
                     this@TelnyxClient.javaClass.simpleName,
                     jsonObject
@@ -3805,20 +5039,34 @@ class TelnyxClient private constructor(
                 val offerCallId = UUID.fromString(params.get("callID").asString)
                 val variables = inviteVariables(params)
                 val appCallId = inviteAppCallId(offerCallId) ?: offerCallId
-                // IMPORTANT: inviteAppCallId() MUST be evaluated before claimPendingPushCall().
-                // inviteAppCallId() reads pendingPushAppCallId under synchronized(this); claimPendingPushCall()
+                // IMPORTANT: inviteAppCallId() MUST be evaluated before claimPendingPushTelemetry().
+                // inviteAppCallId() reads pendingPushAppCallId under synchronized(this); claimPendingPushTelemetry()
                 // then clears it under the same lock. The order matters because the claim nulls the field
                 // the alias read depends on. If the read is moved after the claim, the push app call ID is
                 // lost and the alias mapping (registerCallIdAlias) would use the socket ID as the app-facing ID.
                 // INVITE atomically wins against BYE/timeout before the call is exposed.
-                claimPendingPushCall()
+                val claimed = claimPendingPushTelemetry()
+                var deferredAttachClaim: PendingPushClaim? = null
+                if (NATIVE_V2_TYPED_PUSH_SUPPORTED) {
+                    // The actual attach result is deferred until the call's capture lease is
+                    // registered below, so the one real observation binds to the call it belongs
+                    // to. Business ordering and the claim itself are untouched.
+                    deferredAttachClaim = claimed
+                    if (claimed?.callId != null) {
+                        pushObservationCorrelation = pushCorrelation(claimed.pushId)
+                    }
+                } else {
+                    reportPushAttachOutcome(claimed, succeeded = true,
+                        outcome = CallReportV2NativePushObservation.OUTCOME_SUCCEEDED, reason = null,
+                        token = null, legacyReason = null)
+                }
                 registerCallIdAlias(appCallId, offerCallId)
                 val remoteSdp = params.get("sdp").asString
 
                 // Check if remote party supports trickle ICE
                 val remoteSupportsTrickleIce = SdpUtils.hasTrickleIceCapability(remoteSdp)
                 if (remoteSupportsTrickleIce) {
-                    Logger.d(
+                    v2Logger.d(
                         tag = "TrickleICE",
                         message = "Remote party supports trickle ICE in OFFER"
                     )
@@ -3830,17 +5078,18 @@ class TelnyxClient private constructor(
                 // Extract ICE parameters from the offer SDP for candidate enhancement
                 // This will be used later when receiving ICE candidates for this call
                 remoteIceParameters = SdpUtils.extractIceParameters(remoteSdp)
-                Logger.d(
+                v2Logger.d(
                     tag = "TrickleICE",
                     message = "Extracted ICE parameters from OFFER: $remoteIceParameters"
                 )
 
                 val voiceSdkID = jsonObject.getAsJsonPrimitive("voice_sdk_id")?.asString
                 if (voiceSdkID != null) {
-                    Logger.d(message = "Voice SDK ID _ $voiceSdkID")
+                    v2Logger.d(message = "Voice SDK ID _ $voiceSdkID")
                     this@TelnyxClient.cacheVoiceSdkId(voiceSdkID)
+                    callReportV2?.signaling(connectionGeneration.get().toLong(), voiceSDKID, callReportV2ServerSessionId)
                 } else {
-                    Logger.e(message = "No Voice SDK ID")
+                    v2Logger.e(message = "No Voice SDK ID")
                 }
 
                 val callerName = params.get("caller_id_name").asString
@@ -3851,6 +5100,30 @@ class TelnyxClient private constructor(
                 // Expose the app-facing ID while keeping the signaling ID for socket operations.
                 callId = appCallId
                 signalingCallId = offerCallId
+                //retrieve custom headers (typed options carry signaling header NAMES only;
+                // header values are never reported)
+                val customHeaders =
+                    params.get("dialogParams")?.asJsonObject?.get("custom_headers")?.asJsonArray
+                // t027: caller metadata comes from the INVITE signaling params (server-provided);
+                // the destination is this client's logged-in SIP identity when known.
+                // raw_call_options stays {} because the app has supplied no options yet.
+                beginV2Capture(inbound = true, callerName = callerName, callerNumber = callerNumber,
+                    destinationNumber = v2LocalSipIdentity(),
+                    customHeaders = customHeaders?.toCustomHeaders()?.associate { it.name to it.value })
+                deferredAttachClaim?.let { deferred ->
+                    reportPushAttachOutcome(deferred, succeeded = true,
+                        outcome = CallReportV2NativePushObservation.OUTCOME_SUCCEEDED, reason = null,
+                        token = v2CaptureToken, legacyReason = null)
+                }
+                // The real Call took over the pending push identity. When the app-facing
+                // call id differs from the push call id, release the pending reporting
+                // identity: no record is invented for the pending call_id, and pre-call
+                // push families stop attributing to it. With push-when-active aliasing the
+                // same-id started() already superseded the pending lease.
+                if (claimed?.callId != null && appCallId.toString() != claimed.callId.toString()) {
+                    releasePendingPushCallReporting(resolved = true)
+                }
+                bindV2ProviderIds(v2CaptureToken, params)
                 
                 // Start latency tracking when invite is received (for answer delay calculation)
                 client.latencyTracker.startCallTracking(
@@ -3869,10 +5142,6 @@ class TelnyxClient private constructor(
                     direction = "inbound"
                 )
 
-                //retrieve custom headers
-                val customHeaders =
-                    params.get("dialogParams")?.asJsonObject?.get("custom_headers")?.asJsonArray
-
                 peerConnection = Peer(
                     context,
                     client,
@@ -3885,11 +5154,13 @@ class TelnyxClient private constructor(
                     onIceCandidateAdd = { candidate ->
                         addIceCandidateInternal(candidate)
                     },
-                    audioConstraints = null // Use defaults for incoming calls
+                    audioConstraints = null, // Use defaults for incoming calls
+                    initialV2CaptureToken = v2CaptureToken
                 ).also {
+                    it.v2CaptureToken = v2CaptureToken
                     // Create reporter — always start so quality metrics are available
                     // (independent of debug flag since VSDK-608)
-                    if (enableCallQualityReports || isSocketDebug) {
+                    if (enableCallQualityReports || isSocketDebug || callReportV2 != null) {
                         val webRTCReporter = WebRTCReporter(
                             socket,
                             callId,
@@ -3900,7 +5171,8 @@ class TelnyxClient private constructor(
                             enableCallQualityReports,
                             callQualityReportInterval,
                             sendWebRTCStatsViaSocket,
-                            debugDataCollector
+                            debugDataCollector,
+                            v2CaptureToken
                         )
                         webRTCReporter.onCallQualityChange = { metrics ->
                             onCallQualityChange?.invoke(metrics)
@@ -3940,8 +5212,8 @@ class TelnyxClient private constructor(
                 )
             )
         } else {
-            Logger.d(
-                message = Logger.formatMessage(
+            v2Logger.d(
+                message = v2Logger.formatMessage(
                     "[%s] :: Invalid offer received, missing required parameters [%s]",
                     this.javaClass.simpleName, jsonObject
                 )
@@ -3968,18 +5240,18 @@ class TelnyxClient private constructor(
             val recoveringCallId = signalingCallId(callId)
             when {
                 isDeclinePushConnection -> {
-                    Logger.w(message = "Ignoring call recovery reattach in decline-push mode")
+                    v2Logger.w(message = "Ignoring call recovery reattach in decline-push mode")
                     false
                 }
                 credentialSessionConfig == null && tokenSessionConfig == null -> {
-                    Logger.e(message = "Cannot reattach call without a saved session configuration")
+                    v2Logger.e(message = "Cannot reattach call without a saved session configuration")
                     false
                 }
                 reconnecting -> {
                     if (forceRelayCandidateForRecovery) {
                         forceRelayRecoveredCallIds.add(recoveringCallId)
                     }
-                    Logger.d(message = "Call recovery reattach is already in progress")
+                    v2Logger.d(message = "Call recovery reattach is already in progress")
                     true
                 }
                 else -> {
@@ -3989,7 +5261,7 @@ class TelnyxClient private constructor(
                         forceRelayRecoveredCallIds.remove(recoveringCallId)
                     }
                     reconnecting = true
-                    Logger.w(message = "Starting reconnect/reattach for call recovery")
+                    v2Logger.w(message = "Starting reconnect/reattach for call recovery")
                     launchReconnectJob()
                     true
                 }
@@ -4008,8 +5280,8 @@ class TelnyxClient private constructor(
             return
         }
 
-        Logger.d(
-            message = Logger.formatMessage(
+        v2Logger.d(
+            message = v2Logger.formatMessage(
                 "[%s] :: onRingingReceived [%s]",
                 this@TelnyxClient.javaClass.simpleName,
                 jsonObject
@@ -4025,6 +5297,8 @@ class TelnyxClient private constructor(
         val ringingCall = calls[callUuid]
 
         ringingCall?.apply {
+            callReportV2?.timing(v2CaptureToken, "remote_ringing_ms")
+            bindV2ProviderIds(v2CaptureToken, params)
             telnyxSessionId = if (params.has("telnyx_session_id")) {
                 UUID.fromString(params.get("telnyx_session_id").asString)
             } else {
@@ -4075,8 +5349,8 @@ class TelnyxClient private constructor(
     }
 
     override fun onDisablePushReceived(jsonObject: JsonObject) {
-        Logger.d(
-            message = Logger.formatMessage(
+        v2Logger.d(
+            message = v2Logger.formatMessage(
                 "[%s] :: onDisablePushReceived [%s]",
                 this@TelnyxClient.javaClass.simpleName,
                 jsonObject
@@ -4123,10 +5397,11 @@ class TelnyxClient private constructor(
             val remoteSdp = params.get("sdp").asString
             val voiceSdkID = jsonObject.getAsJsonPrimitive("voice_sdk_id")?.asString
             if (voiceSdkID != null) {
-                Logger.d(message = "Voice SDK ID _ $voiceSdkID")
+                v2Logger.d(message = "Voice SDK ID _ $voiceSdkID")
                 this@TelnyxClient.cacheVoiceSdkId(voiceSdkID)
+            callReportV2?.signaling(connectionGeneration.get().toLong(), voiceSDKID, callReportV2ServerSessionId)
             } else {
-                Logger.e(message = "No Voice SDK ID")
+                v2Logger.e(message = "No Voice SDK ID")
             }
 
             // val callerName = params.get("caller_id_name").asString
@@ -4142,6 +5417,17 @@ class TelnyxClient private constructor(
             // Preserve the app-facing ID across reattach while continuing to signal with callID.
             callId = appCallId(offerCallId)
             signalingCallId = offerCallId
+            // t027: reattach carries signaling caller metadata; the app's answer-time
+            // options are never back-filled into the earlier call_started record. V2 parity
+            // (#8): the ORIGINAL leg's raw options are carried instead of an empty object.
+            beginV2Capture(inbound = true, reattach = true,
+                callerNumber = callerNumber,
+                destinationNumber = v2LocalSipIdentity(),
+                customHeaders = params.get("dialogParams")?.asJsonObject
+                    ?.get("custom_headers")?.asJsonArray?.toCustomHeaders()?.associate { it.name to it.value },
+                inheritedRawCallOptions = calls[offerCallId]?.v2RawCallOptions)
+            bindV2ProviderIds(v2CaptureToken, params)
+            observeV2MicrophonePermission()
 
             // A recovery reattach is still the same call, so retain all previously collected
             // report data. A cold-start push attach initializes a report here instead.
@@ -4170,11 +5456,13 @@ class TelnyxClient private constructor(
                 getForceRelayCandidate() || forceRelayForRecoveredCall,
                 isAnswering = true,
                 onIceCandidateAdd = null,
-                audioConstraints = null // Use defaults for reattached calls
+                audioConstraints = null, // Use defaults for reattached calls
+                initialV2CaptureToken = v2CaptureToken
             ).also {
+                it.v2CaptureToken = v2CaptureToken
                 // Create reporter — always start so quality metrics are available
                 // (independent of debug flag since VSDK-608)
-                if (enableCallQualityReports || isSocketDebug) {
+                if (enableCallQualityReports || isSocketDebug || callReportV2 != null) {
                     val webRTCReporter = WebRTCReporter(
                         socket,
                         callId,
@@ -4185,7 +5473,8 @@ class TelnyxClient private constructor(
                         enableCallQualityReports,
                         callQualityReportInterval,
                             sendWebRTCStatsViaSocket,
-                        debugDataCollector
+                        debugDataCollector,
+                        v2CaptureToken
                     )
                     webRTCReporter.onCallQualityChange = { metrics ->
                         onCallQualityChange?.invoke(metrics)
@@ -4221,7 +5510,7 @@ class TelnyxClient private constructor(
                 updateCallState(CallState.ACTIVE)
             }
         } ?: run {
-            Logger.e(message = "Call not found for Attach")
+            v2Logger.e(message = "Call not found for Attach")
             // JS parity (VSDK-393): attach response for an unknown callID during
             // reattach recovery -> UNKNOWN_REATTACHED_SESSION warning.
             emitWarning(TelnyxWarningCode.UNKNOWN_REATTACHED_SESSION.code)
@@ -4288,8 +5577,8 @@ class TelnyxClient private constructor(
     }
 
     override fun pingPong(socketConnectionMetrics: SocketConnectionMetrics?) {
-        Logger.d(
-            message = Logger.formatMessage(
+        v2Logger.d(
+            message = v2Logger.formatMessage(
                 "[%s] :: pingPong - Quality: %s, Interval: %sms, Jitter: %sms",
                 this@TelnyxClient.javaClass.simpleName,
                 socketConnectionMetrics?.quality,
@@ -4305,9 +5594,9 @@ class TelnyxClient private constructor(
         }
     }
 
-    internal fun onRemoteSessionErrorReceived(errorMessage: String?) {
+    internal fun onRemoteSessionErrorReceived(errorMessage: String?, token: com.telnyx.webrtc.sdk.observability.V2CaptureToken? = null) {
         stopMediaPlayer()
-        errorMessage?.let { emitError(TelnyxErrorCode.SDP_SET_REMOTE_DESCRIPTION_FAILED.code, it) } // SDP_SET_REMOTE_DESCRIPTION_FAILED
+        errorMessage?.let { emitError(TelnyxErrorCode.SDP_SET_REMOTE_DESCRIPTION_FAILED.code, it, token) } // SDP_SET_REMOTE_DESCRIPTION_FAILED
     }
 
     /**
@@ -4335,8 +5624,8 @@ class TelnyxClient private constructor(
                 val retryCount = reconnectionRetryCounter.incrementAndGet()
                 val backoffDelay = RECONNECTION_RETRY_BASE_DELAY * (1L shl (retryCount - 1))
                 
-                Logger.d(
-                    message = Logger.formatMessage(
+                v2Logger.d(
+                    message = v2Logger.formatMessage(
                         "[%s] :: Server closed connection during reconnection. Retrying (%d/%d) in %dms",
                         this@TelnyxClient.javaClass.simpleName,
                         retryCount,
@@ -4352,8 +5641,8 @@ class TelnyxClient private constructor(
                 launchReconnectJob(backoffDelay)
                 return
             } else {
-                Logger.d(
-                    message = Logger.formatMessage(
+                v2Logger.d(
+                    message = v2Logger.formatMessage(
                         "[%s] :: Max reconnection retries (%d) reached. Giving up.",
                         this@TelnyxClient.javaClass.simpleName,
                         MAX_RECONNECTION_RETRIES
@@ -4376,7 +5665,9 @@ class TelnyxClient private constructor(
         invalidateGatewayResponseTimer()
         resetGatewayCounters()
         unregisterNetworkCallback()
-        
+        // V2 parity (JS single reattach): the socket is gone, so no network can be its recovery network.
+        socketNetwork = null
+
         // Reset reconnection state
         reconnecting = false
         forceRelayRecoveredCallIds.clear()
@@ -4386,6 +5677,8 @@ class TelnyxClient private constructor(
         nextConnectionGeneration()
         socketReconnection?.destroy()
         socketReconnection = null
+        // #2: teardown — the offline recovery loop stops with the reconnecting state.
+        stopOfflineRecoveryLoop()
         
         // Clear connection metrics on disconnect
         currentSocketConnectionMetrics = null
@@ -4404,7 +5697,11 @@ class TelnyxClient private constructor(
             isCallPendingFromPush = false
             pendingPushAppCallId = null
             pushMetaData = null
+            pushTelemetryPushId = null
         }
+        // Missed-call cleanup: the pending push call was abandoned without ever connecting
+        // (session torn down, or the last real call removed while push state lingered).
+        releasePendingPushCallReporting(resolved = false)
     }
 
     /**
@@ -4414,7 +5711,7 @@ class TelnyxClient private constructor(
      * @param jsonObject the socket response containing AI conversation data
      */
     override fun onAiConversationReceived(jsonObject: JsonObject) {
-        Logger.i(message = "AI CONVERSATION RECEIVED :: $jsonObject")
+        v2Logger.i(message = "AI CONVERSATION RECEIVED :: $jsonObject")
 
         try {
             val aiConversationResponse =
@@ -4424,7 +5721,7 @@ class TelnyxClient private constructor(
             // Store widget settings if available
             params?.widgetSettings?.let { settings ->
                 _currentWidgetSettings = settings
-                Logger.i(message = "Widget settings updated :: $_currentWidgetSettings")
+                v2Logger.i(message = "Widget settings updated :: $_currentWidgetSettings")
             }
 
             // Process message for transcript extraction
@@ -4438,7 +5735,7 @@ class TelnyxClient private constructor(
             emitSocketResponse(SocketResponse.aiConversation(receivedMessageBody))
 
         } catch (e: Exception) {
-            Logger.e(message = "Error processing AI conversation message: ${e.message}")
+            v2Logger.e(message = "Error processing AI conversation message: ${e.message}")
         }
     }
 
@@ -4453,7 +5750,7 @@ class TelnyxClient private constructor(
             return
         }
 
-        Logger.i(message = "MODIFY RECEIVED :: $jsonObject")
+        v2Logger.i(message = "MODIFY RECEIVED :: $jsonObject")
 
         try {
             // The updateMedia response is nested inside the "result" object
@@ -4477,13 +5774,13 @@ class TelnyxClient private constructor(
                         peer.handleUpdateMediaResponse(updateMediaResponse.sdp, responseId)
                     }
                 } else {
-                    Logger.w(message = "No peer found for call ID: $callId in updateMedia response")
+                    v2Logger.w(message = "No peer found for call ID: $callId in updateMedia response")
                 }
             }
 
         } catch (e: Exception) {
-            Logger.e(message = "Error processing modify message: ${e.message}")
-            Logger.e(message = "JSON structure: ${jsonObject.toString()}")
+            v2Logger.e(message = "Error processing modify message: ${e.message}")
+            v2Logger.e(message = "JSON structure: ${jsonObject.toString()}")
         }
     }
 
@@ -4577,7 +5874,7 @@ class TelnyxClient private constructor(
     /**
      * Gets the forceRelayCandidate setting from the current session config
      */
-    private fun getForceRelayCandidate(): Boolean {
+    internal fun getForceRelayCandidate(): Boolean {
         return credentialSessionConfig?.forceRelayCandidate
             ?: tokenSessionConfig?.forceRelayCandidate
             ?: false
@@ -4631,15 +5928,15 @@ class TelnyxClient private constructor(
      */
     fun getSupportedAudioCodecs(): List<AudioCodec> {
         return try {
-            Logger.d(message = "Querying WebRTC audio codecs via Peer companion object")
+            v2Logger.d(message = "Querying WebRTC audio codecs via Peer companion object")
 
             // Use the efficient companion object method - no temporary Peer needed!
             val codecs = Peer.getSupportedAudioCodecs(context)
 
-            Logger.d(message = "Retrieved ${codecs.size} audio codecs: ${codecs.map { it.mimeType }}")
+            v2Logger.d(message = "Retrieved ${codecs.size} audio codecs: ${codecs.map { it.mimeType }}")
             codecs
         } catch (e: Exception) {
-            Logger.e(message = "Error retrieving supported audio codecs: ${e.message}")
+            v2Logger.e(message = "Error retrieving supported audio codecs: ${e.message}")
             emptyList()
         }
     }
@@ -4649,7 +5946,7 @@ class TelnyxClient private constructor(
             return
         }
 
-        Logger.d(tag = "onCandidateReceived", message = "ICE CANDIDATE RECEIVED :: $jsonObject")
+        v2Logger.d(tag = "onCandidateReceived", message = "ICE CANDIDATE RECEIVED :: $jsonObject")
 
         if (jsonObject.has("params")) {
             val params = jsonObject.get("params").asJsonObject
@@ -4665,12 +5962,12 @@ class TelnyxClient private constructor(
                 // Process the candidate if we found a call ID
                 callId?.let { id: UUID ->
                     processAndQueueCandidate(id, sdpMid, sdpMLineIndex, candidateString)
-                } ?: Logger.w(
+                } ?: v2Logger.w(
                     tag = "onCandidateReceived",
                     message = "Could not extract call ID from candidate message"
                 )
             } else {
-                Logger.w(
+                v2Logger.w(
                     tag = "onCandidateReceived",
                     message = "Candidate message missing required fields (candidate, sdpMid, or sdpMLineIndex)"
                 )
@@ -4704,12 +6001,12 @@ class TelnyxClient private constructor(
             synchronized(pendingIceCandidates) {
                 val candidates = pendingIceCandidates.getOrPut(callId) { mutableListOf() }
                 candidates.add(pendingCandidate)
-                Logger.d(
+                v2Logger.d(
                     tag = "onCandidateReceived",
                     message = "Queued ICE candidate for call $callId. Total queued: ${candidates.size}"
                 )
             }
-        } ?: Logger.w(tag = "onCandidateReceived", message = "No call found for ID: $callId")
+        } ?: v2Logger.w(tag = "onCandidateReceived", message = "No call found for ID: $callId")
     }
 
     override fun onEndOfCandidatesReceived(jsonObject: JsonObject) {
@@ -4717,12 +6014,12 @@ class TelnyxClient private constructor(
             return
         }
 
-        Logger.d(message = "END OF CANDIDATES RECEIVED :: $jsonObject")
+        v2Logger.d(message = "END OF CANDIDATES RECEIVED :: $jsonObject")
     }
 
     override fun onCallReportIdReceived(callReportId: String) {
         this.callReportId = callReportId
-        Logger.d(message = "Received call_report_id: $callReportId")
+        v2Logger.d(message = "Received call_report_id: $callReportId")
         updateDebugDataCollectorUploadConfig()
     }
 
@@ -4743,7 +6040,8 @@ class TelnyxClient private constructor(
      * This method should be called when the client is no longer needed or when the user logs out.
      */
     fun disconnect() {
-        Logger.d(message = "Disconnecting TelnyxClient and clearing states")
+        callReportV2?.suspendTelemetry()
+        v2Logger.d(message = "Disconnecting TelnyxClient and clearing states")
         cancelReconnectionTimer()
         // JS parity (VSDK-393): clear any scheduled token expiry warning.
         cancelTokenExpiryTimeout()

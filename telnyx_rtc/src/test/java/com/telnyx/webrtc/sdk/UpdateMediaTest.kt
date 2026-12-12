@@ -13,6 +13,7 @@ import com.telnyx.webrtc.sdk.verto.send.ModifyParams
 import com.telnyx.webrtc.sdk.verto.send.SendingMessageBody
 import io.mockk.*
 import io.mockk.impl.annotations.RelaxedMockK
+import org.junit.After
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -69,6 +70,13 @@ class UpdateMediaTest : BaseTest() {
         every { mockCall.callStateFlow.value } returns CallState.ACTIVE
         every { mockCall.updateCallState(any()) } just Runs
         every { mockPeer.handleUpdateMediaResponse(any()) } just Runs
+    }
+
+    @After
+    fun tearDown() {
+        // Cancel any reconnect job a test armed (e.g. via onErrorReceived) so it cannot
+        // fire during a later test class.
+        telnyxClient.disconnect()
     }
 
     @Test

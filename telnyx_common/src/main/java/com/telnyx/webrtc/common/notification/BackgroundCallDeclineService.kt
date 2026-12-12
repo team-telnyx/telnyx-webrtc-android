@@ -4,6 +4,7 @@
 
 package com.telnyx.webrtc.common.notification
 
+import com.telnyx.webrtc.common.TelnyxCommon
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -42,6 +43,7 @@ class BackgroundCallDeclineService : Service() {
     companion object {
         const val EXTRA_TX_PUSH_METADATA = "tx_push_metadata"
         private const val CONNECTION_TIMEOUT_MS = 10000L // 10 seconds timeout
+    private const val CALL_REPORT_V2_FLUSH_TIMEOUT_MS = 4000L
 
         /**
          * Starts the background call decline service.
@@ -121,7 +123,8 @@ class BackgroundCallDeclineService : Service() {
         }
 
         if (txPushMetadata != null) {
-            performBackgroundDecline(txPushMetadataJson, startId)
+            performBackgroundDecline(txPushMetadataJson, startId,
+                runCatching { java.util.UUID.fromString(txPushMetadata.callId) }.getOrNull())
         } else {
             Timber.w("No push metadata provided, stopping service")
             stopServiceForStart(startId, "No push metadata provided")
@@ -136,7 +139,7 @@ class BackgroundCallDeclineService : Service() {
      * @param txPushMetaData The push metadata as JSON string.
      * @param startId The service start id associated with this decline request.
      */
-    private fun performBackgroundDecline(txPushMetaData: String?, startId: Int) {
+    private fun performBackgroundDecline(txPushMetaData: String?, startId: Int, pushCallId: java.util.UUID?) {
         val operation = DeclineOperation(startId)
         activateOperation(operation)
 
@@ -144,6 +147,15 @@ class BackgroundCallDeclineService : Service() {
             try {
                 ProfileManager.getProfilesList(this@BackgroundCallDeclineService).lastOrNull()?.let { lastProfile ->
                     val fcmToken = lastProfile.fcmToken ?: ""
+                    if (fcmToken.isBlank()) {
+                        // The integration observed no usable token for this decline
+                        // registration. This says nothing about what the provider returned.
+                        runCatching {
+                            com.telnyx.webrtc.common.TelnyxCommon.getInstance().recordV2NativePushObservation(
+                                NativePushHelperObservations.tokenUnavailable(),
+                                occurrenceEpochMs = System.currentTimeMillis())
+                        }
+                    }
 
                     if (!isActiveOperation(operation)) {
                         Timber.d("Skipping client creation for superseded background decline startId=${operation.startId}")
@@ -158,6 +170,10 @@ class BackgroundCallDeclineService : Service() {
                         operation.disconnectClient(telnyxClient, "Superseded after background decline client creation")
                         return@launch
                     }
+
+                    // A cold-process Reject does not create the normal Common client.
+                    // Drain only this operation's call, never observations for another push.
+                    pushCallId?.let { TelnyxCommon.getInstance().drainPushTelemetry(it, telnyxClient) }
 
                     // Set up timeout to ensure service doesn't run indefinitely
                     operation.timeoutJob = launch {
@@ -259,11 +275,7 @@ class BackgroundCallDeclineService : Service() {
     /**
      * Disconnects from the socket and stops the service.
      */
-    private fun finishAndStop(
-        operation: DeclineOperation,
-        reason: String,
-        disconnect: Boolean = true
-    ) {
+    private fun finishAndStop(operation: DeclineOperation, reason: String, disconnect: Boolean = true) {
         if (!operation.markCompleting()) {
             Timber.d("Ignoring duplicate finish for background decline startId=${operation.startId}")
             return
@@ -274,8 +286,18 @@ class BackgroundCallDeclineService : Service() {
                 operation.timeoutJob?.cancel()
                 operation.socketStatusJob?.cancel()
 
+                // The decline tap observed on the notification is the SDK decline boundary
+                // for the push call: emit its call_action(decline) and the terminal
+                // call_ended BEFORE the disconnect, then flush the bounded Call Report V2
+                // queue while the transport is still alive. Rejection/login has already
+                // completed; only this local cleanup may wait, with a hard bounded
+                // best-effort budget; never wait for a server ACK. The flush is the same
+                // contract as TelnyxClient.awaitCallReportV2Flush: drain (≤1.5 s, the
+                // shared runtime's own cap) plus the 2 s proxy-forwarding linger before
+                // the socket closes.
                 if (disconnect) {
-                    operation.disconnectClient(reason)
+                    operation.telnyxClient?.completeDeclinePushCallReporting()
+                    operation.telnyxClient?.awaitCallReportV2Flush(CALL_REPORT_V2_FLUSH_TIMEOUT_MS)
                 }
 
                 Timber.d("$reason, stopping service for startId=${operation.startId}")
@@ -284,6 +306,8 @@ class BackgroundCallDeclineService : Service() {
             } catch (e: Exception) {
                 Timber.e(e, "Error during disconnect")
             } finally {
+                // Cancellation/supersession during the drain must still release this owner.
+                if (disconnect) operation.disconnectClient(reason)
                 clearActiveOperation(operation)
                 stopServiceForStart(operation.startId, reason)
             }

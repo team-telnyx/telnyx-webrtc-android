@@ -12,6 +12,14 @@ data class PushMetaData(
     val callId: String,
     @SerializedName("voice_sdk_id")
     val voiceSdkId: String? = null,
+    /**
+     * Integration-created correlation for one push delivery, as minted by the helper at
+     * FCM receipt. Carried into the SDK so the helper observations and the SDK-owned
+     * observations of one push share one push_id; never derived from a call id and never
+     * a provider delivery proof. Optional and additive: absent means the SDK mints its own.
+     */
+    @SerializedName("telnyx_telemetry_push_id")
+    val telemetryPushId: String? = null,
     @SerializedName("rtc_ip")
     val rtcIP: String? = null,
     @SerializedName("rtc_port")

@@ -32,6 +32,8 @@ import com.karumi.dexter.PermissionToken
 import com.karumi.dexter.listener.PermissionRequest
 import com.karumi.dexter.listener.multi.MultiplePermissionsListener
 import com.telnyx.webrtc.common.TelnyxViewModel
+import com.telnyx.webrtc.common.TelnyxCommon
+import com.telnyx.webrtc.common.notification.CallNotificationService
 import com.telnyx.webrtc.common.notification.MyFirebaseMessagingService
 import com.telnyx.webrtc.common.notification.LegacyCallNotificationService
 import kotlinx.coroutines.launch
@@ -137,9 +139,19 @@ class MainActivity : ComponentActivity(), DefaultLifecycleObserver {
         action?.let {
             val txPushMetaData =
                 intent.extras?.getString(MyFirebaseMessagingService.TX_PUSH_METADATA)
-            Timber.d("Action: $action  ${txPushMetaData ?: "No Metadata"}")
             when (action) {
                 MyFirebaseMessagingService.ACT_ANSWER_CALL -> {
+                    // The notification answer intent targets the Activity directly, so the
+                    // tap is observed and recorded here with its real occurrence time; the
+                    // entry point produces exactly one semantic observation per tap (typed
+                    // on supported owners, legacy otherwise).
+                    val observedAtEpochMs = System.currentTimeMillis()
+                    TelnyxCommon.getInstance().recordNotificationAnswerTap(
+                        txPushMetaData,
+                        intent.extras?.getString(CallNotificationService.NOTIFICATION_PUSH_ID),
+                        intent.extras?.getString(CallNotificationService.NOTIFICATION_SURFACE),
+                        observedAtEpochMs,
+                    )
                     viewModel.answerIncomingPushCall(this, txPushMetaData, true)
                 }
                 MyFirebaseMessagingService.ACT_OPEN_TO_REPLY -> {

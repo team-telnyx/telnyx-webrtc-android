@@ -100,6 +100,7 @@ class VoiceSdkIdRegionTest : BaseTest() {
                 any(),
                 isNull<PushMetaData>(),
                 any(),
+                any(),
                 any()
             )
         } answers { recordSocketConnect(invocation.args[3] as PushMetaData?) }
@@ -109,6 +110,7 @@ class VoiceSdkIdRegionTest : BaseTest() {
                 any(),
                 any(),
                 any<PushMetaData>(),
+                any(),
                 any(),
                 any()
             )
